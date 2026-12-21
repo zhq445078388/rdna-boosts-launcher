@@ -1026,6 +1026,414 @@ class TestNativeGui(unittest.TestCase):
                 other_guard.release()
                 win.quit_application()
 
+    def test_radio_qss_zero_default_presets_and_preset_wizard(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtCore import QTimer
+
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, LIGHT_PALETTE, get_stylesheet
+        from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu
+
+        # 1. Both dark and light QSS paint solid accent + crisp white dot via qradialgradient
+        for name, pal in (("dark", DARK_PALETTE), ("light", LIGHT_PALETTE)):
+            qss = get_stylesheet(name)
+            self.assertIn("QDialog#presetWizardDialog", qss)
+            self.assertIn("qradialgradient(", qss)
+            self.assertIn("width: 16px;", qss)
+            self.assertIn("height: 16px;", qss)
+            self.assertIn("border-radius: 10px;", qss)
+            self.assertIn("stop:0.0 #FFFFFF", qss)
+            self.assertIn("stop:0.38 #FFFFFF", qss)
+            self.assertIn(f"stop:0.44 {pal['accent']}", qss)
+            self.assertIn("QCheckBox::indicator:checked", qss)
+            self.assertIn(f"border: 2px solid {pal['accent']}", qss)
+
+        # 2. Zero default presets on startup even after rescan_models() finds local complete models
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                model = _make_sample_model(tmp)
+                mm_path = tmp / "mmproj-sample.gguf"
+                mm_path.write_bytes(b"")
+                model.mmproj_path = str(mm_path)
+
+                vr = win.view_run
+                self.assertFalse(hasattr(vr, "btn_auto_gen"))
+                self.assertTrue(vr.btn_empty_new_wizard.isVisibleTo(vr))
+                self.assertEqual(len(vr.presets), 0)
+
+                with mock.patch.object(win.scanner, "scan", return_value=[model]):
+                    win.rescan_models()
+                    for _ in range(10):
+                        self.app.processEvents()
+                # Still 0 presets after discovering local models!
+                self.assertEqual(len(vr.presets), 0)
+                self.assertTrue(vr.btn_empty_new_wizard.isVisibleTo(vr))
+
+                # 3. Empty model list disables Next and shows clear guidance
+                empty_wiz = PresetWizardDialog(
+                    I18n("zh"),
+                    models=[],
+                    devices=[],
+                    detected_gpus=[],
+                    allow_dxgi_fallback=False,
+                    parent=win,
+                )
+                self.assertTrue(empty_wiz.box_no_models.isVisibleTo(empty_wiz))
+                self.assertFalse(empty_wiz.btn_next.isEnabled())
+                empty_wiz.close()
+
+                # 4. DXGI fallback & full 4-step walkthrough -> LauncherPreset + backdrop check
+                dxgi_gpus = [
+                    DetectedAmdGpu(
+                        index=0,
+                        name="AMD Radeon AI PRO R9700",
+                        vendor_id=0x1002,
+                        device_id=0x7551,
+                        subsys_id=0,
+                        vram_bytes=32 * 1024 ** 3,
+                        gfx_arch="gfx1201",
+                        family="RDNA 4",
+                    ),
+                    DetectedAmdGpu(
+                        index=1,
+                        name="AMD Radeon AI PRO R9700",
+                        vendor_id=0x1002,
+                        device_id=0x7551,
+                        subsys_id=0,
+                        vram_bytes=32 * 1024 ** 3,
+                        gfx_arch="gfx1201",
+                        family="RDNA 4",
+                    ),
+                ]
+                wiz = PresetWizardDialog(
+                    I18n("zh"),
+                    models=[model],
+                    devices=[],
+                    detected_gpus=dxgi_gpus,
+                    host_ram_available_mib=128 * 1024,
+                    parent=win,
+                )
+                self.assertEqual(wiz.objectName(), "presetWizardDialog")
+                self.assertEqual(wiz.header_frame.objectName(), "wizardHeader")
+                self.assertEqual(wiz.footer_frame.objectName(), "wizardFooter")
+                self.assertTrue(wiz.btn_next.isEnabled())
+                self.assertIn("Qwen3-235B-A22B", wiz.edit_name.text())
+                self.assertTrue(wiz.chk_mtp.isChecked())
+                self.assertTrue(wiz.chk_mmproj.isChecked())
+                self.assertTrue(wiz._using_dxgi_fallback)
+
+                # Step 1 -> Step 2 (2 GPUs selected -> tensor/layer radio cards shown)
+                wiz._next_step()
+                self.assertEqual(wiz.current_step(), 1)
+                self.assertTrue(wiz.card_sm_tensor.isVisibleTo(wiz))
+                self.assertTrue(wiz.card_sm_layer.isVisibleTo(wiz))
+                wiz.radio_sm_layer.setChecked(True)
+                self.assertEqual(wiz._selected_split_mode(), "layer")
+                # 52 GiB MoE fits in 64 GiB dual-GPU -> no notice; switch to 1 GPU -> notice shown
+                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
+                wiz._gpu_checks[1][1].setChecked(False)
+                self.assertTrue(wiz.card_single_gpu.isVisibleTo(wiz))
+                self.assertEqual(wiz._selected_split_mode(), "none")
+                self.assertTrue(wiz.box_moe_notice.isVisibleTo(wiz))
+                # Re-enable 2nd GPU and pick tensor parallel
+                wiz._gpu_checks[1][1].setChecked(True)
+                wiz.radio_sm_tensor.setChecked(True)
+
+                # Step 2 -> Step 3 (Context, KV Quant, Slots, MTP, mmproj)
+                wiz._next_step()
+                self.assertEqual(wiz.current_step(), 2)
+                wiz._ctx_buttons[131072].click()
+                self.assertEqual(wiz.spin_ctx.value(), 131072)
+                idx_q4 = wiz.combo_kv.findData("q4_0")
+                self.assertGreaterEqual(idx_q4, 0)
+                wiz.combo_kv.setCurrentIndex(idx_q4)
+                wiz._slot_buttons[2].click()
+                self.assertEqual(wiz.spin_np.value(), 2)
+
+                # Step 3 -> Step 4 (Summary, VRAM estimate, CLI preview, Finish)
+                wiz._next_step()
+                self.assertEqual(wiz.current_step(), 3)
+                wiz.edit_name.setText("My Dual Tensor Preset")
+                wiz.spin_port.setValue(8088)
+                self.assertFalse(wiz.txt_cmd.isVisibleTo(wiz))
+                wiz.btn_toggle_cmd.setChecked(True)
+                self.assertTrue(wiz.txt_cmd.isVisibleTo(wiz))
+                self.assertIn("-sm", wiz.txt_cmd.toPlainText())
+                self.assertIn("tensor", wiz.txt_cmd.toPlainText())
+
+                backdrop_seen: list[bool] = []
+                close_timer = QTimer(wiz)
+                close_timer.setInterval(40)
+
+                def _accept_with_backdrop() -> None:
+                    if not wiz.isVisible():
+                        return
+                    backdrop_seen.append(win._modal_backdrop.isVisible())
+                    close_timer.stop()
+                    wiz._next_step()
+
+                close_timer.timeout.connect(_accept_with_backdrop)
+                close_timer.start()
+                win.show()
+                rc = win.exec_modal_dialog(wiz)
+                self.assertEqual(rc, PresetWizardDialog.DialogCode.Accepted)
+                self.assertEqual(backdrop_seen, [True])
+                self.assertFalse(win._modal_backdrop.isVisible())
+
+                res = wiz.result_preset
+                self.assertIsNotNone(res)
+                assert res is not None
+                self.assertEqual(res.name, "My Dual Tensor Preset")
+                self.assertEqual(res.config["model_path"], str(model.primary_path))
+                self.assertEqual(res.config["selected_devices"], [0, 1])
+                self.assertEqual(res.config["split_mode"], "tensor")
+                self.assertEqual(res.config["context_size"], 131072)
+                self.assertEqual(res.config["kv_quant"], "q4_0")
+                self.assertEqual(res.config["n_parallel"], 2)
+                self.assertTrue(res.config["flash_attn"])
+                self.assertTrue(res.config["use_mtp"])
+                self.assertTrue(res.config["use_mmproj"])
+                self.assertEqual(res.config["port"], 8088)
+            finally:
+                win.quit_application()
+
+    def test_preset_wizard_round2_regressions(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtWidgets import QCheckBox, QPushButton, QRadioButton, QScrollArea, QVBoxLayout, QWidget
+
+        from rdna_launcher.derive.rdna_derive import derive_launch_plan
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, LIGHT_PALETTE, get_stylesheet
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu
+
+        # P2-5, P2-6, P2-7: :disabled styles, tone="info", non-circular fallback & pixel-distinct disabled checked
+        for theme_name, pal in (("dark", DARK_PALETTE), ("light", LIGHT_PALETTE)):
+            qss = get_stylesheet(theme_name)
+            self.assertIn("QCheckBox::indicator:disabled", qss)
+            self.assertIn("QCheckBox::indicator:checked:disabled", qss)
+            self.assertIn("QRadioButton::indicator:disabled", qss)
+            self.assertIn("QRadioButton::indicator:checked:disabled", qss)
+            self.assertIn('QProgressBar[tone="info"]::chunk', qss)
+            self.assertIn(pal["info"], qss)
+
+            # Fallback CSS must not use circular qradialgradient for checkboxes
+            with mock.patch("rdna_launcher.gui.theme._ensure_checkmark_icon_url", return_value=""):
+                fb_qss = get_stylesheet(theme_name)
+                cb_block = fb_qss.split("QCheckBox::indicator:checked {", 1)[1].split("}", 1)[0]
+                self.assertNotIn("qradialgradient", cb_block)
+
+            # Pixel comparison: enabled checked vs disabled checked for both checkbox & radio
+            box = QWidget()
+            box.setStyleSheet(qss)
+            box.resize(260, 120)
+            bl = QVBoxLayout(box)
+            cb_en = QCheckBox("Enabled Check")
+            cb_en.setChecked(True)
+            cb_dis = QCheckBox("Disabled Check")
+            cb_dis.setChecked(True)
+            cb_dis.setEnabled(False)
+            rb_en = QRadioButton("Enabled Radio")
+            rb_en.setChecked(True)
+            rb_dis = QRadioButton("Disabled Radio")
+            rb_dis.setChecked(True)
+            rb_dis.setEnabled(False)
+            for w in (cb_en, cb_dis, rb_en, rb_dis):
+                bl.addWidget(w)
+            box.show()
+            for _ in range(6):
+                self.app.processEvents()
+            img = box.grab().toImage()
+
+            def _patch_rgb(w: QWidget) -> list[tuple[int, int, int]]:
+                pt = w.mapTo(box, w.rect().topLeft())
+                cx, cy = pt.x() + 10, pt.y() + w.height() // 2
+                return [
+                    img.pixelColor(cx + dx, cy + dy).getRgb()[:3]
+                    for dy in range(-8, 9)
+                    for dx in range(-8, 9)
+                ]
+
+            self.assertNotEqual(_patch_rgb(cb_en), _patch_rgb(cb_dis), f"checkbox disabled == enabled in {theme_name}")
+            self.assertNotEqual(_patch_rgb(rb_en), _patch_rgb(rb_dis), f"radio disabled == enabled in {theme_name}")
+            box.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                model_52g = _make_sample_model(tmp)
+                # 120 GiB MoE model that exceeds 2x32 GiB
+                p_120 = tmp / "Qwen3-Huge-120G-Q4_K_M.gguf"
+                p_120.write_bytes(b"")
+                info_120 = GgufInfo(
+                    path=p_120,
+                    version=3,
+                    tensor_count=0,
+                    architecture="qwen3moe",
+                    name="Qwen3-Huge-120G",
+                    quant_label="Q4_K_M",
+                    block_count=94,
+                    context_length=131072,
+                    embedding_length=4096,
+                    head_count=64,
+                    head_count_kv=4,
+                    expert_count=128,
+                    expert_used_count=8,
+                    is_moe=True,
+                    nextn_predict_layers=1,
+                    total_size_bytes=120 * 1024 ** 3,
+                )
+                model_120g = ModelEntry(
+                    model_id="qwen3-huge-120g",
+                    display_name="Qwen3-Huge-120G",
+                    primary_path=str(p_120),
+                    directory=str(tmp),
+                    shards=[str(p_120)],
+                    shard_count=1,
+                    complete=True,
+                    missing_indices=[],
+                    total_size_bytes=120 * 1024 ** 3,
+                    info=info_120,
+                    recommended_preset="dual_gpu_moe",
+                    tags=["moe"],
+                )
+                devs_2 = [
+                    HipDevice("ROCm0", 0, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+                    HipDevice("ROCm1", 1, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+                ]
+                devs_4 = [
+                    HipDevice(f"ROCm{i}", i, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768)
+                    for i in range(4)
+                ]
+
+                # P1-1: Zero vertical crushing across Steps 1-4 at default (900x740) and min (820x620) in zh & en, including 4 GPUs
+                i18n = I18n("zh")
+                wiz = PresetWizardDialog(
+                    i18n,
+                    models=[model_52g, model_120g],
+                    devices=devs_4,
+                    host_ram_available_mib=128 * 1024,
+                    allow_dxgi_fallback=False,
+                    parent=win,
+                )
+                wiz.setStyleSheet(get_stylesheet("dark"))
+                wiz.show()
+                for size in ((900, 740), (820, 620)):
+                    wiz.resize(*size)
+                    for lang in ("zh", "en"):
+                        i18n.set_language(lang)
+                        for step in range(4):
+                            wiz.set_step(step)
+                            for _ in range(6):
+                                self.app.processEvents()
+                            page = wiz.stack.widget(step)
+                            if step in (1, 2, 3):
+                                scrolls = page.findChildren(QScrollArea)
+                                self.assertEqual(len(scrolls), 1, f"step {step} missing QScrollArea")
+                                content = scrolls[0].widget()
+                                assert content is not None
+                                widgets = (
+                                    content.findChildren(QPushButton)
+                                    + content.findChildren(QCheckBox)
+                                    + content.findChildren(QRadioButton)
+                                )
+                                for w in widgets:
+                                    if not w.isVisibleTo(content):
+                                        continue
+                                    sh_h = w.sizeHint().height()
+                                    self.assertGreaterEqual(
+                                        w.height(),
+                                        max(1, sh_h - 1),
+                                        f"Crushed widget {w.text()!r} on step {step} ({size}, {lang}): "
+                                        f"h={w.height()} < sizeHint={sh_h}",
+                                    )
+                wiz.close()
+
+                # P2-3 & P2-8: live language_changed updates open wizard and formats "1 slot" (not "1 slots")
+                i18n_live = I18n("zh")
+                wiz_live = PresetWizardDialog(
+                    i18n_live,
+                    models=[model_52g],
+                    devices=devs_2,
+                    host_ram_available_mib=128 * 1024,
+                    allow_dxgi_fallback=False,
+                    parent=win,
+                )
+                i18n_live.set_language("en")
+                self.assertEqual(wiz_live.windowTitle(), "Preset Creation Wizard")
+                self.assertEqual(wiz_live._slot_buttons[1].text(), "1 slot")
+                self.assertEqual(wiz_live._slot_buttons[2].text(), "2 slots")
+                self.assertEqual(wiz_live._slot_buttons[4].text(), "4 slots")
+                wiz_live.close()
+
+                # P1-2: 52 GiB dual-GPU MoE fits in 64 GiB -> NO -cmoe, NO -lme; 120 GiB -> notice + -cmoe + -lme
+                wiz_fit = PresetWizardDialog(
+                    I18n("zh"),
+                    models=[model_52g, model_120g],
+                    devices=devs_2,
+                    host_ram_available_mib=256 * 1024,
+                    allow_dxgi_fallback=False,
+                    parent=win,
+                )
+                wiz_fit.set_step(1)
+                self.assertFalse(wiz_fit.box_moe_notice.isVisibleTo(wiz_fit))
+                cfg_fit = wiz_fit.export_config()
+                self.assertEqual(cfg_fit["preset"], "full_vram_fast")
+                self.assertEqual(cfg_fit["moe_offload_mode"], "none")
+                self.assertEqual(cfg_fit["lme_mode"], "off")
+                plan_fit = derive_launch_plan(wiz_fit.build_config(), devs_2, model_52g.info, host_ram_available_mib=256 * 1024)
+                self.assertNotIn("-cmoe", plan_fit.argv)
+                self.assertNotIn("-lme", plan_fit.argv)
+
+                # Switch to 120 GiB MoE -> exceeds 64 GiB -> notice visible + -cmoe + -lme auto
+                wiz_fit.set_step(0)
+                wiz_fit.tbl_models.selectRow(1)
+                wiz_fit.set_step(1)
+                self.assertTrue(wiz_fit.box_moe_notice.isVisibleTo(wiz_fit))
+                cfg_spill = wiz_fit.export_config()
+                self.assertEqual(cfg_spill["preset"], "dual_gpu_moe")
+                self.assertEqual(cfg_spill["moe_offload_mode"], "cmoe")
+                self.assertEqual(cfg_spill["lme_mode"], "auto")
+                plan_spill = derive_launch_plan(wiz_fit.build_config(), devs_2, model_120g.info, host_ram_available_mib=256 * 1024)
+                self.assertIn("-cmoe", plan_spill.argv)
+                self.assertIn("-lme", plan_spill.argv)
+                wiz_fit.close()
+
+                # P2-4: set_detected_gpus() refreshes Step 4 summary when on Step 4
+                wiz_dxgi = PresetWizardDialog(
+                    I18n("zh"),
+                    models=[model_52g],
+                    devices=[],
+                    detected_gpus=[],
+                    host_ram_available_mib=128 * 1024,
+                    allow_dxgi_fallback=False,
+                    parent=win,
+                )
+                wiz_dxgi.set_step(3)
+                before_gpu = wiz_dxgi.lbl_sum_gpus_val.text()
+                wiz_dxgi.set_detected_gpus([
+                    DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", 0x1002, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4"),
+                ])
+                after_gpu = wiz_dxgi.lbl_sum_gpus_val.text()
+                self.assertNotEqual(before_gpu, after_gpu)
+                self.assertIn("R9700", after_gpu)
+                wiz_dxgi.close()
+
+                # P2-8: RunConsoleView.create_preset_wizard_dialog() avoids sync detect_amd_gpus()
+                with mock.patch("rdna_launcher.gui.preset_wizard.detect_amd_gpus") as mock_det:
+                    dlg = win.view_run.create_preset_wizard_dialog()
+                    mock_det.assert_not_called()
+                    dlg.close()
+            finally:
+                win.quit_application()
+
 
 if __name__ == "__main__":
     unittest.main()

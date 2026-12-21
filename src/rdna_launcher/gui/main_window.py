@@ -630,8 +630,6 @@ class MainWindow(QMainWindow):
                 )
             self.view_models.set_models(entries)
             self.view_run.set_models(entries)
-            if not self.view_run.presets and any(m.complete for m in entries):
-                self.view_run.auto_generate_presets(emit_signal=True)
 
         self._run_async(
             lambda: self.scanner.scan(roots),

@@ -2,9 +2,82 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import struct
 import sys
+import tempfile
+import zlib
+from pathlib import Path
 
 from PySide6.QtWidgets import QWidget
+
+_CHECKMARK_PNG_CACHE: str | None = None
+
+
+def _ensure_checkmark_icon_url() -> str:
+    """Create a cached 16x16 anti-aliased white checkmark PNG for QCheckBox QSS."""
+    global _CHECKMARK_PNG_CACHE
+    if _CHECKMARK_PNG_CACHE is not None and Path(_CHECKMARK_PNG_CACHE).is_file():
+        return Path(_CHECKMARK_PNG_CACHE).as_posix()
+    size = 16
+    # Draw anti-aliased checkmark polyline (3.0, 8.2) -> (6.6, 11.8) -> (13.0, 4.4)
+    segs = (((3.0, 8.2), (6.6, 11.8)), ((6.6, 11.8), (13.0, 4.4)))
+    half_w = 1.05
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)
+        py = y + 0.5
+        for x in range(size):
+            px = x + 0.5
+            best_d = 999.0
+            for (x1, y1), (x2, y2) in segs:
+                dx, dy = x2 - x1, y2 - y1
+                denom = dx * dx + dy * dy
+                t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / denom))
+                cx, cy = x1 + t * dx, y1 + t * dy
+                d = ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+                if d < best_d:
+                    best_d = d
+            alpha = max(0.0, min(1.0, (half_w + 0.55 - best_d) / 1.0))
+            raw.extend((255, 255, 255, int(round(alpha * 255))))
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _chunk(b"IEND", b"")
+    )
+    tmp_path: str | None = None
+    try:
+        tmp_dir = Path(tempfile.gettempdir())
+        out_path = tmp_dir / "rdna_launcher_checkmark_16_v1.png"
+        if not out_path.is_file() or out_path.read_bytes() != png_bytes:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(tmp_dir),
+                prefix="rdna_launcher_ck_",
+                suffix=".png",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(png_bytes)
+                fh.flush()
+            os.replace(tmp_path, out_path)
+            tmp_path = None
+        _CHECKMARK_PNG_CACHE = str(out_path)
+        return out_path.as_posix()
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return ""
 
 DARK_PALETTE = {
     "window": "#12151A",
@@ -20,6 +93,7 @@ DARK_PALETTE = {
     "accent_soft": "#3B1E1E",
     "secondary": "#38BDF8",
     "secondary_soft": "#162C3B",
+    "info": "#60A5FA",
     "ok": "#22C55E",
     "ok_soft": "#143022",
     "warn": "#F59E0B",
@@ -53,6 +127,7 @@ LIGHT_PALETTE = {
     "accent_soft": "#FCEBE9",
     "secondary": "#0284C7",
     "secondary_soft": "#E0F2FE",
+    "info": "#2563EB",
     "ok": "#16A34A",
     "ok_soft": "#DCFCE7",
     "warn": "#D97706",
@@ -74,6 +149,11 @@ LIGHT_PALETTE = {
 
 
 def _build_qss(p: dict[str, str]) -> str:
+    check_url = _ensure_checkmark_icon_url()
+    if check_url:
+        check_image_css = f'image: url("{check_url}");'
+    else:
+        check_image_css = f"border: 4px solid {p['accent']}; background-color: #FFFFFF;"
     return f"""
 QWidget {{
     color: {p["text"]};
@@ -86,7 +166,7 @@ QMainWindow, QDialog, QWidget#centralRoot {{
 }}
 
 /* Elevated modal dialogs & dimmed backdrop for unmistakable visual separation */
-QDialog#setupWizardDialog, QDialog#presetEditorDialog {{
+QDialog#setupWizardDialog, QDialog#presetEditorDialog, QDialog#presetWizardDialog {{
     background-color: {p["dialog_bg"]};
     border: 1px solid {p["dialog_border"]};
 }}
@@ -400,13 +480,42 @@ QCheckBox::indicator {{
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid {p["border_strong"]};
+    border: 2px solid {p["border_strong"]};
     background-color: {p["input"]};
 }}
 
-QCheckBox::indicator:checked {{
-    background-color: {p["accent"]};
+QCheckBox::indicator:hover {{
     border-color: {p["accent"]};
+}}
+
+QCheckBox:disabled {{
+    color: {p["muted"]};
+}}
+
+QCheckBox::indicator:disabled {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid {p["border"]};
+    background-color: {p["card_alt"]};
+}}
+
+QCheckBox::indicator:checked {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid {p["accent"]};
+    background-color: {p["accent"]};
+    {check_image_css}
+}}
+
+QCheckBox::indicator:checked:disabled {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 2px solid {p["muted"]};
+    background-color: {p["muted"]};
+    {check_image_css if check_url else f"border: 4px solid {p['muted']}; background-color: {p['card_alt']};"}
 }}
 
 /* Progress bars */
@@ -443,6 +552,10 @@ QProgressBar[tone="warn"]::chunk {{
 
 QProgressBar[tone="error"]::chunk {{
     background-color: {p["error"]};
+}}
+
+QProgressBar[tone="info"]::chunk {{
+    background-color: {p["info"]};
 }}
 
 QProgressBar[tone="accent"]::chunk {{
@@ -593,16 +706,55 @@ QRadioButton {{
 }}
 
 QRadioButton::indicator {{
-    width: 15px;
-    height: 15px;
-    border-radius: 8px;
-    border: 1.5px solid {p["border_strong"]};
+    width: 16px;
+    height: 16px;
+    border-radius: 10px;
+    border: 2px solid {p["border_strong"]};
+    background-color: {p["input"]};
+}}
+
+QRadioButton::indicator:hover {{
+    border-color: {p["accent"]};
+}}
+
+QRadioButton:disabled {{
+    color: {p["muted"]};
+}}
+
+QRadioButton::indicator:disabled {{
+    width: 16px;
+    height: 16px;
+    border-radius: 10px;
+    border: 2px solid {p["border"]};
     background-color: {p["card_alt"]};
 }}
 
 QRadioButton::indicator:checked {{
-    border: 4px solid {p["accent"]};
-    background-color: #FFFFFF;
+    width: 16px;
+    height: 16px;
+    border-radius: 10px;
+    border: 2px solid {p["accent"]};
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0.0 #FFFFFF,
+        stop:0.38 #FFFFFF,
+        stop:0.44 {p["accent"]},
+        stop:1.0 {p["accent"]}
+    );
+}}
+
+QRadioButton::indicator:checked:disabled {{
+    width: 16px;
+    height: 16px;
+    border-radius: 10px;
+    border: 2px solid {p["muted"]};
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0.0 {p["card_alt"]},
+        stop:0.38 {p["card_alt"]},
+        stop:0.44 {p["muted"]},
+        stop:1.0 {p["muted"]}
+    );
 }}
 
 QPushButton[variant="segment"] {{

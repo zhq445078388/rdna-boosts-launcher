@@ -6,6 +6,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -32,6 +33,7 @@ from ..hardware.gpu_detect import DetectedAmdGpu
 from ..models.library import ModelEntry
 from .i18n import I18n
 from .preset_editor import PresetEditorDialog
+from .preset_wizard import PresetWizardDialog
 
 
 def _repolish(widget: QWidget) -> None:
@@ -104,6 +106,7 @@ class RunConsoleView(QWidget):
         self._server_state: str = "stopped"
         self._current_plan: DerivedPlan | None = None
         self._dark_theme: bool = True
+        self._open_wizard: PresetWizardDialog | None = None
 
         self._build_ui()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
@@ -197,13 +200,9 @@ class RunConsoleView(QWidget):
         title_col.addWidget(self.lbl_header_sub)
         hdr_lay.addLayout(title_col, 1)
 
-        self.btn_auto_gen = QPushButton()
-        self.btn_auto_gen.setProperty("variant", "secondary")
-        self.btn_auto_gen.clicked.connect(lambda _=False: self.auto_generate_presets())
         self.btn_new_preset = QPushButton()
         self.btn_new_preset.setProperty("variant", "primary")
-        self.btn_new_preset.clicked.connect(self.open_new_preset_dialog)
-        hdr_lay.addWidget(self.btn_auto_gen)
+        self.btn_new_preset.clicked.connect(self.open_new_preset_wizard)
         hdr_lay.addWidget(self.btn_new_preset)
         top_lay.addWidget(hdr_card)
 
@@ -223,8 +222,8 @@ class RunConsoleView(QWidget):
         self.empty_card = QFrame()
         self.empty_card.setProperty("card", "true")
         el = QVBoxLayout(self.empty_card)
-        el.setContentsMargins(24, 28, 24, 28)
-        el.setSpacing(6)
+        el.setContentsMargins(28, 36, 28, 36)
+        el.setSpacing(10)
         self.lbl_empty_title = QLabel()
         self.lbl_empty_title.setObjectName("cardTitle")
         self.lbl_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -232,8 +231,15 @@ class RunConsoleView(QWidget):
         self.lbl_empty_desc.setObjectName("mutedLabel")
         self.lbl_empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_empty_desc.setWordWrap(True)
+        self.btn_empty_new_wizard = QPushButton()
+        self.btn_empty_new_wizard.setProperty("variant", "primary")
+        self.btn_empty_new_wizard.setMinimumHeight(42)
+        self.btn_empty_new_wizard.setMinimumWidth(210)
+        self.btn_empty_new_wizard.clicked.connect(self.open_new_preset_wizard)
         el.addWidget(self.lbl_empty_title)
         el.addWidget(self.lbl_empty_desc)
+        el.addSpacing(6)
+        el.addWidget(self.btn_empty_new_wizard, 0, Qt.AlignmentFlag.AlignCenter)
         self.list_layout.addWidget(self.empty_card)
         self.list_layout.addStretch(1)
 
@@ -341,10 +347,14 @@ class RunConsoleView(QWidget):
 
     def set_devices(self, devices: list[HipDevice]) -> None:
         self._devices = list(devices)
+        if self._open_wizard is not None:
+            self._open_wizard.set_devices(self._devices)
         self._rebuild_preset_list()
 
     def set_detected_gpus(self, gpus: list[DetectedAmdGpu]) -> None:
         self._detected_gpus = list(gpus)
+        if self._open_wizard is not None:
+            self._open_wizard.set_detected_gpus(self._detected_gpus)
         self._rebuild_preset_list()
 
     def set_models(self, models: list[ModelEntry], select_path: str | None = None) -> None:
@@ -664,15 +674,38 @@ class RunConsoleView(QWidget):
         dlg.refresh_devices_requested.connect(self.refresh_devices_requested.emit)
         return dlg
 
-    def _exec_dialog(self, dlg: PresetEditorDialog) -> int:
+    def create_preset_wizard_dialog(self, *, allow_dxgi_fallback: bool = False) -> PresetWizardDialog:
+        # Pass cached detected_gpus (or [] when absent) so opening the wizard never blocks
+        # the UI thread with synchronous DXGI probing; live async updates arrive via set_detected_gpus().
+        dlg = PresetWizardDialog(
+            self._i18n,
+            models=self._models,
+            devices=self._devices,
+            detected_gpus=list(self._detected_gpus),
+            executable=self._executable,
+            host_ram_available_mib=self._host_ram_available_mib,
+            default_heatmap_dir=self._default_heatmap_dir,
+            dark_theme=self._dark_theme,
+            allow_dxgi_fallback=allow_dxgi_fallback,
+            parent=self,
+        )
+        dlg.refresh_devices_requested.connect(self.refresh_devices_requested.emit)
+        return dlg
+
+    def _exec_dialog(self, dlg: QDialog) -> int:
         host = self.window()
         if hasattr(host, "exec_modal_dialog"):
             return int(host.exec_modal_dialog(dlg))
         return int(dlg.exec())
 
-    def open_new_preset_dialog(self) -> LauncherPreset | None:
-        dlg = self.create_editor_dialog(None)
-        if self._exec_dialog(dlg) == PresetEditorDialog.DialogCode.Accepted and dlg.result_preset is not None:
+    def open_new_preset_wizard(self) -> LauncherPreset | None:
+        dlg = self.create_preset_wizard_dialog()
+        self._open_wizard = dlg
+        try:
+            accepted = self._exec_dialog(dlg) == PresetWizardDialog.DialogCode.Accepted
+        finally:
+            self._open_wizard = None
+        if accepted and dlg.result_preset is not None:
             new_p = dlg.result_preset
             self._presets.append(new_p)
             self._selected_preset_id = new_p.id
@@ -681,6 +714,9 @@ class RunConsoleView(QWidget):
             self.presets_changed.emit(list(self._presets))
             return new_p
         return None
+
+    def open_new_preset_dialog(self) -> LauncherPreset | None:
+        return self.open_new_preset_wizard()
 
     def open_edit_preset_dialog(self, preset_id: str) -> LauncherPreset | None:
         if self._is_busy_state() and preset_id == self._active_preset_id:
@@ -720,10 +756,10 @@ class RunConsoleView(QWidget):
         t = self._i18n.tr
         self.lbl_header_title.setText(t("preset.header.title"))
         self.lbl_header_sub.setText(t("preset.header.subtitle"))
-        self.btn_auto_gen.setText(t("preset.action.auto_gen"))
         self.btn_new_preset.setText(t("preset.action.new"))
         self.lbl_empty_title.setText(t("preset.empty.title"))
         self.lbl_empty_desc.setText(t("preset.empty.desc"))
+        self.btn_empty_new_wizard.setText(t("preset.empty.cta"))
         self.lbl_build_warn.setText(t("run.action.no_build"))
         self.lbl_card_logs.setText(t("run.card.logs"))
         self.btn_copy_api.setText(t("run.action.copy_api"))
