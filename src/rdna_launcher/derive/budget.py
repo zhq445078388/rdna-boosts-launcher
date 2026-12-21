@@ -191,6 +191,7 @@ def estimate_vram_budget(
     ) if is_moe else estimated_total
 
     wddm_shared_risk = False
+    moe_spill_active = False
     host_spill_mib = 0
     rec_lme_gib: int | None = None
     ram_for_moe_mib = max(0, int(host_ram_available_mib) - kv_ram_mib)
@@ -199,6 +200,7 @@ def estimate_vram_budget(
         fit_mode = "full_vram"
     elif is_moe and total_vram_mib > 0 and fixed_non_expert < usable_vram_mib:
         fit_mode = "moe_spill"
+        moe_spill_active = True
         host_spill_mib = max(0, estimated_total - usable_vram_mib)
         if host_ram_available_mib > 0:
             host_cap_gib = int(math.floor((ram_for_moe_mib / 1024.0) * c.host_limit_frac))
@@ -212,7 +214,11 @@ def estimate_vram_budget(
             wddm_shared_risk = True
 
     total_pinned_mib = host_spill_mib + kv_ram_mib
-    if host_ram_available_mib > 0 and total_pinned_mib > host_ram_available_mib * c.host_warn_frac:
+    host_ram_overflow = bool(host_ram_available_mib > 0 and total_pinned_mib > host_ram_available_mib)
+    if host_ram_overflow:
+        wddm_shared_risk = True
+        fit_mode = "oom_risk"
+    elif host_ram_available_mib > 0 and total_pinned_mib > host_ram_available_mib * c.host_warn_frac:
         wddm_shared_risk = True
 
     return VramBudget(
@@ -231,6 +237,8 @@ def estimate_vram_budget(
         fit_mode=fit_mode,
         recommended_lme_gib=rec_lme_gib,
         wddm_shared_risk=wddm_shared_risk,
+        host_ram_overflow=host_ram_overflow,
+        moe_spill_active=moe_spill_active,
         recurrent_state_mib=recurrent_state_mib,
         ple_host_mib=ple_host_mib,
         kv_unified=bool(config.kv_unified and max(1, int(config.n_parallel)) > 1),

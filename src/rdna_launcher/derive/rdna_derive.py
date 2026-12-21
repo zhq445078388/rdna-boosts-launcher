@@ -207,7 +207,9 @@ def derive_launch_plan(
     elif resolved.moe_offload_mode == "cmoe":
         use_cmoe = True
     else:  # "auto"
-        if resolved.cmoe_enabled or (model is not None and model.is_moe and budget.fit_mode == "moe_spill"):
+        if resolved.cmoe_enabled or (
+            model is not None and model.is_moe and (budget.fit_mode == "moe_spill" or budget.moe_spill_active)
+        ):
             use_cmoe = True
 
     if use_ncmoe and resolved.n_cpu_moe is not None:
@@ -385,7 +387,7 @@ def derive_launch_plan(
 
     # Budget warnings
     total_pinned_mib = budget.estimated_host_spill_mib + budget.kv_ram_mib
-    if budget.fit_mode == "oom_risk":
+    if budget.fit_mode == "oom_risk" and budget.estimated_total_mib > budget.usable_vram_mib:
         warnings.append(
             f"Estimated VRAM requirement ({budget.estimated_total_mib} MiB) exceeds usable VRAM "
             f"({budget.usable_vram_mib} MiB). Consider enabling -cmoe + -lme auto or lowering -c."

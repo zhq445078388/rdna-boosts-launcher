@@ -523,6 +523,142 @@ class TestDeriveEngine(unittest.TestCase):
         self.assertTrue(p_wddm.budget.wddm_shared_risk)
         self.assertTrue(any("MoE spill" in w and "KV RAM" in w for w in p_wddm.warnings))
 
+    def test_host_ram_overflow_sets_oom_risk_never_full_vram(self) -> None:
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=262144,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            ssm_inner_size=2048,
+            ssm_state_size=128,
+            ssm_conv_kernel=4,
+            dense_and_emb_bytes=int(2.90 * 1024 ** 3),
+            expert_bytes=int(17.00 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        # 16 slots × 1M unshared with KV paging on 64 GiB host RAM -> VRAM fits, RAM overflows!
+        p_over = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=16,
+                kv_unified=False,
+                kv_attendance_pool=True,
+                split_mode="layer",
+            ),
+            [_r9700(0), _r9700(1)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertLessEqual(p_over.budget.estimated_total_mib, p_over.budget.usable_vram_mib)
+        self.assertTrue(p_over.budget.host_ram_overflow)
+        self.assertTrue(p_over.budget.wddm_shared_risk)
+        self.assertEqual(p_over.budget.fit_mode, "oom_risk")
+        self.assertFalse(any("exceeds usable VRAM" in w for w in p_over.warnings))
+        self.assertTrue(any("MoE spill" in w and "KV RAM" in w for w in p_over.warnings))
+
+        # Checking kv_unified=True drops KV RAM to 1× (~8.12 GiB) -> fits cleanly!
+        p_shared = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=16,
+                kv_unified=True,
+                kv_attendance_pool=True,
+                split_mode="layer",
+            ),
+            [_r9700(0), _r9700(1)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertFalse(p_shared.budget.host_ram_overflow)
+        self.assertFalse(p_shared.budget.wddm_shared_risk)
+        self.assertEqual(p_shared.budget.fit_mode, "full_vram")
+
+    def test_moe_spill_plus_host_ram_overflow_keeps_cmoe_and_lme(self) -> None:
+        big_moe = GgufInfo(
+            path=Path("big_moe.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=262144,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(4.0 * 1024 ** 3),
+            expert_bytes=int(80.0 * 1024 ** 3),
+            ple_bytes=0,
+            total_size_bytes=int(84.0 * 1024 ** 3),
+        )
+        p = derive_launch_plan(
+            LaunchConfig(
+                model_path="big_moe.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=4,
+                kv_unified=False,
+                kv_attendance_pool=True,
+                split_mode="layer",
+                moe_offload_mode="auto",
+            ),
+            [_r9700(0), _r9700(1)],
+            big_moe,
+            host_ram_available_mib=50 * 1024,
+        )
+        self.assertGreater(p.budget.estimated_total_mib, p.budget.usable_vram_mib)
+        self.assertTrue(p.budget.host_ram_overflow)
+        self.assertTrue(p.budget.moe_spill_active)
+        self.assertEqual(p.budget.fit_mode, "oom_risk")
+        self.assertIn("-cmoe", p.argv)
+        self.assertIn("-lme", p.argv)
+        self.assertIsNotNone(p.budget.recommended_lme_gib)
+
+        # Pure VRAM OOM (fixed_non_expert >= usable_vram) must NOT set moe_spill_active.
+        huge_dense_moe = GgufInfo(
+            path=Path("huge_dense_moe.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=262144,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            dense_and_emb_bytes=int(70.0 * 1024 ** 3),
+            expert_bytes=int(20.0 * 1024 ** 3),
+            total_size_bytes=int(90.0 * 1024 ** 3),
+        )
+        p_pure_oom = derive_launch_plan(
+            LaunchConfig(model_path="huge_dense_moe.gguf", moe_offload_mode="auto"),
+            [_r9700(0), _r9700(1)],
+            huge_dense_moe,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertEqual(p_pure_oom.budget.fit_mode, "oom_risk")
+        self.assertFalse(p_pure_oom.budget.moe_spill_active)
+
     def test_flash_attn_always_emitted_even_when_false(self) -> None:
         p = derive_launch_plan(
             LaunchConfig(

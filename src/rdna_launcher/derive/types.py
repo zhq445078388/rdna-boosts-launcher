@@ -107,6 +107,8 @@ class VramBudget:
     # Recommended integer GiB for `-lme <N>` (non-swappable pinned host RAM).
     recommended_lme_gib: int | None = None
     wddm_shared_risk: bool = False
+    host_ram_overflow: bool = False
+    moe_spill_active: bool = False
     recurrent_state_mib: int = 0
     ple_host_mib: int = 0
     kv_unified: bool = False

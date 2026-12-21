@@ -1986,8 +1986,9 @@ class TestNativeGui(unittest.TestCase):
                 self.assertIn("MiB", vram_pool)
                 pool_mib = int(vram_pool.split("MiB")[0].strip())
                 self.assertLess(pool_mib, 250)
-                self.assertIn("8 槽独享" if lang == "zh" else "8 dedicated", wiz.lbl_s3_kv_ram_val.text())
-                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                self.assertIn("8 槽独享 × 8.12 GiB" if lang == "zh" else "8 slots × 8.12 GiB", wiz.lbl_s3_kv_ram_val.text())
+                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
 
                 # Step 4 always emits -fa on
                 self.assertTrue(wiz.export_config()["flash_attn"])
@@ -2046,6 +2047,326 @@ class TestNativeGui(unittest.TestCase):
                     self.assertEqual(crushed, [], f"Crushed editor controls ({lang}): {crushed}")
             finally:
                 ed.close()
+
+    def test_host_ram_overflow_badges_bars_tip_and_split_breakdowns(self) -> None:
+        import re
+        from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit, QSpinBox
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, get_stylesheet
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        app = self.app
+        app.setStyleSheet(get_stylesheet(DARK_PALETTE))
+        q4_info = GgufInfo(
+            path=Path("qwen4-35b-a3b-q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=262144,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            ssm_inner_size=2048,
+            ssm_state_size=128,
+            ssm_conv_kernel=4,
+            quant_label="Q4_K_M",
+            dense_and_emb_bytes=int(2.90 * 1024 ** 3),
+            expert_bytes=int(17.00 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        m_q4 = ModelEntry(
+            model_id="m_q4",
+            display_name="Qwen4-35B-A3B",
+            family_name="Qwen4-35B-A3B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=q4_info.path,
+            directory=Path("/models/q4"),
+            shards=[q4_info.path],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=q4_info.total_size_bytes,
+            info=q4_info,
+            tags=["moe", "qwen4exp"],
+        )
+        devs = [
+            HipDevice(id="ROCm0", index=0, name="AMD Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=31500),
+            HipDevice(id="ROCm1", index=1, name="AMD Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=31500),
+        ]
+
+        for lang in ("zh", "en"):
+            i18n = I18n(lang)
+            wiz = PresetWizardDialog(
+                i18n,
+                models=[m_q4],
+                devices=devs,
+                host_ram_available_mib=64 * 1024,
+            )
+            try:
+                wiz._family_buttons["Qwen4-35B-A3B"].setChecked(True)
+                for _, chk in wiz._gpu_checks:
+                    chk.setChecked(True)
+                wiz.set_step(2)
+                wiz._ctx_buttons[1048576].click()
+                wiz._slot_buttons[16].click()
+                wiz.combo_kv.setCurrentIndex(wiz.combo_kv.findData("k8v4"))
+                wiz.chk_kv_unified.setChecked(False)
+                wiz.chk_kv_pool.setChecked(True)
+                app.processEvents()
+
+                # Pure host RAM overflow: VRAM fits, NO bogus -cmoe!
+                cfg_exp = wiz.export_config()
+                self.assertEqual(cfg_exp["moe_offload_mode"], "none")
+                self.assertEqual(cfg_exp["lme_mode"], "off")
+                self.assertEqual(cfg_exp["preset"], "full_vram_fast")
+
+                # Step 3 badge, multi-slot RAM breakdown & red tip
+                self.assertEqual(wiz.badge_s3_fit.property("pill"), "error")
+                self.assertEqual(
+                    wiz.badge_s3_fit.text(),
+                    "内存不足（超物理内存）" if lang == "zh" else "Host RAM OOM Risk",
+                )
+                self.assertIn(
+                    "16 槽独享 × 8.12 GiB" if lang == "zh" else "16 slots × 8.12 GiB",
+                    wiz.lbl_s3_kv_ram_val.text(),
+                )
+                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                self.assertEqual(wiz.lbl_s3_kv_tip.objectName(), "errorLabel")
+                self.assertIn(
+                    "复用一个槽位" if lang == "zh" else "Share one KV pool",
+                    wiz.lbl_s3_kv_tip.text(),
+                )
+                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
+
+                # Step 4: badge, unclamped bar tones, and STRICTLY separated breakdowns
+                wiz.set_step(3)
+                app.processEvents()
+                assert wiz._current_plan is not None
+                b_over = wiz._current_plan.budget
+                self.assertTrue(b_over.host_ram_overflow)
+                self.assertEqual(b_over.fit_mode, "oom_risk")
+                self.assertEqual(wiz.badge_fit.property("pill"), "error")
+                self.assertEqual(wiz.bar_b_ram.property("tone"), "error")
+                self.assertEqual(wiz.bar_b_ram.value(), 100)
+                self.assertEqual(wiz.bar_b_vram.property("tone"), "ok")
+
+                ram_gib_str = f"{b_over.kv_ram_mib / 1024.0:.2f} GiB"
+                vram_bd = wiz.lbl_b_vram_breakdown.text()
+                ram_bd = wiz.lbl_b_ram_breakdown.text()
+                self.assertIsNone(re.search(r"\bRAM\b", vram_bd))
+                self.assertNotIn("锁页内存", vram_bd)
+                self.assertNotIn("pinned", vram_bd.lower())
+                self.assertNotIn(ram_gib_str, vram_bd)
+                self.assertIn(ram_gib_str, ram_bd)
+                self.assertNotIn("-lme", ram_bd)  # P2-1: hide zero MoE spill when only KV RAM is pinned
+                for forbidden in ("计算缓冲", "SSM", "权重", "Compute scratch", "weights"):
+                    self.assertNotIn(forbidden, ram_bd)
+                self.assertTrue(wiz.lbl_b_ple_note.isVisibleTo(wiz))
+                self.assertIn("PLE", wiz.lbl_b_ple_note.text())
+
+                # Checking "Share one KV pool" drops RAM back to fit cleanly
+                wiz.set_step(2)
+                wiz.chk_kv_unified.setChecked(True)
+                app.processEvents()
+                self.assertEqual(wiz.badge_s3_fit.property("pill"), "ok")
+                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                wiz.set_step(3)
+                app.processEvents()
+                assert wiz._current_plan is not None
+                self.assertFalse(wiz._current_plan.budget.host_ram_overflow)
+                self.assertEqual(wiz._current_plan.budget.fit_mode, "full_vram")
+                self.assertEqual(wiz.badge_fit.property("pill"), "ok")
+                self.assertEqual(wiz.bar_b_ram.property("tone"), "info")
+
+                # Unclamped VRAM > 100% turns bar_b_vram red ("error")!
+                wiz.set_step(2)
+                wiz.chk_kv_unified.setChecked(False)
+                wiz.chk_kv_pool.setChecked(False)
+                wiz.set_step(3)
+                app.processEvents()
+                self.assertEqual(wiz.bar_b_vram.value(), 100)
+                self.assertEqual(wiz.bar_b_vram.property("tone"), "error")
+
+                # Geometry check on Step 3 & Step 4 at 900x740 and 820x620
+                wiz.show()
+                for w, h in ((900, 740), (820, 620)):
+                    wiz.resize(w, h)
+                    for step in (2, 3):
+                        wiz.set_step(step)
+                        app.processEvents()
+                        crushed = []
+                        for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                            min_h = 20 if cls is QCheckBox else 22
+                            for ctrl in wiz.findChildren(cls):
+                                if ctrl.isVisible() and ctrl.height() < min_h:
+                                    crushed.append((step, w, h, cls.__name__, ctrl.height()))
+                        self.assertEqual(crushed, [], f"Crushed wizard controls ({lang}): {crushed}")
+            finally:
+                wiz.close()
+
+            # PresetEditorDialog: separate breakdowns + unclamped bars + RAM OOM pill + geometry
+            ed = PresetEditorDialog(i18n, models=[m_q4], devices=devs, host_ram_available_mib=64 * 1024)
+            try:
+                ed.apply_config({
+                    "model_path": str(q4_info.path),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "context_size": 1048576,
+                    "kv_quant": "k8v4",
+                    "n_parallel": 16,
+                    "kv_unified": False,
+                    "kv_attendance_pool": True,
+                })
+                assert ed.current_plan is not None
+                b_ed = ed.current_plan.budget
+                self.assertTrue(b_ed.host_ram_overflow)
+                self.assertEqual(ed.badge_fit.property("pill"), "error")
+                self.assertEqual(ed.bar_b_ram.property("tone"), "error")
+                self.assertEqual(ed.bar_b_vram.property("tone"), "ok")
+                ed_ram_gib = f"{b_ed.kv_ram_mib / 1024.0:.2f} GiB"
+                self.assertIsNone(re.search(r"\bRAM\b", ed.lbl_b_vram_breakdown.text()))
+                self.assertNotIn("锁页内存", ed.lbl_b_vram_breakdown.text())
+                self.assertNotIn(ed_ram_gib, ed.lbl_b_vram_breakdown.text())
+                self.assertIn(ed_ram_gib, ed.lbl_b_ram_breakdown.text())
+                self.assertNotIn("-lme", ed.lbl_b_ram_breakdown.text())  # P2-1: hide zero MoE spill
+                for forbidden in ("计算缓冲", "SSM", "权重", "Compute scratch", "weights"):
+                    self.assertNotIn(forbidden, ed.lbl_b_ram_breakdown.text())
+                self.assertTrue(ed.lbl_b_ple_note.isVisibleTo(ed))
+
+                # Live PresetEditorDialog.retranslate() switching zh <-> en
+                alt_lang = "en" if lang == "zh" else "zh"
+                i18n.set_language(alt_lang)
+                ed.retranslate()
+                app.processEvents()
+                self.assertEqual(
+                    ed.badge_fit.text(),
+                    "Host RAM OOM Risk" if alt_lang == "en" else "内存不足（超物理内存）",
+                )
+                self.assertIn("VRAM breakdown:" if alt_lang == "en" else "显存明细：", ed.lbl_b_vram_breakdown.text())
+                self.assertIn("RAM breakdown:" if alt_lang == "en" else "内存明细：", ed.lbl_b_ram_breakdown.text())
+                i18n.set_language(lang)
+                ed.retranslate()
+                app.processEvents()
+
+                ed.show()
+                min_sz = ed.minimumSize()
+                for w, h in ((1120, 740), (min_sz.width(), min_sz.height())):
+                    ed.resize(w, h)
+                    app.processEvents()
+                    crushed = []
+                    for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                        for ctrl in ed.findChildren(cls):
+                            if ctrl.isVisible() and ctrl.height() < 22:
+                                crushed.append((w, h, cls.__name__, ctrl.height()))
+                    self.assertEqual(crushed, [], f"Crushed editor controls ({lang}): {crushed}")
+            finally:
+                ed.close()
+
+            # P2-3: ram_tight (85%-100%, full_vram) and both_oom (BigMoE on 50 GiB RAM)
+            ed_tight = PresetEditorDialog(i18n, models=[m_q4], devices=devs, host_ram_available_mib=140 * 1024)
+            try:
+                ed_tight.apply_config({
+                    "model_path": str(q4_info.path),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "context_size": 1048576,
+                    "kv_quant": "k8v4",
+                    "n_parallel": 16,
+                    "kv_unified": False,
+                    "kv_attendance_pool": True,
+                })
+                assert ed_tight.current_plan is not None
+                self.assertFalse(ed_tight.current_plan.budget.host_ram_overflow)
+                self.assertTrue(ed_tight.current_plan.budget.wddm_shared_risk)
+                self.assertEqual(ed_tight.current_plan.budget.fit_mode, "full_vram")
+                self.assertEqual(ed_tight.badge_fit.property("pill"), "warn")
+                self.assertEqual(
+                    ed_tight.badge_fit.text(),
+                    "内存偏紧（>85%）" if lang == "zh" else "Host RAM Tight (>85%)",
+                )
+                self.assertEqual(ed_tight.bar_b_ram.property("tone"), "warn")
+            finally:
+                ed_tight.close()
+
+            big_info = GgufInfo(
+                path=Path("big_moe.gguf"),
+                architecture="qwen4exp",
+                block_count=40,
+                full_attention_interval=4,
+                kv_layer_count=10,
+                context_length=262144,
+                embedding_length=2048,
+                head_count=16,
+                head_count_kv=2,
+                key_length=256,
+                value_length=256,
+                is_moe=True,
+                compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+                indexer_top_k=2048,
+                quant_label="Q4_K_M",
+                dense_and_emb_bytes=int(4.0 * 1024 ** 3),
+                expert_bytes=int(80.0 * 1024 ** 3),
+                ple_bytes=0,
+                total_size_bytes=int(84.0 * 1024 ** 3),
+            )
+            m_big = ModelEntry(
+                model_id="m_big",
+                display_name="BigMoE",
+                family_name="BigMoE",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=big_info.path,
+                directory=Path("/models/big"),
+                shards=[big_info.path],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=big_info.total_size_bytes,
+                info=big_info,
+                tags=["moe", "qwen4exp"],
+            )
+            ed_both = PresetEditorDialog(i18n, models=[m_big], devices=devs, host_ram_available_mib=50 * 1024)
+            try:
+                ed_both.apply_config({
+                    "model_path": str(big_info.path),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "context_size": 1048576,
+                    "kv_quant": "k8v4",
+                    "n_parallel": 4,
+                    "kv_unified": False,
+                    "kv_attendance_pool": True,
+                    "moe_offload_mode": "auto",
+                })
+                assert ed_both.current_plan is not None
+                b_both = ed_both.current_plan.budget
+                self.assertTrue(b_both.host_ram_overflow)
+                self.assertTrue(b_both.moe_spill_active)
+                self.assertEqual(b_both.fit_mode, "oom_risk")
+                self.assertIn("-cmoe", ed_both.current_plan.argv)
+                self.assertIn("-lme", ed_both.current_plan.argv)
+                self.assertEqual(ed_both.badge_fit.property("pill"), "error")
+                self.assertEqual(
+                    ed_both.badge_fit.text(),
+                    "显存与内存均超限" if lang == "zh" else "VRAM & RAM OOM Risk",
+                )
+                self.assertEqual(ed_both.bar_b_vram.property("tone"), "error")
+                self.assertEqual(ed_both.bar_b_ram.property("tone"), "error")
+                self.assertIn("-lme", ed_both.lbl_b_ram_breakdown.text())
+            finally:
+                ed_both.close()
 
 
 if __name__ == "__main__":

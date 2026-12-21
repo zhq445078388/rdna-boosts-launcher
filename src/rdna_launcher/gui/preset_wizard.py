@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,34 @@ def _fmt_ctx_short(ctx: int) -> str:
     return str(ctx)
 
 
+def resolve_fit_badge(budget: VramBudget, tr: Callable[[str], str]) -> tuple[str, str]:
+    """Return ``(badge_text, pill_tone)`` distinguishing VRAM OOM vs Host RAM OOM."""
+    vram_over = bool(budget.total_vram_mib > 0 and budget.estimated_total_mib > budget.usable_vram_mib)
+    ram_over = bool(budget.host_ram_overflow)
+    if ram_over and vram_over:
+        return tr("run.budget.fit.both_oom"), "error"
+    if ram_over:
+        return tr("run.budget.fit.ram_oom"), "error"
+    if not ram_over and budget.wddm_shared_risk and budget.fit_mode == "full_vram":
+        return tr("run.budget.fit.ram_tight"), "warn"
+    tone = "ok" if budget.fit_mode == "full_vram" else ("warn" if budget.fit_mode == "moe_spill" else "error")
+    return tr(f"run.budget.fit.{budget.fit_mode}"), tone
+
+
+def compute_bar_pct_and_tone(used_mib: int, avail_mib: int, *, normal_tone: str = "ok") -> tuple[int, str]:
+    """Return ``(clamped_0_100_value, tone)`` derived from the UNCLAMPED percentage."""
+    denom = max(1, int(avail_mib))
+    raw_pct = (max(0, int(used_mib)) / denom) * 100.0
+    bar_val = min(100, int(round(raw_pct)))
+    if raw_pct > 100.0:
+        tone = "error"
+    elif raw_pct > 85.0:
+        tone = "warn"
+    else:
+        tone = normal_tone
+    return bar_val, tone
+
+
 def format_kv_live_readout(
     budget: VramBudget,
     *,
@@ -94,22 +123,38 @@ def format_kv_live_readout(
             if is_zh
             else f"{_fmt_mib(budget.kv_vram_mib)} (hot pool)"
         )
+        tip = ""
         if slots > 1:
             if budget.kv_unified:
                 kv_ram = (
-                    f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽共享）"
+                    f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽共享 {ctx_tag} 池）"
                     if is_zh
-                    else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} slots shared)"
+                    else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} slots shared {ctx_tag} pool)"
                 )
             else:
+                per_slot_str = _fmt_mib(int(round(budget.kv_ram_mib / float(slots))))
+                tot_ram_str = _fmt_mib(budget.kv_ram_mib)
                 kv_ram = (
-                    f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽独享）"
+                    f"{tot_ram_str}（{slots} 槽独享 × {per_slot_str}）"
                     if is_zh
-                    else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} dedicated)"
+                    else f"{tot_ram_str} ({slots} slots × {per_slot_str})"
                 )
+                if budget.host_ram_overflow or budget.wddm_shared_risk or budget.kv_ram_mib >= 32768:
+                    if is_zh:
+                        prefix = "内存超限：" if budget.host_ram_overflow else "提示："
+                        tip = (
+                            f"{prefix}当前 {slots} 槽各自独享 {ctx_tag} 上下文，完整 KV 共占 {tot_ram_str} 系统内存；"
+                            f"勾选上方「复用一个槽位」让 {slots} 槽共享 1 份池，KV 内存可立即降至 {per_slot_str}。"
+                        )
+                    else:
+                        prefix = "RAM OOM: " if budget.host_ram_overflow else "Tip: "
+                        tip = (
+                            f"{prefix}{slots} dedicated {ctx_tag} slots require {tot_ram_str} pinned host RAM; "
+                            f'check "Share one KV pool across slots (-kvu)" above to drop KV RAM to {per_slot_str}.'
+                        )
         else:
             kv_ram = _fmt_mib(budget.kv_ram_mib)
-        return kv_vram, kv_ram, ""
+        return kv_vram, kv_ram, tip
 
     kv_ram = _fmt_mib(budget.kv_ram_mib)
     if slots > 1 and not budget.kv_unified:
@@ -147,6 +192,88 @@ def format_kv_live_readout(
         return kv_vram, kv_ram, ""
 
     return _fmt_mib(budget.kv_vram_mib), kv_ram, ""
+
+
+def format_budget_breakdowns(
+    budget: VramBudget,
+    *,
+    n_slots: int,
+    ctx_size: int,
+    tr: Callable[..., str],
+    is_zh: bool,
+) -> tuple[str, str]:
+    """Return strictly separated ``(vram_breakdown_text, ram_breakdown_text)``."""
+    slots = max(1, int(n_slots))
+    ctx_tag = _fmt_ctx_short(max(0, int(ctx_size)))
+
+    # 1) GPU VRAM breakdown (zero host RAM items!)
+    w_txt = f"{budget.model_weights_mib / 1024.0:.2f} GiB"
+    if budget.ple_host_mib > 0:
+        w_txt += f"（{tr('pwiz.step4.excl_ple_hint')}）" if is_zh else f" ({tr('pwiz.step4.excl_ple_hint')})"
+
+    if budget.kv_pool_active:
+        kv_vram_txt = f"{_fmt_mib(budget.kv_vram_mib)}{tr('pwiz.step4.kv_paged_tag')}"
+    elif slots > 1 and not budget.kv_unified:
+        per_slot_str = _fmt_mib(int(round(budget.kv_vram_mib / float(slots))))
+        kv_vram_txt = (
+            f"{_fmt_mib(budget.kv_vram_mib)}（{slots} 槽独享 × {per_slot_str}）"
+            if is_zh
+            else f"{_fmt_mib(budget.kv_vram_mib)} ({slots} slots × {per_slot_str})"
+        )
+    elif slots > 1 and budget.kv_unified:
+        kv_vram_txt = (
+            f"{_fmt_mib(budget.kv_vram_mib)}（{slots} 槽共享 {ctx_tag} 池）"
+            if is_zh
+            else f"{_fmt_mib(budget.kv_vram_mib)} ({slots} slots shared {ctx_tag} pool)"
+        )
+    else:
+        kv_vram_txt = _fmt_mib(budget.kv_vram_mib)
+
+    ssm_txt = tr("pwiz.step4.ssm_part", ssm=f"{budget.recurrent_state_mib / 1024.0:.2f} GiB") if budget.recurrent_state_mib > 0 else ""
+    scratch_txt = f"{budget.compute_scratch_mib / 1024.0:.2f} GiB"
+    extra_parts: list[str] = []
+    if budget.mtp_overhead_mib > 0:
+        extra_parts.append(f"MTP {budget.mtp_overhead_mib / 1024.0:.2f} GiB")
+    if budget.mmproj_overhead_mib > 0:
+        extra_parts.append(f"mmproj {budget.mmproj_overhead_mib / 1024.0:.2f} GiB")
+    extra_txt = (" · " + " · ".join(extra_parts)) if extra_parts else ""
+    vram_breakdown = tr(
+        "pwiz.step4.vram_breakdown",
+        weights=w_txt,
+        kv=kv_vram_txt,
+        ssm=ssm_txt,
+        scratch=scratch_txt,
+        extra=extra_txt,
+    )
+
+    # 2) Host RAM breakdown (zero GPU VRAM items!)
+    if budget.kv_ram_mib <= 0 and budget.estimated_host_spill_mib <= 0:
+        ram_breakdown = tr("pwiz.step4.ram_breakdown_none")
+    else:
+        ram_parts: list[str] = []
+        if budget.kv_ram_mib > 0:
+            if budget.kv_pool_active and slots > 1:
+                if budget.kv_unified:
+                    kv_ram_txt = (
+                        f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽共享 {ctx_tag} 池）"
+                        if is_zh
+                        else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} slots shared {ctx_tag} pool)"
+                    )
+                else:
+                    per_slot_str = _fmt_mib(int(round(budget.kv_ram_mib / float(slots))))
+                    kv_ram_txt = (
+                        f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽独享 × {per_slot_str}）"
+                        if is_zh
+                        else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} slots × {per_slot_str})"
+                    )
+            else:
+                kv_ram_txt = _fmt_mib(budget.kv_ram_mib)
+            ram_parts.append(tr("pwiz.step4.ram_kv_part", kv=kv_ram_txt))
+        if budget.estimated_host_spill_mib > 0:
+            ram_parts.append(tr("pwiz.step4.ram_spill_part", spill=_fmt_mib(budget.estimated_host_spill_mib)))
+        ram_breakdown = tr("pwiz.step4.ram_breakdown", items=" · ".join(ram_parts))
+
+    return vram_breakdown, ram_breakdown
 
 
 def _effective_family(m: ModelEntry) -> str:
@@ -1103,6 +1230,7 @@ class PresetWizardDialog(QDialog):
         bhdr.addWidget(self.badge_fit)
         bl.addLayout(bhdr)
 
+        # Section 1 — GPU VRAM
         vrow = QHBoxLayout()
         self.lbl_b_vram = QLabel()
         self.lbl_b_vram.setMinimumWidth(116)
@@ -1117,6 +1245,19 @@ class PresetWizardDialog(QDialog):
         vrow.addWidget(self.lbl_b_vram_val)
         bl.addLayout(vrow)
 
+        self.lbl_b_vram_breakdown = QLabel("")
+        self.lbl_b_vram_breakdown.setObjectName("mutedLabel")
+        self.lbl_b_vram_breakdown.setWordWrap(True)
+        bl.addWidget(self.lbl_b_vram_breakdown)
+
+        bud_sep = QFrame()
+        bud_sep.setFrameShape(QFrame.Shape.HLine)
+        bud_sep.setFrameShadow(QFrame.Shadow.Plain)
+        bud_sep.setFixedHeight(1)
+        bud_sep.setStyleSheet("background-color: rgba(148, 163, 184, 0.22); border: none; margin: 2px 0;")
+        bl.addWidget(bud_sep)
+
+        # Section 2 — Host RAM
         rrow = QHBoxLayout()
         self.lbl_b_ram = QLabel()
         self.lbl_b_ram.setMinimumWidth(116)
@@ -1131,10 +1272,10 @@ class PresetWizardDialog(QDialog):
         rrow.addWidget(self.lbl_b_ram_val)
         bl.addLayout(rrow)
 
-        self.lbl_b_breakdown = QLabel("")
-        self.lbl_b_breakdown.setObjectName("mutedLabel")
-        self.lbl_b_breakdown.setWordWrap(True)
-        bl.addWidget(self.lbl_b_breakdown)
+        self.lbl_b_ram_breakdown = QLabel("")
+        self.lbl_b_ram_breakdown.setObjectName("mutedLabel")
+        self.lbl_b_ram_breakdown.setWordWrap(True)
+        bl.addWidget(self.lbl_b_ram_breakdown)
 
         self.lbl_b_ple_note = QLabel("")
         self.lbl_b_ple_note.setObjectName("mutedLabel")
@@ -1617,7 +1758,7 @@ class PresetWizardDialog(QDialog):
             m.info,
             host_ram_available_mib=self._host_ram_available_mib,
         )
-        return budget.fit_mode != "full_vram"
+        return budget.estimated_total_mib > budget.usable_vram_mib
 
     def _refresh_step3_live_budget(self) -> None:
         if not hasattr(self, "lbl_s3_kv_vram_val"):
@@ -1643,9 +1784,9 @@ class PresetWizardDialog(QDialog):
             reason = budget.kv_pool_reason_zh if is_zh else budget.kv_pool_reason_en
             self.lbl_kv_pool_hint.setText(reason or t("pwiz.step3.kv_pool_hint"))
 
-        self.badge_s3_fit.setText(t(f"run.budget.fit.{budget.fit_mode}"))
-        tone = "ok" if budget.fit_mode == "full_vram" else ("warn" if budget.fit_mode == "moe_spill" else "error")
-        self.badge_s3_fit.setProperty("pill", tone)
+        fit_txt, fit_tone = resolve_fit_badge(budget, t)
+        self.badge_s3_fit.setText(fit_txt)
+        self.badge_s3_fit.setProperty("pill", fit_tone)
         _repolish(self.badge_s3_fit)
 
         pool_hot_vram_mib = 0
@@ -1660,6 +1801,8 @@ class PresetWizardDialog(QDialog):
         )
         self.lbl_s3_kv_vram_val.setText(kv_vram_txt)
         self.lbl_s3_kv_ram_val.setText(kv_ram_txt)
+        self.lbl_s3_kv_tip.setObjectName("errorLabel" if budget.host_ram_overflow else "warningLabel")
+        _repolish(self.lbl_s3_kv_tip)
         self.lbl_s3_kv_tip.setText(kv_tip)
         self.lbl_s3_kv_tip.setVisible(bool(kv_tip))
         tot_v = max(0, budget.usable_vram_mib)
@@ -1887,15 +2030,16 @@ class PresetWizardDialog(QDialog):
         )
         self._current_plan = plan
         b = plan.budget
-        self.badge_fit.setText(t(f"run.budget.fit.{b.fit_mode}"))
-        tone = "ok" if b.fit_mode == "full_vram" else ("warn" if b.fit_mode == "moe_spill" else "error")
-        self.badge_fit.setProperty("pill", tone)
+        is_zh = self._i18n.language != "en"
+        fit_txt, fit_tone = resolve_fit_badge(b, t)
+        self.badge_fit.setText(fit_txt)
+        self.badge_fit.setProperty("pill", fit_tone)
         _repolish(self.badge_fit)
 
         usable_v = max(1, b.usable_vram_mib if b.usable_vram_mib > 0 else b.total_vram_mib)
-        vram_pct = min(100, int(round((b.estimated_total_mib / usable_v) * 100.0)))
+        vram_pct, vram_tone = compute_bar_pct_and_tone(b.estimated_total_mib, usable_v, normal_tone="ok")
         self.bar_b_vram.setValue(vram_pct)
-        self.bar_b_vram.setProperty("tone", "ok" if vram_pct <= 85 else ("warn" if vram_pct <= 100 else "error"))
+        self.bar_b_vram.setProperty("tone", vram_tone)
         _repolish(self.bar_b_vram)
         self.lbl_b_vram_val.setText(
             f"{b.estimated_total_mib / 1024.0:.1f} / {usable_v / 1024.0:.1f} GiB"
@@ -1910,35 +2054,24 @@ class PresetWizardDialog(QDialog):
         locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
         locked_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
-        ram_pct = min(100, int(round((locked_mib / ram_avail) * 100.0)))
+        ram_pct, ram_tone = compute_bar_pct_and_tone(locked_mib, ram_avail, normal_tone="info")
         self.bar_b_ram.setValue(ram_pct)
-        self.bar_b_ram.setProperty("tone", "accent" if ram_pct > 75 else "info")
+        self.bar_b_ram.setProperty("tone", ram_tone)
         _repolish(self.bar_b_ram)
         if locked_mib <= 0:
             self.lbl_b_ram_val.setText(t("pwiz.step4.lme_zero"))
         else:
             self.lbl_b_ram_val.setText(f"{locked_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
 
-        w_txt = f"{b.model_weights_mib / 1024.0:.2f} GiB"
-        if b.ple_host_mib > 0:
-            w_txt += f" ({t('pwiz.step4.excl_ple_hint')})"
-        if b.kv_pool_active:
-            kv_txt = f"{_fmt_mib(b.kv_vram_mib)}{t('pwiz.step4.kv_paged_tag')} / RAM {_fmt_mib(b.kv_ram_mib)}"
-        else:
-            kv_txt = f"{b.kv_vram_mib / 1024.0:.2f} GiB"
-            if int(self.spin_np.value()) > 1:
-                kv_txt += t("pwiz.step4.kv_shared_tag" if b.kv_unified else "pwiz.step4.kv_dedicated_tag")
-        ssm_txt = t("pwiz.step4.ssm_part", ssm=f"{b.recurrent_state_mib / 1024.0:.2f} GiB") if b.recurrent_state_mib > 0 else ""
-        scratch_txt = f"{b.compute_scratch_mib / 1024.0:.2f} GiB"
-        extra_parts: list[str] = []
-        if b.mtp_overhead_mib > 0:
-            extra_parts.append(f"MTP {b.mtp_overhead_mib / 1024.0:.2f} GiB")
-        if b.mmproj_overhead_mib > 0:
-            extra_parts.append(f"mmproj {b.mmproj_overhead_mib / 1024.0:.2f} GiB")
-        extra_txt = (" · " + " · ".join(extra_parts)) if extra_parts else ""
-        self.lbl_b_breakdown.setText(
-            t("pwiz.step4.breakdown", weights=w_txt, kv=kv_txt, ssm=ssm_txt, scratch=scratch_txt, extra=extra_txt)
+        vram_bd, ram_bd = format_budget_breakdowns(
+            b,
+            n_slots=int(self.spin_np.value()),
+            ctx_size=plan.resolved_config.context_size,
+            tr=t,
+            is_zh=is_zh,
         )
+        self.lbl_b_vram_breakdown.setText(vram_bd)
+        self.lbl_b_ram_breakdown.setText(ram_bd)
         if b.ple_host_mib > 0:
             self.lbl_b_ple_note.setText(t("pwiz.step4.ple_note", gib=f"{b.ple_host_mib / 1024.0:.2f}"))
             self.lbl_b_ple_note.setVisible(True)
@@ -2100,7 +2233,7 @@ class PresetWizardDialog(QDialog):
         self.lbl_sum_ctx_cap.setText(t("preset.col.ctx"))
         self.lbl_budget_title.setText(t("run.card.budget"))
         self.lbl_b_vram.setText(t("run.budget.vram"))
-        self.lbl_b_ram.setText(t("pwiz.step4.lme_label"))
+        self.lbl_b_ram.setText(t("run.budget.ram"))
         self.btn_toggle_cmd.setText(
             t("pwiz.step4.cmd_hide" if self.btn_toggle_cmd.isChecked() else "pwiz.step4.cmd_show")
         )

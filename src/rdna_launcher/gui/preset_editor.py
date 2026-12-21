@@ -44,7 +44,12 @@ from ..hardware.devices import HipDevice
 from ..models.library import ModelEntry
 from .i18n import I18n
 from .icon import create_app_icon
-from .preset_wizard import format_kv_live_readout
+from .preset_wizard import (
+    compute_bar_pct_and_tone,
+    format_budget_breakdowns,
+    format_kv_live_readout,
+    resolve_fit_badge,
+)
 from .theme import apply_win11_titlebar_theme
 
 _KV_QUANTS = ("fp16", "k8v8", "k8v4", "k4v4")
@@ -522,24 +527,44 @@ class PresetEditorDialog(QDialog):
 
         grid_b = QGridLayout()
         grid_b.setHorizontalSpacing(10)
-        grid_b.setVerticalSpacing(6)
+        grid_b.setVerticalSpacing(5)
         self.lbl_b_vram = QLabel()
         self.lbl_b_vram_val = QLabel("--")
         self.lbl_b_vram_val.setObjectName("mutedLabel")
         self.bar_b_vram = QProgressBar()
         self.bar_b_vram.setRange(0, 100)
+        self.lbl_b_vram_breakdown = QLabel("")
+        self.lbl_b_vram_breakdown.setObjectName("mutedLabel")
+        self.lbl_b_vram_breakdown.setWordWrap(True)
         grid_b.addWidget(self.lbl_b_vram, 0, 0)
         grid_b.addWidget(self.lbl_b_vram_val, 0, 1, Qt.AlignmentFlag.AlignRight)
         grid_b.addWidget(self.bar_b_vram, 1, 0, 1, 2)
+        grid_b.addWidget(self.lbl_b_vram_breakdown, 2, 0, 1, 2)
+
+        bud_sep = QFrame()
+        bud_sep.setFrameShape(QFrame.Shape.HLine)
+        bud_sep.setFrameShadow(QFrame.Shadow.Plain)
+        bud_sep.setFixedHeight(1)
+        bud_sep.setStyleSheet("background-color: rgba(148, 163, 184, 0.22); border: none; margin: 2px 0;")
+        grid_b.addWidget(bud_sep, 3, 0, 1, 2)
 
         self.lbl_b_ram = QLabel()
         self.lbl_b_ram_val = QLabel("--")
         self.lbl_b_ram_val.setObjectName("mutedLabel")
         self.bar_b_ram = QProgressBar()
         self.bar_b_ram.setRange(0, 100)
-        grid_b.addWidget(self.lbl_b_ram, 2, 0)
-        grid_b.addWidget(self.lbl_b_ram_val, 2, 1, Qt.AlignmentFlag.AlignRight)
-        grid_b.addWidget(self.bar_b_ram, 3, 0, 1, 2)
+        self.lbl_b_ram_breakdown = QLabel("")
+        self.lbl_b_ram_breakdown.setObjectName("mutedLabel")
+        self.lbl_b_ram_breakdown.setWordWrap(True)
+        self.lbl_b_ple_note = QLabel("")
+        self.lbl_b_ple_note.setObjectName("mutedLabel")
+        self.lbl_b_ple_note.setWordWrap(True)
+        self.lbl_b_ple_note.setVisible(False)
+        grid_b.addWidget(self.lbl_b_ram, 4, 0)
+        grid_b.addWidget(self.lbl_b_ram_val, 4, 1, Qt.AlignmentFlag.AlignRight)
+        grid_b.addWidget(self.bar_b_ram, 5, 0, 1, 2)
+        grid_b.addWidget(self.lbl_b_ram_breakdown, 6, 0, 1, 2)
+        grid_b.addWidget(self.lbl_b_ple_note, 7, 0, 1, 2)
         lay_budget.addLayout(grid_b)
 
         self.lbl_reasons_title = QLabel()
@@ -1009,31 +1034,54 @@ class PresetEditorDialog(QDialog):
     def _render_plan(self, plan: DerivedPlan) -> None:
         t = self._i18n.tr
         b = plan.budget
-        self.badge_fit.setText(t(f"run.budget.fit.{b.fit_mode}"))
-        tone = "ok" if b.fit_mode == "full_vram" else ("warn" if b.fit_mode == "moe_spill" else "error")
-        self.badge_fit.setProperty("pill", tone)
+        is_zh = self._i18n.language != "en"
+        fit_txt, fit_tone = resolve_fit_badge(b, t)
+        self.badge_fit.setText(fit_txt)
+        self.badge_fit.setProperty("pill", fit_tone)
         _repolish(self.badge_fit)
 
-        total_v = max(1, b.total_vram_mib)
-        vram_pct = min(100, int(round((b.estimated_total_mib / total_v) * 100.0)))
+        usable_v = max(1, b.usable_vram_mib if b.usable_vram_mib > 0 else b.total_vram_mib)
+        vram_pct, vram_tone = compute_bar_pct_and_tone(b.estimated_total_mib, usable_v, normal_tone="ok")
         self.bar_b_vram.setValue(vram_pct)
-        self.bar_b_vram.setProperty("tone", "ok" if vram_pct <= 85 else ("warn" if vram_pct <= 100 else "error"))
+        self.bar_b_vram.setProperty("tone", vram_tone)
         _repolish(self.bar_b_vram)
         self.lbl_b_vram_val.setText(
-            f"{b.estimated_total_mib / 1024.0:.1f} / {b.total_vram_mib / 1024.0:.1f} GiB"
+            f"{b.estimated_total_mib / 1024.0:.1f} / {usable_v / 1024.0:.1f} GiB"
         )
+        if b.total_vram_mib > 0:
+            self.lbl_b_vram_val.setToolTip(
+                f"Usable: {b.usable_vram_mib / 1024.0:.1f} GiB / Total: {b.total_vram_mib / 1024.0:.1f} GiB "
+                f"(reserve {b.per_card_reserve_mib} MiB/card)"
+            )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
         locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
         spill_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
-        ram_pct = min(100, int(round((locked_mib / ram_avail) * 100.0)))
+        ram_pct, ram_tone = compute_bar_pct_and_tone(locked_mib, ram_avail, normal_tone="info")
         self.bar_b_ram.setValue(ram_pct)
-        self.bar_b_ram.setProperty("tone", "accent" if ram_pct > 75 else "info")
+        self.bar_b_ram.setProperty("tone", ram_tone)
         _repolish(self.bar_b_ram)
-        self.lbl_b_ram_val.setText(f"{spill_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
+        if locked_mib <= 0:
+            self.lbl_b_ram_val.setText(t("pwiz.step4.lme_zero"))
+        else:
+            self.lbl_b_ram_val.setText(f"{spill_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
 
-        is_zh = self._i18n.language != "en"
+        vram_bd, ram_bd = format_budget_breakdowns(
+            b,
+            n_slots=plan.resolved_config.n_parallel,
+            ctx_size=plan.resolved_config.context_size,
+            tr=t,
+            is_zh=is_zh,
+        )
+        self.lbl_b_vram_breakdown.setText(vram_bd)
+        self.lbl_b_ram_breakdown.setText(ram_bd)
+        if b.ple_host_mib > 0:
+            self.lbl_b_ple_note.setText(t("pwiz.step4.ple_note", gib=f"{b.ple_host_mib / 1024.0:.2f}"))
+            self.lbl_b_ple_note.setVisible(True)
+        else:
+            self.lbl_b_ple_note.setVisible(False)
+
         self.chk_kv_pool.setEnabled(b.kv_pool_eligible)
         if b.kv_pool_eligible:
             self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
@@ -1059,6 +1107,8 @@ class PresetEditorDialog(QDialog):
         )
         self.lbl_kv_live_vram_val.setText(kv_vram_txt)
         self.lbl_kv_live_ram_val.setText(kv_ram_txt)
+        self.lbl_kv_live_tip.setObjectName("errorLabel" if b.host_ram_overflow else "warningLabel")
+        _repolish(self.lbl_kv_live_tip)
         self.lbl_kv_live_tip.setText(kv_tip)
         self.lbl_kv_live_tip.setVisible(bool(kv_tip))
         self.lbl_kv_live_totv_val.setText(f"{b.estimated_total_mib / 1024.0:.1f} / {b.usable_vram_mib / 1024.0:.1f} GiB")
