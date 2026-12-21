@@ -9,11 +9,16 @@
 - **自带嵌入式 Python 3.11.9 自动引导**：双击或运行 `start.bat` 会自动在 `<DataDir>\runtime\python\` 下创建隔离的嵌入式 Python 3.11.9 运行时并安装 `PySide6-Essentials`，无需提前安装系统 Python。
 - **绿色便携 ZIP 打包**：`scripts/build_portable_release.py` 可将启动器与（可选）已引导的运行时打成便携压缩包，并自动把 `python311._pth` 归一化为相对路径 `..\..\src`。
 - **原生 Windows 11 桌面体验**：Qt 6 原生界面，支持深/浅色 DWM 标题栏同步、中英文实时切换，以及完整的 `QSystemTrayIcon` 系统托盘（最小化到托盘、快速启停、显示/隐藏、退出）。
-- **内置 Windows ROCm/HIP 自编译中心**：
+- **内置 Windows ROCm/HIP 自编译中心（默认主流程）**：
+  - 首次引导向导与自编译中心均默认以**从源码自编译 RDNA-Boosts**为主流程（导入本地已有 `bin/` 作为次选/进阶功能保留）。
   - 工具链体检：检测 Python ROCm SDK（`_rocm_sdk_core`、`_rocm_sdk_devel`、`_rocm_sdk_libraries*`）、CMake、Ninja、Git 以及 Windows Kits 的 `mt.exe` / `rc.exe`。
   - 源码同步与补丁：校验 `release.json` 中的 SHA-256，严格使用 `git am` 按 `00xx` -> `03xx` 顺序打补丁。
-  - Shape A（单架构）/ Shape B（多架构）构建规划、版本化快照管理，以及本地已有 `bin/` 目录即插即用导入。
+  - Shape A（单架构）/ Shape B（多架构）构建规划、版本化快照管理，以及可选的本地已有 `bin/` 目录即插即用导入。
   - 按优先级与 SHA-256 校验 ROCm 运行时 DLL，并强制检查与打包 `rocblas/library/` 与 `hipblaslt/library/`。
+- **精选模型目录与断点续传下载器（模型库默认主选）**：
+  - 内置 **`Qwen4-35B-A3B`**、**`Qwen3.8-27B`**、**`Qwen3.8-Flash-Next`** 精选目录，每个系列均提供**官方版（Official）**与**去审核版（Heretic / Abliterated）**切换、量化档位选择以及可选 `MTP` / `mmproj` 附件。
+  - 支持输入任意公开 Hugging Face `owner/repo` 在线解析单文件、多分片 `.gguf` 及同级 `mtp` / `mmproj` 附件。
+  - 纯标准库 HTTP `Range` 断点续传下载器（`models/downloader.py`），支持暂停/恢复/取消、`.part` 原子落盘、镜像切换（`https://hf-mirror.com` / `https://huggingface.co`）以及默认关闭的可选代理；下载结果默认落盘 `<DataDir>\models\<subdir>\` 并自动扫描入库。
 - **原生支持 RDNA-Boosts 运行时参数**：
   - 动态 MoE 专家缓存（`-cmoe`、不可换出主机内存 `-lme auto|mirror|<GiB>`、`MOE_EXPERT_HEATMAP` 模式开关 + `MOE_EXPERT_HEATMAP_DIR`、`MOE_EXPERT_SEED`）及经典 `-ncmoe`。
   - MTP 投机解码（`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`）。
@@ -72,6 +77,24 @@ python -m rdna_launcher --info --data-dir .local-data
 python -m rdna_launcher --stop-server
 ```
 
+## 外部模型目录结构说明（次选）
+
+通过启动器下载的模型默认保存在 `<DataDir>\models\` 并自动扫描。若你本机已有 GGUF 模型，可在「模型库 → 已安装模型 & 外部目录（次选）」中零拷贝挂载外部目录（绝不修改或删除原文件）。
+
+支持的目录结构（最多向下扫描 3 层子目录）：
+
+```text
+MyModels/
+├── Qwen4-35B-A3B-Official/                  # 推荐：每模型一个子目录
+│   ├── Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+│   ├── Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+│   ├── Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
+│   ├── mtp-Qwen4-35B-A3B-Q8_0.gguf          # 自动配对 MTP 草稿头
+│   └── mmproj-Qwen4-35B-A3B-Q8_0.gguf       # 自动配对视觉投影
+├── Qwen3.8-27B-Q4_K_M.gguf                  # 也支持平铺 .gguf
+└── mmproj-Qwen3.8-27B-BF16.gguf             # 按词干自动匹配
+```
+
 ## 绿色便携包打包
 
 先用 `--dry-run` 预览打包清单，再生成正式 ZIP：
@@ -106,7 +129,7 @@ rdna-boosts-launcher/
 │   ├── paths.py                 # 便携/自定义数据目录解析
 │   ├── version.py               # 应用名称、ID 与版本常量
 │   ├── core/                    # 设置、进程生命周期、日志诊断
-│   ├── models/                  # GGUF v3 解析、分片聚合、模型库扫描
+│   ├── models/                  # GGUF v3 解析、精选 HF 目录、断点续传下载器与扫描器
 │   ├── hardware/                # 零显存设备枚举、D3DKMT 遥测、PE/ROCm 校验
 │   ├── derive/                  # 参数推导、显存预算、预设策略
 │   ├── builder/                 # 工具链探测、git-am 补丁、Shape A/B 构建、快照

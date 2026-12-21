@@ -10,6 +10,11 @@ from typing import Any
 
 VALID_LANGUAGES = frozenset({"zh", "en"})
 VALID_THEMES = frozenset({"dark", "light", "system"})
+DEFAULT_DOWNLOAD_MIRROR = "https://huggingface.co"
+VALID_DOWNLOAD_MIRRORS = frozenset({
+    "https://huggingface.co",
+    "https://hf-mirror.com",
+})
 
 
 @dataclass
@@ -25,6 +30,7 @@ class LauncherSettings:
     start_minimized: bool = False
     proxy_enabled: bool = False
     proxy_url: str = ""
+    download_mirror: str = DEFAULT_DOWNLOAD_MIRROR
     server_host: str = "127.0.0.1"
     server_port: int = 8080
     last_run_config: dict[str, Any] = field(default_factory=dict)
@@ -42,6 +48,8 @@ class LauncherSettings:
         self.start_minimized = bool(self.start_minimized)
         self.proxy_enabled = bool(self.proxy_enabled)
         self.proxy_url = str(self.proxy_url or "").strip()
+        mirror = str(self.download_mirror or DEFAULT_DOWNLOAD_MIRROR).strip().rstrip("/")
+        self.download_mirror = mirror if mirror in VALID_DOWNLOAD_MIRRORS else DEFAULT_DOWNLOAD_MIRROR
         self.server_host = str(self.server_host or "127.0.0.1").strip() or "127.0.0.1"
         try:
             port = int(self.server_port)
@@ -75,6 +83,7 @@ class LauncherSettings:
             "start_minimized": data.get("start_minimized", False),
             "proxy_enabled": data.get("proxy_enabled", False),
             "proxy_url": data.get("proxy_url", ""),
+            "download_mirror": data.get("download_mirror", DEFAULT_DOWNLOAD_MIRROR),
             "server_host": data.get("server_host", "127.0.0.1"),
             "server_port": data.get("server_port", 8080),
             "last_run_config": data.get("last_run_config", {}),

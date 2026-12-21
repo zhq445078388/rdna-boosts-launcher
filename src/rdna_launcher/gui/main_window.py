@@ -40,7 +40,8 @@ from ..hardware.devices import discover_hip_devices
 from ..hardware.hw_info import collect_host_info
 from ..hardware.rocm_runtime import validate_bin_dir
 from ..hardware.sensors import TelemetrySnapshot
-from ..models.library import ModelLibraryScanner
+from ..models.downloader import DownloadFileSpec, DownloadJobStatus, ModelDownloadManager
+from ..models.library import ModelLibraryScanner, dedupe_model_roots
 from ..paths import LauncherPaths
 from ..version import APP_VERSION
 from .i18n import I18n
@@ -53,7 +54,13 @@ from .view_models import ModelLibraryView
 from .view_run import RunConsoleView
 from .view_settings import SettingsView
 from .wizard import FirstRunWizard
-from .workers import BuildSignalBridge, GenericAsyncTask, ServerSignalBridge, TelemetryPoller
+from .workers import (
+    BuildSignalBridge,
+    DownloadSignalBridge,
+    GenericAsyncTask,
+    ServerSignalBridge,
+    TelemetryPoller,
+)
 
 
 def _repolish(widget: QWidget) -> None:
@@ -98,12 +105,15 @@ class MainWindow(QMainWindow):
         self.snapshots_mgr = BuildSnapshotManager(self.paths, self.settings)
         self.server_mgr = LlamaServerManager()
         self.build_runner = RdnaBuildRunner()
+        self.download_mgr = ModelDownloadManager()
         self.scanner = ModelLibraryScanner()
 
         self.server_bridge = ServerSignalBridge(self)
         self.server_bridge.attach(self.server_mgr)
         self.build_bridge = BuildSignalBridge(self)
         self.build_bridge.attach(self.build_runner)
+        self.download_bridge = DownloadSignalBridge(self)
+        self.download_bridge.attach(self.download_mgr)
 
         self.telemetry_poller = TelemetryPoller(interval_ms=2000, parent=self)
         self.telemetry_poller.snapshot_ready.connect(self._on_telemetry)
@@ -261,7 +271,12 @@ class MainWindow(QMainWindow):
             self.i18n,
             default_heatmap_dir=str(self.paths.heatmaps_dir),
         )
-        self.view_models = ModelLibraryView(self.i18n)
+        self.view_models = ModelLibraryView(
+            self.i18n,
+            models_dir=self.paths.models_dir,
+            initial_mirror=self.settings.download_mirror,
+        )
+        self.view_models.set_proxy_url(self.settings.effective_proxy())
         self.view_builder = BuildCenterView(self.i18n)
         self.view_diagnostics = DiagnosticsView(self.i18n)
         self.view_settings = SettingsView(self.i18n, self.paths.data_dir)
@@ -297,6 +312,7 @@ class MainWindow(QMainWindow):
         self.build_bridge.log_line.connect(self.view_builder.append_build_log)
         self.build_bridge.state_changed.connect(self._on_build_state_changed)
         self.build_bridge.progress.connect(self.view_builder.set_build_progress)
+        self.download_bridge.job_updated.connect(self._on_download_job_updated)
 
         self.view_run.start_requested.connect(self.start_server)
         self.view_run.stop_requested.connect(self.stop_server)
@@ -308,6 +324,11 @@ class MainWindow(QMainWindow):
         self.view_models.roots_changed.connect(self._on_model_roots_changed)
         self.view_models.rescan_requested.connect(self.rescan_models)
         self.view_models.load_model_requested.connect(self._load_model_into_run)
+        self.view_models.download_requested.connect(self.start_model_download)
+        self.view_models.pause_download_requested.connect(self.download_mgr.pause_job)
+        self.view_models.resume_download_requested.connect(self.download_mgr.resume_job)
+        self.view_models.cancel_download_requested.connect(self.download_mgr.cancel_job)
+        self.view_models.mirror_changed.connect(self._on_download_mirror_changed)
 
         self.view_builder.recheck_toolchain_requested.connect(self.refresh_toolchain)
         self.view_builder.sync_repos_requested.connect(self.sync_upstream_repos)
@@ -539,15 +560,64 @@ class MainWindow(QMainWindow):
         )
 
     def rescan_models(self) -> None:
-        roots = list(self.settings.model_roots)
-        if not roots:
-            self.view_models.set_models([])
-            self.view_run.set_models([])
-            return
+        roots = dedupe_model_roots([self.paths.models_dir, *self.settings.model_roots])
         self._run_async(
             lambda: self.scanner.scan(roots),
             on_ok=lambda entries: (self.view_models.set_models(entries), self.view_run.set_models(entries)),
         )
+
+    def _on_download_mirror_changed(self, mirror: str) -> None:
+        self.settings.download_mirror = str(mirror)
+        self._save_settings()
+
+    def start_model_download(self, spec: dict[str, Any]) -> None:
+        subdir = str(spec.get("subdir_name") or "model").strip()
+        models_root = self.paths.models_dir.resolve()
+        target_dir = (models_root / subdir).resolve()
+        try:
+            target_dir.relative_to(models_root)
+            if target_dir == models_root:
+                raise ValueError("subdir_name must name a subdirectory under models_dir")
+        except ValueError:
+            QMessageBox.critical(
+                self,
+                self.i18n.tr("app.title"),
+                f"Invalid model destination subdirectory: {subdir!r}",
+            )
+            return
+        raw_files = spec.get("files") or []
+        file_specs: list[DownloadFileSpec] = []
+        for rf in raw_files:
+            if not isinstance(rf, dict):
+                continue
+            url = str(rf.get("url") or "").strip()
+            filename = str(rf.get("filename") or "").strip()
+            if not url or not filename:
+                continue
+            file_specs.append(
+                DownloadFileSpec(
+                    url=url,
+                    dest_path=target_dir / filename,
+                    expected_bytes=int(rf.get("expected_bytes") or 0),
+                )
+            )
+        if not file_specs:
+            return
+        try:
+            self.download_mgr.start_job(
+                label=str(spec.get("label") or subdir),
+                repo_id=str(spec.get("repo_id") or subdir),
+                target_dir=target_dir,
+                files=file_specs,
+                proxy_url=self.settings.effective_proxy(),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+
+    def _on_download_job_updated(self, status: DownloadJobStatus) -> None:
+        self.view_models.upsert_download_job(status)
+        if status.state == "completed":
+            self.rescan_models()
 
     def _on_model_roots_changed(self, roots: list[str]) -> None:
         self.settings.model_roots = list(roots)
@@ -809,6 +879,8 @@ class MainWindow(QMainWindow):
             self.settings.proxy_enabled = bool(payload["proxy_enabled"])
         if "proxy_url" in payload:
             self.settings.proxy_url = str(payload["proxy_url"])
+        if "proxy_enabled" in payload or "proxy_url" in payload:
+            self.view_models.set_proxy_url(self.settings.effective_proxy())
         if "preferred_rocm_python" in payload:
             if not isinstance(self.settings.last_run_config, dict):
                 self.settings.last_run_config = {}
@@ -822,20 +894,28 @@ class MainWindow(QMainWindow):
             initial_language=self.i18n.language,
             initial_theme=self.settings.theme,
             initial_minimize_to_tray=self.settings.minimize_to_tray,
+            initial_mirror=self.settings.download_mirror,
             parent=self,
         )
         if dlg.exec() == FirstRunWizard.DialogCode.Accepted:
             self.settings.language = dlg.selected_language
             self.settings.theme = dlg.selected_theme
             self.settings.minimize_to_tray = dlg.selected_minimize_to_tray
+            self.settings.download_mirror = dlg.selected_mirror
             self.settings.model_roots = list(dlg.selected_model_roots)
             self.i18n.set_language(dlg.selected_language)
             self.apply_theme(dlg.selected_theme)
             self._save_settings()
+            self.view_models.set_mirror(self.settings.download_mirror)
             self.view_models.set_roots(self.settings.model_roots)
             self.view_settings.load_settings(self.settings)
-            if dlg.selected_bin_dir:
+            if dlg.selected_engine_mode == "import" and dlg.selected_bin_dir:
                 self.import_local_bin(dlg.selected_bin_dir)
+            else:
+                self.view_builder.set_selected_archs(dlg.selected_gpu_archs)
+                self.set_page(2)
+            if dlg.selected_download_spec is not None:
+                self.start_model_download(dlg.selected_download_spec)
             self.rescan_models()
 
     def toggle_visibility(self) -> None:
@@ -872,6 +952,15 @@ class MainWindow(QMainWindow):
         self.telemetry_poller.stop()
         self.server_bridge.detach(self.server_mgr)
         self.build_bridge.detach(self.build_runner)
+        self.download_bridge.detach(self.download_mgr)
+        try:
+            self.download_mgr.close()
+        except Exception:
+            pass
+        try:
+            self.view_models.shutdown_tasks()
+        except Exception:
+            pass
         try:
             self.build_runner.cancel()
         except Exception:

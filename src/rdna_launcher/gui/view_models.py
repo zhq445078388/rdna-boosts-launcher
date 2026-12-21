@@ -1,10 +1,15 @@
-"""Page 2 — Model Library: zero-copy GGUF root manager, search, and inspector."""
+"""Page 2 — Model Library: curated catalog + resumable HF downloader (primary), installed & external library (secondary)."""
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -12,74 +17,411 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from ..models.catalog import (
+    DEFAULT_HF_MIRROR,
+    HF_MIRROR_CN,
+    AttachmentItem,
+    ModelEdition,
+    ModelFamily,
+    QuantVariant,
+    build_hf_download_url,
+    fetch_hf_repo_edition,
+    list_catalog_families,
+)
+from ..models.downloader import DownloadJobStatus
 from ..models.library import ModelEntry
 from .i18n import I18n
+from .workers import GenericAsyncTask
+
+
+def _repolish(widget: QWidget) -> None:
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
+def _fmt_gib(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "—"
+    gib = num_bytes / (1024.0 ** 3)
+    return f"{gib:.2f} GiB" if gib >= 0.1 else f"{num_bytes / (1024.0 ** 2):.1f} MiB"
+
+
+def _fmt_speed(bps: float) -> str:
+    if bps <= 0:
+        return "—"
+    return f"{bps / (1024.0 ** 2):.1f} MB/s"
+
+
+def build_download_spec(
+    edition: ModelEdition,
+    quant: QuantVariant,
+    attachments: list[AttachmentItem],
+    mirror_base: str,
+) -> dict[str, Any]:
+    """Build a serializable download specification dict for ModelDownloadManager."""
+    files: list[dict[str, Any]] = []
+    for cf in quant.files:
+        files.append({
+            "url": build_hf_download_url(edition.repo_id, cf.remote_path, mirror_base),
+            "filename": cf.filename,
+            "expected_bytes": cf.size_bytes,
+        })
+    for att in attachments:
+        cf = att.file
+        files.append({
+            "url": build_hf_download_url(edition.repo_id, cf.remote_path, mirror_base),
+            "filename": cf.filename,
+            "expected_bytes": cf.size_bytes,
+        })
+    return {
+        "label": f"{edition.subdir_name} · {quant.quant}",
+        "repo_id": edition.repo_id,
+        "subdir_name": edition.subdir_name,
+        "mirror_base": mirror_base,
+        "files": files,
+    }
+
+
+class ExternalStructureGuide(QFrame):
+    """Reusable directory structure guide box for external GGUF model libraries."""
+
+    def __init__(self, i18n: I18n, *, compact: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._i18n = i18n
+        self.setProperty("subcard", "guide")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+
+        self.lbl_title = QLabel()
+        self.lbl_title.setObjectName("cardTitle")
+        self.lbl_rules = QLabel()
+        self.lbl_rules.setObjectName("mutedLabel")
+        self.lbl_rules.setWordWrap(True)
+        self.txt_tree = QPlainTextEdit()
+        self.txt_tree.setReadOnly(True)
+        self.txt_tree.setProperty("guide", "true")
+        self.txt_tree.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.txt_tree.setFixedHeight(120 if compact else 142)
+
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_rules)
+        lay.addWidget(self.txt_tree)
+
+        self._i18n.language_changed.connect(lambda _: self.retranslate())
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        t = self._i18n.tr
+        self.lbl_title.setText(t("models.ext.guide_title"))
+        self.lbl_rules.setText(t("models.ext.guide_rules"))
+        self.txt_tree.setPlainText(t("models.ext.guide_tree"))
 
 
 class ModelLibraryView(QWidget):
-    """External GGUF folder indexer with live search and Run Console handoff."""
+    """Model Download Center (Primary) + Installed Models & External Roots (Secondary)."""
 
     roots_changed = Signal(list)
     rescan_requested = Signal()
     load_model_requested = Signal(str)  # primary_path
+    download_requested = Signal(object)  # download spec dict
+    pause_download_requested = Signal(str)  # job_id
+    resume_download_requested = Signal(str)  # job_id
+    cancel_download_requested = Signal(str)  # job_id
+    mirror_changed = Signal(str)
 
-    def __init__(self, i18n: I18n, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        i18n: I18n,
+        *,
+        models_dir: Path | None = None,
+        initial_mirror: str = DEFAULT_HF_MIRROR,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._i18n = i18n
+        self._models_dir = models_dir if models_dir is not None else Path(".local-data/models")
+        self._mirror = initial_mirror if initial_mirror in (DEFAULT_HF_MIRROR, HF_MIRROR_CN) else DEFAULT_HF_MIRROR
+        self._proxy_url = ""
         self._roots: list[str] = []
         self._models: list[ModelEntry] = []
         self._filtered: list[ModelEntry] = []
+        self._families: list[ModelFamily] = list_catalog_families()
+        self._edition_kind: Literal["official", "uncensored"] = "official"
+        self._current_edition: ModelEdition | None = None
+        self._custom_edition: ModelEdition | None = None
+        self._jobs: dict[str, DownloadJobStatus] = {}
+        self._job_widgets: dict[str, dict[str, Any]] = {}
+        self._fetch_tasks: list[GenericAsyncTask] = []
+        self._user_switched_tab = False
 
         self._build_ui()
+        self._populate_families()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
         self.retranslate()
 
     def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
 
-        # Roots Manager Card
-        roots_card = QFrame()
-        roots_card.setProperty("card", "true")
-        rl = QVBoxLayout(roots_card)
-        rl.setContentsMargins(16, 12, 16, 12)
-        rl.setSpacing(8)
+        self.tabs = QTabWidget()
+        self.tabs.tabBarClicked.connect(lambda _idx: setattr(self, "_user_switched_tab", True))
+        root_lay.addWidget(self.tabs, 1)
 
-        r_top = QHBoxLayout()
-        self.btn_add_root = QPushButton()
-        self.btn_add_root.setProperty("variant", "secondary")
-        self.btn_add_root.clicked.connect(self._add_root)
-        self.btn_remove_root = QPushButton()
-        self.btn_remove_root.clicked.connect(self._remove_root)
-        self.btn_rescan = QPushButton()
-        self.btn_rescan.clicked.connect(self.rescan_requested.emit)
+        # ---- Tab 1: Download Models (Primary) ----
+        dl_scroll = QScrollArea()
+        dl_scroll.setWidgetResizable(True)
+        dl_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        dl_host = QWidget()
+        dl = QVBoxLayout(dl_host)
+        dl.setContentsMargins(6, 6, 10, 12)
+        dl.setSpacing(12)
+        dl_scroll.setWidget(dl_host)
+
+        # Curated Catalog Card
+        c_cat = QFrame()
+        c_cat.setProperty("card", "true")
+        cl = QVBoxLayout(c_cat)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(10)
+
+        cat_hdr = QHBoxLayout()
+        self.lbl_cat_title = QLabel()
+        self.lbl_cat_title.setObjectName("cardTitle")
+        self.badge_arch = QLabel("MoE")
+        self.badge_arch.setProperty("pill", "info")
+        cat_hdr.addWidget(self.lbl_cat_title)
+        cat_hdr.addStretch(1)
+        cat_hdr.addWidget(self.badge_arch)
+        cl.addLayout(cat_hdr)
+
+        fam_row = QHBoxLayout()
+        fam_row.setSpacing(10)
+        self.lbl_family = QLabel()
+        self.combo_family = QComboBox()
+        self.combo_family.setMinimumWidth(220)
+        self.combo_family.currentIndexChanged.connect(self._on_family_changed)
+        self.lbl_family_summary = QLabel()
+        self.lbl_family_summary.setObjectName("mutedLabel")
+        self.lbl_family_summary.setWordWrap(True)
+        self.lbl_family_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        fam_row.addWidget(self.lbl_family)
+        fam_row.addWidget(self.combo_family)
+        fam_row.addWidget(self.lbl_family_summary, 1)
+        cl.addLayout(fam_row)
+
+        # Edition Switcher (Official vs Uncensored / Heretic)
+        ed_row = QHBoxLayout()
+        ed_row.setSpacing(8)
+        self.lbl_edition = QLabel()
+        self.btn_ed_official = QPushButton()
+        self.btn_ed_official.setProperty("variant", "segment")
+        self.btn_ed_official.setProperty("tone", "official")
+        self.btn_ed_official.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ed_official.clicked.connect(lambda: self.set_edition_kind("official"))
+
+        self.btn_ed_uncensored = QPushButton()
+        self.btn_ed_uncensored.setProperty("variant", "segment")
+        self.btn_ed_uncensored.setProperty("tone", "uncensored")
+        self.btn_ed_uncensored.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ed_uncensored.clicked.connect(lambda: self.set_edition_kind("uncensored"))
+
+        self.lbl_variant = QLabel()
+        self.combo_variant = QComboBox()
+        self.combo_variant.setMinimumWidth(180)
+        self.combo_variant.currentIndexChanged.connect(self._on_variant_changed)
+
+        ed_row.addWidget(self.lbl_edition)
+        ed_row.addWidget(self.btn_ed_official)
+        ed_row.addWidget(self.btn_ed_uncensored)
+        ed_row.addSpacing(8)
+        ed_row.addWidget(self.lbl_variant)
+        ed_row.addWidget(self.combo_variant, 1)
+        cl.addLayout(ed_row)
+
+        self.lbl_edition_summary = QLabel()
+        self.lbl_edition_summary.setObjectName("mutedLabel")
+        self.lbl_edition_summary.setWordWrap(True)
+        cl.addWidget(self.lbl_edition_summary)
+
+        # Quantization selector table
+        self.quant_table = QTableWidget(0, 4)
+        self.quant_table.setAlternatingRowColors(True)
+        self.quant_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.quant_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.quant_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.quant_table.verticalHeader().setVisible(False)
+        qh = self.quant_table.horizontalHeader()
+        qh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        qh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        qh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        qh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.quant_table.setFixedHeight(148)
+        cl.addWidget(self.quant_table)
+
+        # Attachments row
+        att_row = QHBoxLayout()
+        att_row.setSpacing(12)
+        self.chk_mtp = QCheckBox()
+        self.combo_mtp = QComboBox()
+        self.combo_mtp.setMinimumWidth(150)
+        self.chk_mmproj = QCheckBox()
+        self.combo_mmproj = QComboBox()
+        self.combo_mmproj.setMinimumWidth(150)
+        self.lbl_no_attach = QLabel()
+        self.lbl_no_attach.setObjectName("mutedLabel")
+        att_row.addWidget(self.chk_mtp)
+        att_row.addWidget(self.combo_mtp)
+        att_row.addWidget(self.chk_mmproj)
+        att_row.addWidget(self.combo_mmproj)
+        att_row.addWidget(self.lbl_no_attach)
+        att_row.addStretch(1)
+        cl.addLayout(att_row)
+
+        # Mirror, Destination & Download Button row
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
+        self.lbl_mirror = QLabel()
+        self.combo_mirror = QComboBox()
+        self.combo_mirror.addItem("hf-mirror.com (CN)", HF_MIRROR_CN)
+        self.combo_mirror.addItem("huggingface.co (Official)", DEFAULT_HF_MIRROR)
+        idx_m = self.combo_mirror.findData(self._mirror)
+        self.combo_mirror.setCurrentIndex(max(0, idx_m))
+        self.combo_mirror.currentIndexChanged.connect(self._on_mirror_changed)
+
+        self.lbl_dest = QLabel()
+        self.lbl_dest.setObjectName("mutedLabel")
+        self.lbl_dest.setWordWrap(False)
+        self.lbl_dest.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+        self.btn_start_dl = QPushButton()
+        self.btn_start_dl.setProperty("variant", "primary")
+        self.btn_start_dl.setMinimumWidth(132)
+        self.btn_start_dl.clicked.connect(self._emit_catalog_download)
+
+        action_row.addWidget(self.lbl_mirror)
+        action_row.addWidget(self.combo_mirror)
+        action_row.addWidget(self.lbl_dest, 1)
+        action_row.addWidget(self.btn_start_dl)
+        cl.addLayout(action_row)
+        dl.addWidget(c_cat)
+
+        # Custom Hugging Face Repo Card
+        c_custom = QFrame()
+        c_custom.setProperty("card", "true")
+        cul = QVBoxLayout(c_custom)
+        cul.setContentsMargins(16, 12, 16, 12)
+        cul.setSpacing(8)
+        self.lbl_custom_title = QLabel()
+        self.lbl_custom_title.setObjectName("cardTitle")
+        cul.addWidget(self.lbl_custom_title)
+
+        cu_row = QHBoxLayout()
+        cu_row.setSpacing(8)
+        self.edit_custom_repo = QLineEdit()
+        self.edit_custom_repo.returnPressed.connect(self._fetch_custom_repo)
+        self.btn_fetch_repo = QPushButton()
+        self.btn_fetch_repo.setProperty("variant", "secondary")
+        self.btn_fetch_repo.clicked.connect(self._fetch_custom_repo)
+        cu_row.addWidget(self.edit_custom_repo, 1)
+        cu_row.addWidget(self.btn_fetch_repo)
+        cul.addLayout(cu_row)
+
+        cu_res_row = QHBoxLayout()
+        cu_res_row.setSpacing(8)
+        self.lbl_custom_status = QLabel()
+        self.lbl_custom_status.setObjectName("mutedLabel")
+        self.lbl_custom_status.setWordWrap(True)
+        self.combo_custom_quant = QComboBox()
+        self.combo_custom_quant.setVisible(False)
+        self.combo_custom_quant.setMinimumWidth(200)
+        self.btn_custom_dl = QPushButton()
+        self.btn_custom_dl.setProperty("variant", "primary")
+        self.btn_custom_dl.setVisible(False)
+        self.btn_custom_dl.clicked.connect(self._emit_custom_download)
+        cu_res_row.addWidget(self.lbl_custom_status, 1)
+        cu_res_row.addWidget(self.combo_custom_quant)
+        cu_res_row.addWidget(self.btn_custom_dl)
+        cul.addLayout(cu_res_row)
+
+        cu_att_row = QHBoxLayout()
+        cu_att_row.setSpacing(10)
+        self.chk_custom_mtp = QCheckBox()
+        self.chk_custom_mtp.setVisible(False)
+        self.combo_custom_mtp = QComboBox()
+        self.combo_custom_mtp.setVisible(False)
+        self.combo_custom_mtp.setMinimumWidth(160)
+        self.chk_custom_mmproj = QCheckBox()
+        self.chk_custom_mmproj.setVisible(False)
+        self.combo_custom_mmproj = QComboBox()
+        self.combo_custom_mmproj.setVisible(False)
+        self.combo_custom_mmproj.setMinimumWidth(160)
+        cu_att_row.addWidget(self.chk_custom_mtp)
+        cu_att_row.addWidget(self.combo_custom_mtp)
+        cu_att_row.addWidget(self.chk_custom_mmproj)
+        cu_att_row.addWidget(self.combo_custom_mmproj)
+        cu_att_row.addStretch(1)
+        cul.addLayout(cu_att_row)
+        dl.addWidget(c_custom)
+
+        # Active Download Queue Card
+        c_queue = QFrame()
+        c_queue.setProperty("card", "true")
+        ql = QVBoxLayout(c_queue)
+        ql.setContentsMargins(16, 12, 16, 12)
+        ql.setSpacing(8)
+        self.lbl_queue_title = QLabel()
+        self.lbl_queue_title.setObjectName("cardTitle")
+        ql.addWidget(self.lbl_queue_title)
+
+        self.lbl_queue_empty = QLabel()
+        self.lbl_queue_empty.setObjectName("mutedLabel")
+        self.lbl_queue_empty.setWordWrap(True)
+        ql.addWidget(self.lbl_queue_empty)
+
+        self.queue_items_layout = QVBoxLayout()
+        self.queue_items_layout.setSpacing(8)
+        ql.addLayout(self.queue_items_layout)
+        dl.addWidget(c_queue)
+        dl.addStretch(1)
+
+        self.tabs.addTab(dl_scroll, "")
+
+        # ---- Tab 2: Installed Models & External Library (Secondary) ----
+        inst_page = QWidget()
+        il_outer = QVBoxLayout(inst_page)
+        il_outer.setContentsMargins(6, 6, 6, 6)
+        il_outer.setSpacing(10)
+
+        # Search / filter top bar
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
         self.edit_search = QLineEdit()
         self.edit_search.textChanged.connect(self._apply_filter)
-        r_top.addWidget(self.btn_add_root)
-        r_top.addWidget(self.btn_remove_root)
-        r_top.addWidget(self.btn_rescan)
-        r_top.addSpacing(12)
-        r_top.addWidget(self.edit_search, 1)
-        rl.addLayout(r_top)
-
-        self.roots_list = QListWidget()
-        self.roots_list.setFixedHeight(74)
-        rl.addWidget(self.roots_list)
-        lay.addWidget(roots_card)
+        self.btn_rescan = QPushButton()
+        self.btn_rescan.clicked.connect(self.rescan_requested.emit)
+        top_row.addWidget(self.edit_search, 1)
+        top_row.addWidget(self.btn_rescan)
+        il_outer.addLayout(top_row)
 
         # Models Table
         table_card = QFrame()
         table_card.setProperty("card", "true")
         tl = QVBoxLayout(table_card)
-        tl.setContentsMargins(12, 12, 12, 12)
+        tl.setContentsMargins(10, 10, 10, 10)
         self.table = QTableWidget(0, 8)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -94,14 +436,14 @@ class ModelLibraryView(QWidget):
         self.table.itemSelectionChanged.connect(self._update_inspector)
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._load_selected())
         tl.addWidget(self.table, 1)
-        lay.addWidget(table_card, 1)
+        il_outer.addWidget(table_card, 1)
 
         # Inspector Footer
         insp_card = QFrame()
         insp_card.setProperty("card", "true")
         il = QHBoxLayout(insp_card)
-        il.setContentsMargins(16, 12, 16, 12)
-        il.setSpacing(14)
+        il.setContentsMargins(14, 10, 14, 10)
+        il.setSpacing(12)
         self.lbl_inspector = QLabel()
         self.lbl_inspector.setWordWrap(True)
         self.lbl_inspector.setObjectName("mutedLabel")
@@ -111,7 +453,486 @@ class ModelLibraryView(QWidget):
         self.btn_load.clicked.connect(self._load_selected)
         il.addWidget(self.lbl_inspector, 1)
         il.addWidget(self.btn_load)
-        lay.addWidget(insp_card)
+        il_outer.addWidget(insp_card)
+
+        # External Model Folders (Secondary) + Structure Guide
+        ext_card = QFrame()
+        ext_card.setProperty("card", "true")
+        el = QVBoxLayout(ext_card)
+        el.setContentsMargins(14, 12, 14, 12)
+        el.setSpacing(8)
+
+        self.lbl_ext_title = QLabel()
+        self.lbl_ext_title.setObjectName("cardTitle")
+        self.lbl_ext_default_note = QLabel()
+        self.lbl_ext_default_note.setObjectName("mutedLabel")
+        self.lbl_ext_default_note.setWordWrap(True)
+        el.addWidget(self.lbl_ext_title)
+        el.addWidget(self.lbl_ext_default_note)
+
+        ext_split = QHBoxLayout()
+        ext_split.setSpacing(12)
+
+        ext_left = QVBoxLayout()
+        ext_left.setSpacing(6)
+        self.roots_list = QListWidget()
+        self.roots_list.setMinimumHeight(92)
+        ext_left.addWidget(self.roots_list, 1)
+        ext_btns = QHBoxLayout()
+        self.btn_add_root = QPushButton()
+        self.btn_add_root.setProperty("variant", "secondary")
+        self.btn_add_root.clicked.connect(self._add_root)
+        self.btn_remove_root = QPushButton()
+        self.btn_remove_root.clicked.connect(self._remove_root)
+        ext_btns.addWidget(self.btn_add_root)
+        ext_btns.addWidget(self.btn_remove_root)
+        ext_btns.addStretch(1)
+        ext_left.addLayout(ext_btns)
+
+        self.ext_guide = ExternalStructureGuide(self._i18n, compact=True)
+        ext_split.addLayout(ext_left, 2)
+        ext_split.addWidget(self.ext_guide, 3)
+        el.addLayout(ext_split)
+        il_outer.addWidget(ext_card)
+
+        self.tabs.addTab(inst_page, "")
+        self.tabs.setCurrentIndex(0)
+
+    def set_models_dir(self, models_dir: Path) -> None:
+        self._models_dir = models_dir
+        self._update_dest_preview()
+        self.lbl_ext_default_note.setText(
+            self._i18n.tr("models.ext.default_dir_note", path=str(self._models_dir))
+        )
+
+    def set_proxy_url(self, proxy_url: str) -> None:
+        self._proxy_url = str(proxy_url or "").strip()
+
+    def set_mirror(self, mirror_base: str) -> None:
+        idx = self.combo_mirror.findData(mirror_base)
+        if idx >= 0:
+            self.combo_mirror.blockSignals(True)
+            self.combo_mirror.setCurrentIndex(idx)
+            self.combo_mirror.blockSignals(False)
+            self._mirror = mirror_base
+
+    def _populate_families(self) -> None:
+        self.combo_family.blockSignals(True)
+        self.combo_family.clear()
+        for fam in self._families:
+            self.combo_family.addItem(f"{fam.name}  ({fam.params_hint})", fam.id)
+        self.combo_family.setCurrentIndex(0)
+        self.combo_family.blockSignals(False)
+        self._on_family_changed()
+
+    def current_family(self) -> ModelFamily | None:
+        fid = str(self.combo_family.currentData() or "")
+        for fam in self._families:
+            if fam.id == fid:
+                return fam
+        return self._families[0] if self._families else None
+
+    def current_edition(self) -> ModelEdition | None:
+        return self._current_edition
+
+    def set_edition_kind(self, kind: Literal["official", "uncensored"]) -> None:
+        self._edition_kind = "uncensored" if kind == "uncensored" else "official"
+        self.btn_ed_official.setProperty("active", "true" if self._edition_kind == "official" else "false")
+        self.btn_ed_uncensored.setProperty("active", "true" if self._edition_kind == "uncensored" else "false")
+        _repolish(self.btn_ed_official)
+        _repolish(self.btn_ed_uncensored)
+        self._populate_variants()
+
+    def _on_family_changed(self) -> None:
+        fam = self.current_family()
+        if fam is None:
+            return
+        self.badge_arch.setText(f"{fam.arch_hint} · {'MoE' if fam.is_moe else 'Dense'}")
+        is_zh = self._i18n.language == "zh"
+        self.lbl_family_summary.setText(fam.summary_zh if is_zh else fam.summary_en)
+        self.set_edition_kind(self._edition_kind)
+
+    def _populate_variants(self) -> None:
+        fam = self.current_family()
+        if fam is None:
+            return
+        editions = fam.editions_of_kind(self._edition_kind)
+        if not editions:
+            editions = fam.editions
+        is_zh = self._i18n.language == "zh"
+        self.combo_variant.blockSignals(True)
+        self.combo_variant.clear()
+        for ed in editions:
+            label = ed.label_zh if is_zh else ed.label_en
+            self.combo_variant.addItem(f"{label} — {ed.repo_id}", ed.id)
+        self.combo_variant.setCurrentIndex(0)
+        self.combo_variant.blockSignals(False)
+        self.combo_variant.setEnabled(len(editions) > 1)
+        self._on_variant_changed()
+
+    def _on_variant_changed(self) -> None:
+        fam = self.current_family()
+        if fam is None:
+            return
+        ed_id = str(self.combo_variant.currentData() or "")
+        edition = next((e for e in fam.editions if e.id == ed_id), None)
+        if edition is None and fam.editions:
+            edition = fam.editions[0]
+        self._current_edition = edition
+        self._render_edition_details()
+
+    def _render_edition_details(self) -> None:
+        ed = self._current_edition
+        if ed is None:
+            return
+        is_zh = self._i18n.language == "zh"
+        t = self._i18n.tr
+        self.lbl_edition_summary.setText(f"{ed.summary_zh if is_zh else ed.summary_en}  [{ed.repo_id}]")
+
+        # Populate quant table
+        self.quant_table.setRowCount(len(ed.quants))
+        rec_row = 0
+        for row, q in enumerate(ed.quants):
+            if q.recommended:
+                rec_row = row
+            files_text = ", ".join(cf.filename for cf in q.files) if len(q.files) == 1 else f"{len(q.files)} shards ({q.files[0].filename} …)"
+            size_text = _fmt_gib(q.total_bytes)
+            rec_text = t("models.dl.rec_badge") if q.recommended else "-"
+            for col, text in enumerate([q.quant, files_text, size_text, rec_text]):
+                it = QTableWidgetItem(text)
+                if col == 3 and q.recommended:
+                    it.setForeground(QColor("#22C55E"))
+                self.quant_table.setItem(row, col, it)
+        if ed.quants:
+            self.quant_table.selectRow(rec_row)
+
+        # Populate attachments
+        mtps = [a for a in ed.attachments if a.kind == "mtp"]
+        mms = [a for a in ed.attachments if a.kind == "mmproj"]
+
+        self.chk_mtp.setVisible(bool(mtps))
+        self.combo_mtp.setVisible(len(mtps) > 1)
+        self.combo_mtp.clear()
+        for a in mtps:
+            self.combo_mtp.addItem(a.label, a)
+        if mtps:
+            self.chk_mtp.setChecked(True)
+            self.chk_mtp.setText(
+                t("models.dl.attach.mtp") if len(mtps) > 1 else f"{t('models.dl.attach.mtp')} ({mtps[0].label})"
+            )
+        else:
+            self.chk_mtp.setChecked(False)
+
+        self.chk_mmproj.setVisible(bool(mms))
+        self.combo_mmproj.setVisible(len(mms) > 1)
+        self.combo_mmproj.clear()
+        for a in mms:
+            self.combo_mmproj.addItem(a.label, a)
+        if mms:
+            self.chk_mmproj.setChecked(True)
+            self.chk_mmproj.setText(
+                t("models.dl.attach.mmproj") if len(mms) > 1 else f"{t('models.dl.attach.mmproj')} ({mms[0].label})"
+            )
+        else:
+            self.chk_mmproj.setChecked(False)
+
+        self.lbl_no_attach.setVisible(not mtps and not mms)
+        self._update_dest_preview()
+
+    def _update_dest_preview(self) -> None:
+        ed = self._current_edition
+        subdir = ed.subdir_name if ed is not None else "<model>"
+        dest = self._models_dir / subdir
+        self.lbl_dest.setText(f"{self._i18n.tr('models.dl.dest')} {dest}")
+        self.lbl_dest.setToolTip(str(dest))
+
+    def _on_mirror_changed(self) -> None:
+        self._mirror = str(self.combo_mirror.currentData() or DEFAULT_HF_MIRROR)
+        self.mirror_changed.emit(self._mirror)
+
+    def _selected_quant(self) -> QuantVariant | None:
+        ed = self._current_edition
+        if ed is None or not ed.quants:
+            return None
+        rows = self.quant_table.selectionModel().selectedRows()
+        if rows:
+            idx = rows[0].row()
+            if 0 <= idx < len(ed.quants):
+                return ed.quants[idx]
+        return ed.default_quant()
+
+    def _selected_attachments(self) -> list[AttachmentItem]:
+        out: list[AttachmentItem] = []
+        if not self.chk_mtp.isHidden() and self.chk_mtp.isChecked() and self.combo_mtp.count() > 0:
+            data = self.combo_mtp.currentData() if self.combo_mtp.count() > 1 else self.combo_mtp.itemData(0)
+            if isinstance(data, AttachmentItem):
+                out.append(data)
+        if not self.chk_mmproj.isHidden() and self.chk_mmproj.isChecked() and self.combo_mmproj.count() > 0:
+            data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 1 else self.combo_mmproj.itemData(0)
+            if isinstance(data, AttachmentItem):
+                out.append(data)
+        return out
+
+    def _emit_catalog_download(self) -> None:
+        ed = self._current_edition
+        q = self._selected_quant()
+        if ed is None or q is None:
+            return
+        spec = build_download_spec(ed, q, self._selected_attachments(), self._mirror)
+        self.download_requested.emit(spec)
+
+    def _fetch_custom_repo(self) -> None:
+        repo_id = self.edit_custom_repo.text().strip()
+        if not repo_id:
+            return
+        mirror = self._mirror
+        proxy = self._proxy_url
+        self.btn_fetch_repo.setEnabled(False)
+        self.lbl_custom_status.setObjectName("mutedLabel")
+        self.lbl_custom_status.setText(self._i18n.tr("models.dl.custom_fetching"))
+        _repolish(self.lbl_custom_status)
+
+        task = GenericAsyncTask(
+            lambda: fetch_hf_repo_edition(repo_id, mirror_base=mirror, proxy_url=proxy),
+            parent=self,
+        )
+        self._fetch_tasks.append(task)
+
+        def _ok(ed: object) -> None:
+            self.btn_fetch_repo.setEnabled(True)
+            assert isinstance(ed, ModelEdition)
+            self._custom_edition = ed
+            self.combo_custom_quant.clear()
+            for q in ed.quants:
+                self.combo_custom_quant.addItem(f"{q.label}  ({_fmt_gib(q.total_bytes)})", q)
+            has_q = bool(ed.quants)
+            self.combo_custom_quant.setVisible(has_q)
+            self.btn_custom_dl.setVisible(has_q)
+            self._populate_custom_attachments(ed)
+            self.lbl_custom_status.setObjectName("okLabel" if has_q else "warningLabel")
+            self.lbl_custom_status.setText(
+                self._i18n.tr(
+                    "models.dl.custom_loaded",
+                    repo=ed.repo_id,
+                    n_quants=len(ed.quants),
+                    n_attach=len(ed.attachments),
+                )
+            )
+            _repolish(self.lbl_custom_status)
+
+        def _err(msg: str) -> None:
+            self.btn_fetch_repo.setEnabled(True)
+            self._custom_edition = None
+            self.combo_custom_quant.setVisible(False)
+            self.btn_custom_dl.setVisible(False)
+            self._clear_custom_attachments()
+            self.lbl_custom_status.setObjectName("errorLabel")
+            self.lbl_custom_status.setText(msg.splitlines()[0])
+            _repolish(self.lbl_custom_status)
+
+        def _cleanup() -> None:
+            if task in self._fetch_tasks:
+                self._fetch_tasks.remove(task)
+
+        task.succeeded.connect(_ok)
+        task.failed.connect(_err)
+        task.finished.connect(_cleanup)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _clear_custom_attachments(self) -> None:
+        self.chk_custom_mtp.setChecked(False)
+        self.chk_custom_mtp.setVisible(False)
+        self.combo_custom_mtp.clear()
+        self.combo_custom_mtp.setVisible(False)
+        self.chk_custom_mmproj.setChecked(False)
+        self.chk_custom_mmproj.setVisible(False)
+        self.combo_custom_mmproj.clear()
+        self.combo_custom_mmproj.setVisible(False)
+
+    def _populate_custom_attachments(
+        self,
+        ed: ModelEdition,
+        *,
+        preserve_state: bool = False,
+    ) -> None:
+        t = self._i18n.tr
+        prev_mtp_chk = self.chk_custom_mtp.isChecked()
+        prev_mtp_item = self.combo_custom_mtp.currentData()
+        prev_mtp_file = prev_mtp_item.file.filename if isinstance(prev_mtp_item, AttachmentItem) else ""
+        prev_mm_chk = self.chk_custom_mmproj.isChecked()
+        prev_mm_item = self.combo_custom_mmproj.currentData()
+        prev_mm_file = prev_mm_item.file.filename if isinstance(prev_mm_item, AttachmentItem) else ""
+
+        mtps = [a for a in ed.attachments if a.kind == "mtp"]
+        mms = [a for a in ed.attachments if a.kind == "mmproj"]
+
+        self.chk_custom_mtp.setVisible(bool(mtps))
+        self.combo_custom_mtp.setVisible(len(mtps) > 1)
+        self.combo_custom_mtp.clear()
+        for a in mtps:
+            self.combo_custom_mtp.addItem(a.label, a)
+        if mtps:
+            self.chk_custom_mtp.setText(
+                t("models.dl.attach.mtp") if len(mtps) > 1 else f"{t('models.dl.attach.mtp')} ({mtps[0].label})"
+            )
+            self.chk_custom_mtp.setChecked(prev_mtp_chk if preserve_state else True)
+            if preserve_state and prev_mtp_file:
+                for i in range(self.combo_custom_mtp.count()):
+                    it = self.combo_custom_mtp.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
+                        self.combo_custom_mtp.setCurrentIndex(i)
+                        break
+        else:
+            self.chk_custom_mtp.setChecked(False)
+
+        self.chk_custom_mmproj.setVisible(bool(mms))
+        self.combo_custom_mmproj.setVisible(len(mms) > 1)
+        self.combo_custom_mmproj.clear()
+        for a in mms:
+            self.combo_custom_mmproj.addItem(a.label, a)
+        if mms:
+            self.chk_custom_mmproj.setText(
+                t("models.dl.attach.mmproj") if len(mms) > 1 else f"{t('models.dl.attach.mmproj')} ({mms[0].label})"
+            )
+            self.chk_custom_mmproj.setChecked(prev_mm_chk if preserve_state else True)
+            if preserve_state and prev_mm_file:
+                for i in range(self.combo_custom_mmproj.count()):
+                    it = self.combo_custom_mmproj.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
+                        self.combo_custom_mmproj.setCurrentIndex(i)
+                        break
+        else:
+            self.chk_custom_mmproj.setChecked(False)
+
+    def _selected_custom_attachments(self) -> list[AttachmentItem]:
+        out: list[AttachmentItem] = []
+        if not self.chk_custom_mtp.isHidden() and self.chk_custom_mtp.isChecked() and self.combo_custom_mtp.count() > 0:
+            data = self.combo_custom_mtp.currentData() if self.combo_custom_mtp.count() > 1 else self.combo_custom_mtp.itemData(0)
+            if isinstance(data, AttachmentItem):
+                out.append(data)
+        if not self.chk_custom_mmproj.isHidden() and self.chk_custom_mmproj.isChecked() and self.combo_custom_mmproj.count() > 0:
+            data = self.combo_custom_mmproj.currentData() if self.combo_custom_mmproj.count() > 1 else self.combo_custom_mmproj.itemData(0)
+            if isinstance(data, AttachmentItem):
+                out.append(data)
+        return out
+
+    def _emit_custom_download(self) -> None:
+        ed = self._custom_edition
+        q = self.combo_custom_quant.currentData()
+        if ed is None or not isinstance(q, QuantVariant):
+            return
+        spec = build_download_spec(ed, q, self._selected_custom_attachments(), self._mirror)
+        self.download_requested.emit(spec)
+
+    def upsert_download_job(self, status: DownloadJobStatus) -> None:
+        self._jobs[status.job_id] = status
+        self.lbl_queue_empty.setVisible(not self._jobs)
+        row = self._job_widgets.get(status.job_id)
+        if row is None:
+            frame = QFrame()
+            frame.setProperty("subcard", "true")
+            fl = QVBoxLayout(frame)
+            fl.setContentsMargins(12, 8, 12, 8)
+            fl.setSpacing(6)
+
+            top = QHBoxLayout()
+            lbl_name = QLabel()
+            lbl_name.setObjectName("cardTitle")
+            lbl_state = QLabel()
+            lbl_state.setProperty("pill", "true")
+            btn_pause = QPushButton()
+            btn_pause.clicked.connect(lambda _=False, jid=status.job_id: self.pause_download_requested.emit(jid))
+            btn_resume = QPushButton()
+            btn_resume.setProperty("variant", "secondary")
+            btn_resume.clicked.connect(lambda _=False, jid=status.job_id: self.resume_download_requested.emit(jid))
+            btn_cancel = QPushButton()
+            btn_cancel.setProperty("variant", "danger")
+            btn_cancel.clicked.connect(lambda _=False, jid=status.job_id: self.cancel_download_requested.emit(jid))
+            top.addWidget(lbl_name, 1)
+            top.addWidget(lbl_state)
+            top.addWidget(btn_pause)
+            top.addWidget(btn_resume)
+            top.addWidget(btn_cancel)
+            fl.addLayout(top)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            fl.addWidget(bar)
+
+            lbl_meta = QLabel()
+            lbl_meta.setObjectName("mutedLabel")
+            lbl_meta.setWordWrap(True)
+            fl.addWidget(lbl_meta)
+
+            self.queue_items_layout.addWidget(frame)
+            row = {
+                "frame": frame,
+                "name": lbl_name,
+                "state": lbl_state,
+                "bar": bar,
+                "meta": lbl_meta,
+                "pause": btn_pause,
+                "resume": btn_resume,
+                "cancel": btn_cancel,
+            }
+            self._job_widgets[status.job_id] = row
+
+        self._render_job_row(row, status)
+
+    def _render_job_row(self, row: dict[str, Any], st: DownloadJobStatus) -> None:
+        t = self._i18n.tr
+        row["name"].setText(f"{st.label}  ({st.repo_id})")
+        pill_tone = {
+            "downloading": "info",
+            "completed": "ok",
+            "paused": "warn",
+            "failed": "error",
+            "cancelled": "true",
+            "queued": "true",
+        }.get(st.state, "true")
+        row["state"].setText(t(f"models.dl.state.{st.state}"))
+        row["state"].setProperty("pill", pill_tone)
+        _repolish(row["state"])
+
+        pct = 0
+        if st.state == "completed":
+            pct = 100
+        elif st.bytes_total > 0:
+            pct = max(0, min(100, int(round(st.bytes_downloaded * 100.0 / st.bytes_total))))
+        row["bar"].setValue(pct)
+        row["bar"].setProperty("tone", "ok" if st.state == "completed" else ("warn" if st.state == "paused" else ("error" if st.state == "failed" else "accent")))
+        _repolish(row["bar"])
+
+        row["pause"].setText(t("models.dl.pause"))
+        row["resume"].setText(t("models.dl.resume"))
+        row["cancel"].setText(t("models.dl.cancel"))
+        row["pause"].setVisible(st.state in {"queued", "downloading"})
+        row["resume"].setVisible(st.state in {"paused", "failed"})
+        row["cancel"].setVisible(st.state not in {"completed", "cancelled"})
+
+        meta_parts = [
+            f"{st.files_done}/{st.files_total} files",
+            f"{_fmt_gib(st.bytes_downloaded)} / {_fmt_gib(st.bytes_total)}",
+        ]
+        if st.state == "downloading":
+            meta_parts.append(_fmt_speed(st.speed_bps))
+        if st.current_file:
+            meta_parts.append(st.current_file)
+        if st.error:
+            meta_parts.append(f"ERROR: {st.error}")
+        row["meta"].setText("  ·  ".join(meta_parts))
+
+    def shutdown_tasks(self) -> None:
+        for task in list(self._fetch_tasks):
+            try:
+                task.blockSignals(True)
+            except Exception:
+                pass
+            if task.isRunning():
+                task.wait(1500)
+        self._fetch_tasks.clear()
 
     def set_roots(self, roots: list[str]) -> None:
         self._roots = list(roots)
@@ -147,7 +968,7 @@ class ModelLibraryView(QWidget):
                 if q in m.display_name.lower()
                 or q in (m.info.architecture.lower() if m.info else "")
                 or q in (m.info.quant_label.lower() if m.info else "")
-                or q in m.primary_path.lower()
+                or q in str(m.primary_path).lower()
             ]
         self._populate_table()
 
@@ -191,7 +1012,8 @@ class ModelLibraryView(QWidget):
     def _update_inspector(self) -> None:
         m = self._selected_entry()
         if m is None:
-            self.lbl_inspector.setText(self._i18n.tr("models.inspector.empty"))
+            key = "models.installed.empty" if not self._models else "models.inspector.empty"
+            self.lbl_inspector.setText(self._i18n.tr(key))
             self.btn_load.setEnabled(False)
             return
         self.btn_load.setEnabled(True)
@@ -218,10 +1040,106 @@ class ModelLibraryView(QWidget):
     def _load_selected(self) -> None:
         m = self._selected_entry()
         if m is not None:
-            self.load_model_requested.emit(m.primary_path)
+            self.load_model_requested.emit(str(m.primary_path))
 
     def retranslate(self) -> None:
         t = self._i18n.tr
+        self.tabs.setTabText(0, t("models.tab.download"))
+        self.tabs.setTabText(1, t("models.tab.installed"))
+
+        # Tab 1: Download
+        self.lbl_cat_title.setText(t("models.dl.card.catalog"))
+        self.lbl_family.setText(t("models.dl.family"))
+        self.lbl_edition.setText(t("models.dl.edition"))
+        self.btn_ed_official.setText(t("models.dl.edition.official"))
+        self.btn_ed_uncensored.setText(t("models.dl.edition.uncensored"))
+        self.lbl_variant.setText(t("models.dl.variant"))
+        self.lbl_no_attach.setText(t("models.dl.attach.none"))
+        self.lbl_mirror.setText(t("models.dl.mirror"))
+        self.btn_start_dl.setText(t("models.dl.start_btn"))
+        self.quant_table.setHorizontalHeaderLabels([
+            t("models.dl.col.quant"),
+            t("models.dl.col.files"),
+            t("models.dl.col.size"),
+            t("models.dl.col.rec"),
+        ])
+
+        self.lbl_custom_title.setText(t("models.dl.custom_card"))
+        self.edit_custom_repo.setPlaceholderText(t("models.dl.custom_ph"))
+        self.btn_fetch_repo.setText(t("models.dl.custom_fetch"))
+        if not self.lbl_custom_status.text() or self.lbl_custom_status.objectName() == "mutedLabel":
+            if not self._custom_edition:
+                self.lbl_custom_status.setText(t("models.dl.custom_hint"))
+        self.btn_custom_dl.setText(t("models.dl.start_btn"))
+
+        self.lbl_queue_title.setText(t("models.dl.queue_card"))
+        self.lbl_queue_empty.setText(t("models.dl.queue_empty"))
+        self.lbl_queue_empty.setVisible(not self._jobs)
+
+        fam = self.current_family()
+        if fam is not None:
+            is_zh = self._i18n.language == "zh"
+            self.lbl_family_summary.setText(fam.summary_zh if is_zh else fam.summary_en)
+            cur_ed_id = self._current_edition.id if self._current_edition else ""
+            prev_q = self._selected_quant()
+            prev_quant_name = prev_q.quant if prev_q is not None else ""
+            prev_mtp_chk = self.chk_mtp.isChecked()
+            prev_mtp_it = self.combo_mtp.currentData()
+            prev_mtp_file = prev_mtp_it.file.filename if isinstance(prev_mtp_it, AttachmentItem) else ""
+            prev_mm_chk = self.chk_mmproj.isChecked()
+            prev_mm_it = self.combo_mmproj.currentData()
+            prev_mm_file = prev_mm_it.file.filename if isinstance(prev_mm_it, AttachmentItem) else ""
+
+            editions = fam.editions_of_kind(self._edition_kind) or fam.editions
+            self.combo_variant.blockSignals(True)
+            self.combo_variant.clear()
+            for ed in editions:
+                label = ed.label_zh if is_zh else ed.label_en
+                self.combo_variant.addItem(f"{label} — {ed.repo_id}", ed.id)
+            if cur_ed_id:
+                idx = self.combo_variant.findData(cur_ed_id)
+                self.combo_variant.setCurrentIndex(idx if idx >= 0 else 0)
+            else:
+                self.combo_variant.setCurrentIndex(0)
+            self.combo_variant.setEnabled(len(editions) > 1)
+            self.combo_variant.blockSignals(False)
+
+            self._on_variant_changed()
+            # Restore selected quant row & attachment toggles (P2-6)
+            ed_now = self._current_edition
+            if ed_now is not None and prev_quant_name:
+                for row_idx, q in enumerate(ed_now.quants):
+                    if q.quant == prev_quant_name:
+                        self.quant_table.selectRow(row_idx)
+                        break
+            if self.combo_mtp.count() > 0:
+                self.chk_mtp.setChecked(prev_mtp_chk)
+                if prev_mtp_file:
+                    for i in range(self.combo_mtp.count()):
+                        it = self.combo_mtp.itemData(i)
+                        if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
+                            self.combo_mtp.setCurrentIndex(i)
+                            break
+            if self.combo_mmproj.count() > 0:
+                self.chk_mmproj.setChecked(prev_mm_chk)
+                if prev_mm_file:
+                    for i in range(self.combo_mmproj.count()):
+                        it = self.combo_mmproj.itemData(i)
+                        if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
+                            self.combo_mmproj.setCurrentIndex(i)
+                            break
+        if self._custom_edition is not None:
+            self._populate_custom_attachments(self._custom_edition, preserve_state=True)
+        for jid, st in self._jobs.items():
+            row = self._job_widgets.get(jid)
+            if row is not None:
+                self._render_job_row(row, st)
+
+        # Tab 2: Installed & External
+        self.lbl_ext_title.setText(t("models.ext.card_title"))
+        self.lbl_ext_default_note.setText(
+            t("models.ext.default_dir_note", path=str(self._models_dir))
+        )
         self.btn_add_root.setText(t("models.add_root"))
         self.btn_remove_root.setText(t("models.remove_root"))
         self.btn_rescan.setText(t("models.rescan"))

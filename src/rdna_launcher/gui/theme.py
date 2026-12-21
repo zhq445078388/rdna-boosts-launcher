@@ -524,6 +524,99 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
 }}
 
 /* Tabs & Tooltips & Menus */
+QTabWidget::pane {{
+    border: 1px solid {p["border"]};
+    border-radius: 8px;
+    background-color: transparent;
+    padding: 8px 4px 4px 4px;
+    top: -1px;
+}}
+
+QTabBar::tab {{
+    background-color: {p["card_alt"]};
+    color: {p["muted"]};
+    border: 1px solid {p["border"]};
+    border-bottom: none;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    padding: 8px 18px;
+    margin-right: 4px;
+    font-weight: 600;
+}}
+
+QTabBar::tab:selected {{
+    background-color: {p["card"]};
+    color: {p["text"]};
+    border-bottom: 2px solid {p["accent"]};
+}}
+
+QTabBar::tab:hover:!selected {{
+    background-color: {p["selection"]};
+    color: {p["text"]};
+}}
+
+QRadioButton {{
+    spacing: 8px;
+    color: {p["text"]};
+    font-weight: 600;
+}}
+
+QRadioButton::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    border: 1.5px solid {p["border_strong"]};
+    background-color: {p["card_alt"]};
+}}
+
+QRadioButton::indicator:checked {{
+    border: 4px solid {p["accent"]};
+    background-color: #FFFFFF;
+}}
+
+QPushButton[variant="segment"] {{
+    background-color: {p["card_alt"]};
+    border: 1px solid {p["border_strong"]};
+    color: {p["text"]};
+    padding: 7px 14px;
+    border-radius: 7px;
+    font-weight: 600;
+}}
+
+QPushButton[variant="segment"][active="true"] {{
+    background-color: {p["accent"]};
+    border-color: {p["accent"]};
+    color: #FFFFFF;
+}}
+
+QPushButton[variant="segment"][tone="uncensored"][active="true"] {{
+    background-color: #D97706;
+    border-color: #D97706;
+    color: #FFFFFF;
+}}
+
+QFrame[banner="true"] {{
+    background-color: {p["card_alt"]};
+    border: 1px solid {p["accent"]};
+    border-radius: 8px;
+}}
+
+QFrame[subcard="guide"] {{
+    background-color: {p["card_alt"]};
+    border: 1px dashed {p["border_strong"]};
+    border-radius: 8px;
+}}
+
+QPlainTextEdit[guide="true"] {{
+    background-color: {p["console_bg"]};
+    border: 1px solid {p["border"]};
+    border-radius: 6px;
+    color: {p["console_text"]};
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+    font-size: 11.5px;
+    padding: 6px 8px;
+}}
+
 QToolTip {{
     background-color: {p["card"]};
     color: {p["text"]};

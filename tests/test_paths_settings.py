@@ -34,6 +34,7 @@ class TestPathsAndSettings(unittest.TestCase):
                 paths.python_dir,
                 paths.repos_dir,
                 paths.builds_dir,
+                paths.models_dir,
                 paths.heatmaps_dir,
                 paths.logs_dir,
             ):
@@ -50,6 +51,7 @@ class TestPathsAndSettings(unittest.TestCase):
             self.assertFalse(defaults.proxy_enabled)
             self.assertEqual(defaults.proxy_url, "")
             self.assertEqual(defaults.effective_proxy(), "")
+            self.assertEqual(defaults.download_mirror, "https://huggingface.co")
 
             custom = LauncherSettings(
                 model_roots=[str(Path(td) / "models")],
@@ -61,6 +63,7 @@ class TestPathsAndSettings(unittest.TestCase):
                 start_minimized=True,
                 proxy_enabled=True,
                 proxy_url="http://example.invalid:3128",
+                download_mirror="https://hf-mirror.com",
                 server_host="0.0.0.0",
                 server_port=9090,
                 last_run_config={"context_size": 65536},
@@ -71,6 +74,7 @@ class TestPathsAndSettings(unittest.TestCase):
             self.assertEqual(loaded.theme, "light")
             self.assertEqual(loaded.server_port, 9090)
             self.assertEqual(loaded.effective_proxy(), "http://example.invalid:3128")
+            self.assertEqual(loaded.download_mirror, "https://hf-mirror.com")
             self.assertEqual(loaded.last_run_config["context_size"], 65536)
 
     def test_settings_normalize_invalid_values(self) -> None:

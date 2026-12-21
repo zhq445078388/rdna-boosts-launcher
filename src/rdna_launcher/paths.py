@@ -40,6 +40,10 @@ class LauncherPaths:
         return self.data_dir / "builds"
 
     @property
+    def models_dir(self) -> Path:
+        return self.data_dir / "models"
+
+    @property
     def heatmaps_dir(self) -> Path:
         return self.data_dir / "heatmaps"
 
@@ -54,6 +58,7 @@ class LauncherPaths:
             self.python_dir,
             self.repos_dir,
             self.builds_dir,
+            self.models_dir,
             self.heatmaps_dir,
             self.logs_dir,
         ):
@@ -68,6 +73,7 @@ class LauncherPaths:
             "python_dir": str(self.python_dir),
             "repos_dir": str(self.repos_dir),
             "builds_dir": str(self.builds_dir),
+            "models_dir": str(self.models_dir),
             "heatmaps_dir": str(self.heatmaps_dir),
             "logs_dir": str(self.logs_dir),
         }

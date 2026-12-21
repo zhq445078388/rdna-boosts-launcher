@@ -9,11 +9,16 @@ Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero Web
 - **Self-Contained Embedded Python 3.11.9 Auto-Bootstrapper**: `start.bat` provisions an isolated Windows embedded Python 3.11.9 runtime under `<DataDir>\runtime\python\` and installs `PySide6-Essentials` automatically with zero system Python dependency.
 - **Portable Release ZIP Builder**: `scripts/build_portable_release.py` packages the launcher and optional pre-bootstrapped runtime into a distributable ZIP with normalized relative `python311._pth` entries (`..\..\src`).
 - **Native Windows 11 Desktop UI**: Qt 6 interface with dark/light DWM titlebar synchronization, CN/EN bilingual toggle, and full `QSystemTrayIcon` system tray support (minimize-to-tray, show/hide, quick start/stop, exit).
-- **Built-in Windows ROCm/HIP Self-Build Center**:
+- **Built-in Windows ROCm/HIP Self-Build Center (Default Primary Flow)**:
+  - The First-Run Setup Wizard and Build Center both default to **Self-Build RDNA-Boosts from Source** (importing an existing local `bin/` folder remains available as an optional secondary path).
   - Toolchain health checks covering Python ROCm SDK (`_rocm_sdk_core`, `_rocm_sdk_devel`, `_rocm_sdk_libraries*`), CMake, Ninja, Git, and Windows Kits `mt.exe` / `rc.exe`.
   - Upstream sync with `release.json` SHA-256 verification and deterministic `git am` block patch application (`00xx` -> `03xx`).
-  - Shape A (single-arch) and Shape B (multi-arch) CMake/Ninja build planning with versioned snapshots and plug-and-play local `bin/` import.
+  - Shape A (single-arch) and Shape B (multi-arch) CMake/Ninja build planning with versioned snapshots and optional plug-and-play local `bin/` import.
   - Priority-preserving ROCm DLL validation (SHA-256) and mandatory `rocblas/library/` + `hipblaslt/library/` bundling.
+- **Curated Model Catalog & Resumable HTTP Range Downloader (Default Primary Model Flow)**:
+  - Built-in catalog for **`Qwen4-35B-A3B`**, **`Qwen3.8-27B`**, and **`Qwen3.8-Flash-Next`**, each offering **Official** and **Uncensored / Heretic / Abliterated** editions, quantization selection, and optional `MTP` / `mmproj` attachments.
+  - Live Hugging Face repository browser (`owner/repo`) parsing single/sharded `.gguf` files and sibling `mtp` / `mmproj` attachments from any public repo.
+  - Pure-stdlib resumable downloader (`models/downloader.py`) supporting HTTP `Range` pause/resume/cancel, atomic `.part` promotion, mirror selection (`https://huggingface.co` / `https://hf-mirror.com`), and opt-in proxy support. Downloads land in `<DataDir>\models\<subdir>\` and are scanned automatically.
 - **First-Class RDNA-Boosts Runtime Controls**:
   - Dynamic MoE expert cache (`-cmoe`, `-lme auto|mirror|<GiB>` non-swappable host RAM, `MOE_EXPERT_HEATMAP` mode switch + `MOE_EXPERT_HEATMAP_DIR`, `MOE_EXPERT_SEED`) and classic `-ncmoe`.
   - MTP speculative decoding (`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`).
@@ -74,6 +79,24 @@ python -m rdna_launcher --info --data-dir .local-data
 python -m rdna_launcher --stop-server
 ```
 
+## External Model Directory Structure (Secondary)
+
+Downloaded models are stored under `<DataDir>\models\` and indexed automatically. If you already have GGUF files elsewhere, attach an external directory as a secondary source (zero copy — original files are never modified or deleted).
+
+Supported layouts (scanned up to 3 levels deep):
+
+```text
+MyModels/
+├── Qwen4-35B-A3B-Official/                  # Recommended: one subfolder per model
+│   ├── Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+│   ├── Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+│   ├── Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
+│   ├── mtp-Qwen4-35B-A3B-Q8_0.gguf          # Auto-paired MTP draft model
+│   └── mmproj-Qwen4-35B-A3B-Q8_0.gguf       # Auto-paired vision projector
+├── Qwen3.8-27B-Q4_K_M.gguf                  # Flat .gguf files also supported
+└── mmproj-Qwen3.8-27B-BF16.gguf             # Matched by filename stem tokens
+```
+
 ## Portable Release Packaging
 
 Build a clean portable release archive (add `--dry-run` to inspect bundled entries without writing a ZIP):
@@ -108,7 +131,7 @@ rdna-boosts-launcher/
 │   ├── paths.py                 # Relative/portable data directory resolver
 │   ├── version.py               # App name, ID, and version constants
 │   ├── core/                    # Settings, process lifecycle, log diagnosis
-│   ├── models/                  # GGUF v3 parser, shard grouping, model scanner
+│   ├── models/                  # GGUF v3 parser, curated HF catalog, Range downloader, scanner
 │   ├── hardware/                # Zero-VRAM device probe, D3DKMT telemetry, PE/ROCm checks
 │   ├── derive/                  # Launch flag derivation, VRAM budget, presets
 │   ├── builder/                 # Toolchain probe, git-am patches, Shape A/B builds, snapshots

@@ -203,15 +203,173 @@ class TestNativeGui(unittest.TestCase):
         from rdna_launcher.gui.wizard import FirstRunWizard
 
         i18n = I18n("zh")
-        wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark")
-        self.assertEqual(wiz.stack.currentIndex(), 0)
-        wiz._next_step()
-        self.assertEqual(wiz.stack.currentIndex(), 1)
-        wiz._next_step()
-        self.assertEqual(wiz.stack.currentIndex(), 2)
-        wiz._prev_step()
-        self.assertEqual(wiz.stack.currentIndex(), 1)
-        wiz.close()
+        wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
+        try:
+            self.assertEqual(wiz.stack.currentIndex(), 0)
+            # Step 1 MUST default to Self-Build (not import bin/)
+            self.assertTrue(wiz.radio_self_build.isChecked())
+            self.assertFalse(wiz.radio_import.isChecked())
+            self.assertEqual(wiz.selected_engine_mode, "self_build")
+            self.assertFalse(wiz.import_panel.isVisible())
+
+            wiz._next_step()
+            self.assertEqual(wiz.stack.currentIndex(), 1)
+            # Step 2 MUST default to Download Model with Official vs Uncensored toggle + structure guide
+            self.assertTrue(wiz.radio_download.isChecked())
+            self.assertFalse(wiz.radio_external.isChecked())
+            self.assertIn("Qwen4-35B-A3B", wiz.combo_family.currentText())
+            wiz.set_edition_kind("uncensored")
+            self.assertIn("Heretic", wiz.combo_variant.currentText())
+            self.assertIn("Qwen4-35B-A3B-Official", wiz.ext_guide.txt_tree.toPlainText())
+            spec = wiz._collect_download_spec()
+            self.assertIsNotNone(spec)
+            assert spec is not None
+            self.assertEqual(spec["repo_id"], "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF")
+
+            wiz._next_step()
+            self.assertEqual(wiz.stack.currentIndex(), 2)
+            wiz._prev_step()
+            self.assertEqual(wiz.stack.currentIndex(), 1)
+        finally:
+            wiz.close()
+
+    def test_i18n_zh_en_key_parity(self) -> None:
+        from rdna_launcher.gui.i18n import STRINGS
+
+        zh_keys = set(STRINGS["zh"].keys())
+        en_keys = set(STRINGS["en"].keys())
+        self.assertEqual(zh_keys - en_keys, set(), "Keys present in zh but missing in en")
+        self.assertEqual(en_keys - zh_keys, set(), "Keys present in en but missing in zh")
+
+    def test_model_library_editions_queue_and_guide(self) -> None:
+        from rdna_launcher.models.downloader import DownloadJobStatus
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, paths = self._make_window(tmp)
+            try:
+                vm = win.view_models
+                # Default active tab is Download Models (Primary)
+                self.assertEqual(vm.tabs.currentIndex(), 0)
+                self.assertEqual(vm.current_family().name, "Qwen4-35B-A3B")
+                self.assertEqual(vm.current_edition().repo_id, "ggml-org/Qwen4-35B-A3B-GGUF")
+
+                vm.set_edition_kind("uncensored")
+                self.assertEqual(vm.current_edition().repo_id, "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF")
+                self.assertGreaterEqual(vm.quant_table.rowCount(), 4)
+
+                # Emit download spec check (mock start_job so unit test never touches network)
+                from unittest import mock
+
+                with mock.patch.object(win.download_mgr, "start_job") as mock_start:
+                    captured = []
+                    vm.download_requested.connect(lambda s: captured.append(s))
+                    vm._emit_catalog_download()
+                    self.assertEqual(len(captured), 1)
+                    self.assertEqual(captured[0]["subdir_name"], "Qwen4-35B-A3B-Heretic")
+                    self.assertEqual(mock_start.call_count, 1)
+
+                    # Queue job updates
+                    st = DownloadJobStatus(
+                        job_id="j1",
+                        label="Qwen4-35B-A3B-Heretic · Q4_K_M",
+                        repo_id="synthetic0x/Qwen4-35B-A3B-Heretic-GGUF",
+                        target_dir=paths.models_dir / "Qwen4-35B-A3B-Heretic",
+                        state="downloading",
+                        files_total=2,
+                        files_done=0,
+                        current_file="Qwen4-35B-A3B-Heretic-Q4_K_M.gguf",
+                        bytes_downloaded=512 * 1024 * 1024,
+                        bytes_total=1024 * 1024 * 1024,
+                        speed_bps=50.0 * 1024 * 1024,
+                        error="",
+                        created_at="2026-01-01T00:00:00Z",
+                    )
+                    vm.upsert_download_job(st)
+                    self.assertFalse(vm.lbl_queue_empty.isVisible())
+                    self.assertIn("j1", vm._job_widgets)
+
+                    # Tab 2 shows external directory guide + default models_dir note
+                    vm.tabs.setCurrentIndex(1)
+                    self.assertIn("Qwen4-35B-A3B-Official", vm.ext_guide.txt_tree.toPlainText())
+                    self.assertIn(str(paths.models_dir), vm.lbl_ext_default_note.text())
+
+                    # Build Center prioritizes Self-Build banner over secondary import button
+                    vb = win.view_builder
+                    self.assertTrue(vb.badge_primary_build.text())
+                    self.assertTrue(vb.lbl_c_imp.text())
+
+                    # P2-6: retranslate preserves non-default quant row and attachment checkboxes
+                    vm.tabs.setCurrentIndex(0)
+                    vm.set_edition_kind("uncensored")
+                    vm.quant_table.selectRow(2)
+                    selected_quant_before = vm._selected_quant().quant
+                    vm.chk_mtp.setChecked(False)
+                    vm.chk_mmproj.setChecked(False)
+                    win.i18n.set_language("en")
+                    self.assertEqual(vm._selected_quant().quant, selected_quant_before)
+                    self.assertFalse(vm.chk_mtp.isChecked())
+                    self.assertFalse(vm.chk_mmproj.isChecked())
+
+                    # P2-2: Custom HF repo attachments included when selected
+                    from rdna_launcher.models.catalog import parse_hf_tree_edition
+
+                    custom_ed = parse_hf_tree_edition(
+                        "someone/Demo-GGUF",
+                        [
+                            {"type": "file", "path": "Demo-Q4_K_M.gguf", "size": 2000},
+                            {"type": "file", "path": "mtp-Demo-Q8_0.gguf", "size": 300},
+                            {"type": "file", "path": "mmproj-Demo-BF16.gguf", "size": 400},
+                        ],
+                    )
+                    vm._custom_edition = custom_ed
+                    vm.combo_custom_quant.clear()
+                    for q in custom_ed.quants:
+                        vm.combo_custom_quant.addItem(q.label, q)
+                    vm._populate_custom_attachments(custom_ed)
+                    captured.clear()
+                    vm._emit_custom_download()
+                    self.assertEqual(len(captured), 1)
+                    self.assertEqual(
+                        {f["filename"] for f in captured[0]["files"]},
+                        {"Demo-Q4_K_M.gguf", "mtp-Demo-Q8_0.gguf", "mmproj-Demo-BF16.gguf"},
+                    )
+                    vm.chk_custom_mmproj.setChecked(False)
+                    win.i18n.set_language("zh")
+                    self.assertFalse(vm.chk_custom_mmproj.isChecked())
+                    captured.clear()
+                    vm._emit_custom_download()
+                    self.assertEqual(
+                        {f["filename"] for f in captured[0]["files"]},
+                        {"Demo-Q4_K_M.gguf", "mtp-Demo-Q8_0.gguf"},
+                    )
+
+                    # P2-3: MainWindow.start_model_download rejects path traversal subdir_name
+                    before_calls = mock_start.call_count
+                    with mock.patch("PySide6.QtWidgets.QMessageBox.critical") as mock_crit:
+                        win.start_model_download({
+                            "subdir_name": "../escape",
+                            "repo_id": "org/evil",
+                            "files": [{"url": "http://127.0.0.1:9/x.gguf", "filename": "x.gguf", "expected_bytes": 10}],
+                        })
+                        self.assertTrue(mock_crit.called)
+                        self.assertEqual(mock_start.call_count, before_calls)
+            finally:
+                win.quit_application()
+
+    def test_wizard_default_mirror_matches_settings(self) -> None:
+        # P2-5 regression test
+        from rdna_launcher.core.settings import LauncherSettings
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.wizard import FirstRunWizard
+        from rdna_launcher.models.catalog import DEFAULT_HF_MIRROR
+
+        wiz = FirstRunWizard(I18n("zh"), probe_toolchain=False)
+        try:
+            self.assertEqual(wiz.selected_mirror, DEFAULT_HF_MIRROR)
+            self.assertEqual(wiz.selected_mirror, LauncherSettings().download_mirror)
+        finally:
+            wiz.close()
 
     def test_wip_patches_dict_contract_preserve_and_remove_local(self) -> None:
         from PySide6.QtCore import Qt
@@ -320,30 +478,35 @@ class TestNativeGui(unittest.TestCase):
             finally:
                 win.quit_application()
 
-    def test_geometry_zero_clipping_1100x720_zh_and_en(self) -> None:
+    def test_geometry_zero_clipping_1440x900_and_1100x720_zh_and_en(self) -> None:
         from PySide6.QtWidgets import QSplitter
 
         with tempfile.TemporaryDirectory() as td:
             win, _ = self._make_window(Path(td))
             try:
-                win.resize(1100, 720)
                 win.show()
-                for lang in ("zh", "en"):
-                    win.i18n.set_language(lang)
-                    for page_idx in range(5):
-                        win.set_page(page_idx)
-                        for _ in range(3):
-                            self.app.processEvents()
-                        for sp in win.stack.widget(page_idx).findChildren(QSplitter):
-                            for i in range(sp.count()):
-                                child = sp.widget(i)
-                                right_edge = child.geometry().x() + child.geometry().width()
-                                self.assertLessEqual(
-                                    right_edge,
-                                    sp.width() + 1,
-                                    f"Clipped child in QSplitter on page {page_idx} ({lang}): "
-                                    f"{child.geometry()} vs splitter {sp.width()}x{sp.height()}",
-                                )
+                for w, h in ((1440, 900), (1100, 720)):
+                    win.resize(w, h)
+                    for lang in ("zh", "en"):
+                        win.i18n.set_language(lang)
+                        for page_idx in range(5):
+                            win.set_page(page_idx)
+                            tab_indices = (0, 1) if page_idx == 1 else (None,)
+                            for ti in tab_indices:
+                                if ti is not None:
+                                    win.view_models.tabs.setCurrentIndex(ti)
+                                for _ in range(3):
+                                    self.app.processEvents()
+                                for sp in win.stack.widget(page_idx).findChildren(QSplitter):
+                                    for i in range(sp.count()):
+                                        child = sp.widget(i)
+                                        right_edge = child.geometry().x() + child.geometry().width()
+                                        self.assertLessEqual(
+                                            right_edge,
+                                            sp.width() + 1,
+                                            f"Clipped child in QSplitter on page {page_idx} ({w}x{h}, {lang}): "
+                                            f"{child.geometry()} vs splitter {sp.width()}x{sp.height()}",
+                                        )
                 self.assertLessEqual(win.mini_bar_ded.height(), 12)
                 self.assertLessEqual(win.mini_bar_shared.height(), 12)
             finally:

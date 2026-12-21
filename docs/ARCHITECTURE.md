@@ -25,7 +25,8 @@ start.bat -> scripts/bootstrap_runtime.ps1
   | Pure-Stdlib Core Backend (zero third-party imports)                  |
   |                                                                      |
   |  core/      settings.py, procman.py, diagnose.py                     |
-  |  models/    gguf.py, library.py, output_limits.py                    |
+  |  models/    gguf.py, library.py, catalog.py, downloader.py,          |
+  |             output_limits.py                                         |
   |  hardware/  devices.py, sensors.py, hw_info.py,                      |
   |             pe_probe.py, rocm_runtime.py, acl_fix.py                 |
   |  derive/    types.py, calibration.py, resolve.py,                    |
@@ -43,7 +44,7 @@ start.bat -> scripts/bootstrap_runtime.ps1
 | --- | --- | --- |
 | `paths.py`, `version.py`, `main.py` | stdlib | Portable data directory resolution (`--data-dir`, `RDNA_LAUNCHER_DATA_DIR`, `.local-data/`), app identity, CLI dispatcher & GUI launch handoff. |
 | `core/` | stdlib | Persistent JSON settings (`settings.py`), Windows Job Object-backed `llama-server.exe` process lifecycle & safe tree termination (`procman.py`), and log diagnosis rules (`diagnose.py`). |
-| `models/` | stdlib | Binary GGUF v3 header/metadata parser & multi-shard grouping (`gguf.py`), local model directory scanner with companion/draft discovery (`library.py`), and output token limits (`output_limits.py`). |
+| `models/` | stdlib | Binary GGUF v3 header/metadata parser & multi-shard grouping (`gguf.py`), local model directory scanner with companion/draft discovery (`library.py`), curated Official vs Uncensored/Heretic catalog + live HF repo tree resolver (`catalog.py`), resumable HTTP Range multi-file downloader (`downloader.py`), and output token limits (`output_limits.py`). |
 | `hardware/` | stdlib | Zero-VRAM GPU enumeration via `--list-devices` (`devices.py`), `D3DKMTQueryStatistics` VRAM/shared-memory & host RAM telemetry (`sensors.py`), host info (`hw_info.py`), PE import inspector (`pe_probe.py`), SHA-256 ROCm DLL & `rocblas/library` + `hipblaslt/library` validation (`rocm_runtime.py`), and Windows ACL helper (`acl_fix.py`). |
 | `derive/` | stdlib | Strongly typed launch config/plan dataclasses (`types.py`), calibration constants (`calibration.py`), device/split/preset resolution (`resolve.py`), VRAM budget estimation (`budget.py`), and deterministic RDNA-Boosts flag/env derivation (`rdna_derive.py`). |
 | `builder/` | stdlib | ROCm/CMake/Ninja/Git/Windows Kits toolchain probing & clean CMake env (`toolchain.py`), `release.json` SHA-256 & `git am` block patch pipeline (`patches.py`), Shape A/B CMake/Ninja runner & runtime packager (`compiler.py`), and versioned build snapshot manager (`snapshots.py`). |

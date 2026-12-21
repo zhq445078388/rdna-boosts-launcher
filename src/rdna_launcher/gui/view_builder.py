@@ -92,37 +92,23 @@ class BuildCenterView(QWidget):
         scroll.setWidget(root)
         outer.addWidget(scroll, 1)
 
-        # Card 1: Toolchain Health
-        c_tc, l_tc, self.lbl_c_tc = _card()
-        tc_hdr = QHBoxLayout()
-        tc_hdr.addWidget(self.lbl_c_tc)
-        tc_hdr.addStretch(1)
-        self.badge_tc = QLabel("--")
-        self.badge_tc.setProperty("pill", "true")
-        self.btn_recheck = QPushButton()
-        self.btn_recheck.setProperty("variant", "secondary")
-        self.btn_recheck.clicked.connect(self.recheck_toolchain_requested.emit)
-        tc_hdr.addWidget(self.badge_tc)
-        tc_hdr.addWidget(self.btn_recheck)
-        l_tc.removeWidget(self.lbl_c_tc)
-        l_tc.insertLayout(0, tc_hdr)
-
-        self.tc_table = QTableWidget(0, 4)
-        self.tc_table.setAlternatingRowColors(True)
-        self.tc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tc_table.verticalHeader().setVisible(False)
-        th = self.tc_table.horizontalHeader()
-        th.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        th.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        th.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        th.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.tc_table.setFixedHeight(200)
-        l_tc.addWidget(self.tc_table)
-        lay.addWidget(c_tc)
-
-        # Card 2: Source, Patches & Build Options
+        # Card 1 (PRIMARY DEFAULT): Source, Patches & Self-Build Options
         c_opt, l_opt, self.lbl_c_opt = _card()
+        c_opt.setProperty("banner", "true")
+        opt_hdr = QHBoxLayout()
+        opt_hdr.addWidget(self.lbl_c_opt)
+        self.badge_primary_build = QLabel()
+        self.badge_primary_build.setProperty("pill", "accent")
+        opt_hdr.addWidget(self.badge_primary_build)
+        opt_hdr.addStretch(1)
+        l_opt.removeWidget(self.lbl_c_opt)
+        l_opt.insertLayout(0, opt_hdr)
+
+        self.lbl_primary_hint = QLabel()
+        self.lbl_primary_hint.setObjectName("mutedLabel")
+        self.lbl_primary_hint.setWordWrap(True)
+        l_opt.addWidget(self.lbl_primary_hint)
+
         sync_row = QHBoxLayout()
         self.btn_sync = QPushButton()
         self.btn_sync.setProperty("variant", "secondary")
@@ -214,12 +200,38 @@ class BuildCenterView(QWidget):
         l_opt.addWidget(self.txt_build_log)
         lay.addWidget(c_opt)
 
-        # Card 3: Snapshots & Local bin/ Import
+        # Card 2: Toolchain Health
+        c_tc, l_tc, self.lbl_c_tc = _card()
+        tc_hdr = QHBoxLayout()
+        tc_hdr.addWidget(self.lbl_c_tc)
+        tc_hdr.addStretch(1)
+        self.badge_tc = QLabel("--")
+        self.badge_tc.setProperty("pill", "true")
+        self.btn_recheck = QPushButton()
+        self.btn_recheck.setProperty("variant", "secondary")
+        self.btn_recheck.clicked.connect(self.recheck_toolchain_requested.emit)
+        tc_hdr.addWidget(self.badge_tc)
+        tc_hdr.addWidget(self.btn_recheck)
+        l_tc.removeWidget(self.lbl_c_tc)
+        l_tc.insertLayout(0, tc_hdr)
+
+        self.tc_table = QTableWidget(0, 4)
+        self.tc_table.setAlternatingRowColors(True)
+        self.tc_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tc_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tc_table.verticalHeader().setVisible(False)
+        th = self.tc_table.horizontalHeader()
+        th.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        th.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        th.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        th.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tc_table.setFixedHeight(185)
+        l_tc.addWidget(self.tc_table)
+        lay.addWidget(c_tc)
+
+        # Card 3: Build Snapshots
         c_snap, l_snap, self.lbl_c_snap = _card()
         snap_btns = QHBoxLayout()
-        self.btn_import_bin = QPushButton()
-        self.btn_import_bin.setProperty("variant", "secondary")
-        self.btn_import_bin.clicked.connect(self._import_bin)
         self.btn_activate = QPushButton()
         self.btn_activate.clicked.connect(self._activate_selected)
         self.btn_inspect = QPushButton()
@@ -227,7 +239,6 @@ class BuildCenterView(QWidget):
         self.btn_remove_snap = QPushButton()
         self.btn_remove_snap.setProperty("variant", "danger")
         self.btn_remove_snap.clicked.connect(self._remove_selected)
-        snap_btns.addWidget(self.btn_import_bin)
         snap_btns.addWidget(self.btn_activate)
         snap_btns.addWidget(self.btn_inspect)
         snap_btns.addWidget(self.btn_remove_snap)
@@ -244,9 +255,34 @@ class BuildCenterView(QWidget):
         sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for c in (1, 2, 3, 4, 5):
             sh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        self.snap_table.setFixedHeight(165)
+        self.snap_table.setFixedHeight(150)
         l_snap.addWidget(self.snap_table)
         lay.addWidget(c_snap)
+
+        # Card 4 (SECONDARY): Import Local bin/
+        c_imp, l_imp, self.lbl_c_imp = _card()
+        imp_row = QHBoxLayout()
+        self.lbl_imp_hint = QLabel()
+        self.lbl_imp_hint.setObjectName("mutedLabel")
+        self.lbl_imp_hint.setWordWrap(True)
+        self.btn_import_bin = QPushButton()
+        self.btn_import_bin.setProperty("variant", "secondary")
+        self.btn_import_bin.clicked.connect(self._import_bin)
+        imp_row.addWidget(self.lbl_imp_hint, 1)
+        imp_row.addWidget(self.btn_import_bin)
+        l_imp.addLayout(imp_row)
+        lay.addWidget(c_imp)
+
+    def set_selected_archs(self, archs: list[str]) -> None:
+        wanted = {a.strip() for a in archs if a.strip()}
+        custom: list[str] = []
+        for a, chk in self.arch_checks.items():
+            chk.setChecked(a in wanted)
+        for w in archs:
+            if w.strip() and w.strip() not in self.arch_checks:
+                custom.append(w.strip())
+        self.edit_custom_arch.setText(",".join(custom))
+        self._update_shape_badge()
 
     def _selected_archs(self) -> list[str]:
         archs = [a for a, chk in self.arch_checks.items() if chk.isChecked()]
@@ -507,6 +543,8 @@ class BuildCenterView(QWidget):
             t("builder.tc.col.hint"),
         ])
         self.lbl_c_opt.setText(t("builder.card.options"))
+        self.badge_primary_build.setText(t("builder.primary_badge"))
+        self.lbl_primary_hint.setText(t("builder.primary_hint"))
         self.btn_sync.setText(t("builder.sync_btn"))
         if self._manifest is None:
             self.lbl_manifest.setText(t("builder.manifest.none"))
@@ -524,6 +562,8 @@ class BuildCenterView(QWidget):
         self.btn_start_build.setText(t("builder.start"))
         self.btn_cancel_build.setText(t("builder.cancel"))
         self.lbl_c_snap.setText(t("builder.card.snapshots"))
+        self.lbl_c_imp.setText(t("builder.card.import_secondary"))
+        self.lbl_imp_hint.setText(t("builder.import_secondary_hint"))
         self.btn_import_bin.setText(t("builder.snap.import"))
         self.btn_activate.setText(t("builder.snap.activate"))
         self.btn_inspect.setText(t("builder.snap.inspect"))

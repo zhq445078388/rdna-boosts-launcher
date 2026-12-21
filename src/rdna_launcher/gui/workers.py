@@ -159,3 +159,21 @@ class BuildSignalBridge(QObject):
 
     def _on_progress(self, step_idx: int, total_steps: int, pct: float, label: str) -> None:
         self.progress.emit(int(step_idx), int(total_steps), float(pct), str(label))
+
+
+class DownloadSignalBridge(QObject):
+    """Thread-safe Qt signal adapter for ModelDownloadManager callbacks."""
+
+    job_updated = Signal(object)  # DownloadJobStatus
+
+    def attach(self, manager: Any) -> None:
+        manager.add_listener(self._on_job_updated)
+
+    def detach(self, manager: Any) -> None:
+        try:
+            manager.remove_listener(self._on_job_updated)
+        except Exception:
+            pass
+
+    def _on_job_updated(self, status: Any) -> None:
+        self.job_updated.emit(status)

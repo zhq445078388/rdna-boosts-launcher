@@ -69,6 +69,22 @@ def _safe_resolve(p: Path) -> Path:
         return p
 
 
+def dedupe_model_roots(roots: list[str | Path]) -> list[Path]:
+    """Deduplicate model root directories while preserving order."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    for raw in roots:
+        text = str(raw).strip()
+        if not text:
+            continue
+        p = Path(text).expanduser()
+        key = str(_safe_resolve(p)).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def _stem_tokens(name: str) -> set[str]:
     parts = re.split(r"[^a-z0-9]+", name.lower())
     return {t for t in parts if len(t) >= 2 and t not in _STOP_TOKENS}
@@ -150,8 +166,7 @@ class ModelLibraryScanner:
     def scan(self, roots: list[str | Path]) -> list[ModelEntry]:
         all_files: list[Path] = []
         seen_real: set[str] = set()
-        for r in roots:
-            root_path = Path(r).expanduser()
+        for root_path in dedupe_model_roots(roots):
             if not root_path.is_dir():
                 continue
             for f in _iter_gguf_files(root_path, self.max_depth):
