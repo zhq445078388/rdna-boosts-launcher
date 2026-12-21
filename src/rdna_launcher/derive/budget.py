@@ -5,14 +5,24 @@ import math
 
 from ..hardware.devices import HipDevice
 from ..models.gguf import GgufInfo
-from .calibration import CalibrationConstants, kv_bytes_per_element
+from .calibration import CalibrationConstants, kv_bytes_per_element, resolve_kv_pair
 from .types import LaunchConfig, VramBudget
+
+
+def _effective_kv_layer_count(model: GgufInfo) -> int:
+    if model.kv_layer_count and model.kv_layer_count > 0:
+        return int(model.kv_layer_count)
+    total_blocks = int(model.block_count or 0)
+    interval = int(model.full_attention_interval or 0)
+    if interval > 1 and total_blocks > 0:
+        return sum(1 for i in range(total_blocks) if (i + 1) % interval == 0)
+    return total_blocks if total_blocks > 0 else 32
 
 
 def _estimate_kv_cache_mib(config: LaunchConfig, model: GgufInfo | None) -> int:
     if model is None:
         return 0
-    layers = model.block_count or 32
+    kv_layers = _effective_kv_layer_count(model)
     embd = model.embedding_length or 4096
     n_head = model.head_count or 32
     n_head_kv = model.head_count_kv or n_head
@@ -20,16 +30,111 @@ def _estimate_kv_cache_mib(config: LaunchConfig, model: GgufInfo | None) -> int:
     # Prefer explicit attention.key_length / attention.value_length when present in GGUF.
     key_dim = int(model.key_length) if (model.key_length and model.key_length > 0) else fallback_dim
     val_dim = int(model.value_length) if (model.value_length and model.value_length > 0) else fallback_dim
-    bpe = kv_bytes_per_element(config.kv_quant)
+    ctk, ctv = resolve_kv_pair(config.kv_quant)
+    bpe_k = kv_bytes_per_element(ctk)
+    bpe_v = kv_bytes_per_element(ctv)
+    n_slots = max(1, int(config.n_parallel))
+    slot_mult = 1 if (n_slots <= 1 or bool(config.kv_unified)) else n_slots
     total_bytes = (
-        float(layers)
+        float(kv_layers)
         * max(256, int(config.context_size))
-        * max(1, int(config.n_parallel))
+        * float(slot_mult)
         * float(n_head_kv)
-        * float(key_dim + val_dim)
-        * bpe
+        * (float(key_dim) * bpe_k + float(val_dim) * bpe_v)
     )
     return int(math.ceil(total_bytes / (1024 * 1024)))
+
+
+def _estimate_recurrent_state_mib(config: LaunchConfig, model: GgufInfo | None) -> int:
+    if model is None:
+        return 0
+    inner = int(model.ssm_inner_size or 0)
+    state = int(model.ssm_state_size or 0)
+    if inner <= 0 or state <= 0:
+        return 0
+    kv_layers = _effective_kv_layer_count(model)
+    ssm_layers = max(0, int(model.block_count or 0) - kv_layers)
+    if ssm_layers <= 0:
+        return 0
+    conv_k = int(model.ssm_conv_kernel or 4)
+    per_slot_bytes = ssm_layers * (inner * state * 4 + inner * max(1, conv_k - 1) * 4)
+    total_bytes = per_slot_bytes * max(1, int(config.n_parallel))
+    return int(math.ceil(total_bytes / (1024 * 1024)))
+
+
+def evaluate_kv_attendance_pool(
+    config: LaunchConfig,
+    active_devices: list[HipDevice],
+    model: GgufInfo | None,
+) -> tuple[bool, int, str, str]:
+    """Check ``--kv-attendance-pool on`` eligibility and compute hot pool VRAM MiB.
+
+    Mirrors ``llama-kv-region.cpp`` / ``_qsa_kv_pool_vram_bytes`` exactly:
+    returns ``(eligible, pool_vram_mib, reason_zh, reason_en)``.
+    """
+    if model is None:
+        return False, 0, "未选择模型", "No model selected"
+    arch = str(model.architecture or "").strip().lower()
+    if not arch.startswith("qwen4exp"):
+        return (
+            False,
+            0,
+            "当前模型非 Qwen4 稀疏注意力架构（qwen4exp），不支持 KV 内存分页",
+            "Only qwen4exp (QSA sparse attention) models support KV host paging",
+        )
+    if len(active_devices) >= 2 and str(config.split_mode or "none").lower() == "tensor":
+        return (
+            False,
+            0,
+            "张量并行 (-sm tensor) 不支持 KV 内存分页，请改用层拆分或单卡",
+            "Tensor parallel (-sm tensor) does not support KV host paging; use layer split or single GPU",
+        )
+    kv_layers = _effective_kv_layer_count(model)
+    if kv_layers <= 0:
+        return False, 0, "模型无全注意力层", "Model has no full-attention layers"
+    pos_ratios = [int(r) for r in (model.compress_ratios or []) if int(r) > 0]
+    if len(pos_ratios) != kv_layers or len(set(pos_ratios)) != 1:
+        return (
+            False,
+            0,
+            "各全注意力层的压缩比 (compress_ratios) 不一致或缺失",
+            "Full-attention compress_ratios are missing or non-uniform",
+        )
+
+    page = pos_ratios[0]
+    n_slots = max(1, int(config.n_parallel))
+    ctx_per_slot = max(256, int(config.context_size))
+    total_ctx = ctx_per_slot if (n_slots <= 1 or bool(config.kv_unified)) else (ctx_per_slot * n_slots)
+    top_k = int(model.indexer_top_k or 0) or 2048
+    width = min(total_ctx, top_k + page - 1)
+    blocks_row = (width + page - 1) // page
+    band = 8  # QSA_DECODE_BAND in qwen4exp.cpp
+    cells = ((band * blocks_row * page + page - 1) // page) * page
+    cells = min(total_ctx, cells)
+    if total_ctx <= cells:
+        return (
+            False,
+            0,
+            f"当前总上下文 ({total_ctx}) 可全部装入热页池 ({cells})，无需启用分页",
+            f"Total context ({total_ctx}) already fits in the hot pool ({cells}); paging not needed",
+        )
+
+    embd = model.embedding_length or 4096
+    n_head = model.head_count or 32
+    n_head_kv = model.head_count_kv or n_head
+    fallback_dim = max(1, embd // max(1, n_head))
+    key_dim = int(model.key_length) if (model.key_length and model.key_length > 0) else fallback_dim
+    val_dim = int(model.value_length) if (model.value_length and model.value_length > 0) else fallback_dim
+    ctk, ctv = resolve_kv_pair(config.kv_quant)
+    bpe_k = kv_bytes_per_element(ctk)
+    bpe_v = kv_bytes_per_element(ctv)
+
+    n_pages = (cells + page - 1) // page
+    n_blocks = (total_ctx + page - 1) // page
+    pool_data = float(cells) * float(kv_layers) * float(n_head_kv) * (float(key_dim) * bpe_k + float(val_dim) * bpe_v)
+    page_tbl = float(kv_layers) * (n_blocks * 4 + n_pages * 8 + 4096)
+    pool_vram_mib = int(math.ceil((pool_data + page_tbl) / (1024 * 1024)))
+    return True, pool_vram_mib, "", ""
 
 
 def _estimate_compute_scratch_mib(config: LaunchConfig, cal: CalibrationConstants) -> int:
@@ -52,27 +157,43 @@ def estimate_vram_budget(
     reserve_total_mib = c.per_card_reserve_mib * num_gpus
     usable_vram_mib = max(0, total_vram_mib - reserve_total_mib)
 
-    model_weights_mib = int(math.ceil((model.total_size_bytes or 0) / (1024 * 1024))) if model else 0
+    is_moe = bool(model and model.is_moe)
+    if model is not None and (model.dense_and_emb_bytes > 0 or model.expert_bytes > 0):
+        gpu_weights_bytes = max(0, int(model.dense_and_emb_bytes)) + max(0, int(model.expert_bytes))
+        model_weights_mib = int(math.ceil(gpu_weights_bytes / (1024 * 1024)))
+        ple_host_mib = int(math.ceil(max(0, int(model.ple_bytes)) / (1024 * 1024))) if model.ple_bytes > 0 else 0
+        dense_mib = int(math.ceil(max(0, int(model.dense_and_emb_bytes)) / (1024 * 1024)))
+    else:
+        model_weights_mib = int(math.ceil((model.total_size_bytes or 0) / (1024 * 1024))) if model else 0
+        ple_host_mib = 0
+        dense_mib = int(round(model_weights_mib * c.moe_dense_fraction_estimate)) if is_moe else model_weights_mib
+
     kv_cache_mib = _estimate_kv_cache_mib(config, model)
+    kv_pool_eligible, kv_pool_vram_mib, kv_pool_reason_zh, kv_pool_reason_en = evaluate_kv_attendance_pool(
+        config,
+        active_devices,
+        model,
+    )
+    kv_pool_active = bool(config.kv_attendance_pool and kv_pool_eligible)
+    kv_vram_mib = kv_pool_vram_mib if kv_pool_active else kv_cache_mib
+    kv_ram_mib = kv_cache_mib if kv_pool_active else 0
+
+    recurrent_state_mib = _estimate_recurrent_state_mib(config, model)
     scratch_mib = _estimate_compute_scratch_mib(config, c)
     mtp_mib = c.mtp_draft_default_mib if (config.use_mtp and config.mtp_draft_path) else 0
     mmproj_mib = c.mmproj_default_mib if (config.use_mmproj and config.mmproj_path) else 0
 
-    estimated_total = model_weights_mib + kv_cache_mib + scratch_mib + mtp_mib + mmproj_mib
+    estimated_total = model_weights_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + mmproj_mib
     headroom = usable_vram_mib - estimated_total
 
-    is_moe = bool(model and model.is_moe)
     fixed_non_expert = (
-        int(round(model_weights_mib * c.moe_dense_fraction_estimate))
-        + kv_cache_mib
-        + scratch_mib
-        + mtp_mib
-        + mmproj_mib
+        dense_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + mmproj_mib
     ) if is_moe else estimated_total
 
     wddm_shared_risk = False
     host_spill_mib = 0
     rec_lme_gib: int | None = None
+    ram_for_moe_mib = max(0, int(host_ram_available_mib) - kv_ram_mib)
 
     if total_vram_mib > 0 and estimated_total <= usable_vram_mib:
         fit_mode = "full_vram"
@@ -80,17 +201,19 @@ def estimate_vram_budget(
         fit_mode = "moe_spill"
         host_spill_mib = max(0, estimated_total - usable_vram_mib)
         if host_ram_available_mib > 0:
-            host_cap_gib = int(math.floor((host_ram_available_mib / 1024.0) * c.host_limit_frac))
+            host_cap_gib = int(math.floor((ram_for_moe_mib / 1024.0) * c.host_limit_frac))
             spill_gib = int(math.ceil(host_spill_mib / 1024.0))
             if host_cap_gib >= 1:
                 rec_lme_gib = min(spill_gib, host_cap_gib)
-            if host_spill_mib > host_ram_available_mib * c.host_warn_frac:
-                wddm_shared_risk = True
     else:
         fit_mode = "oom_risk" if total_vram_mib > 0 else "full_vram"
         if total_vram_mib > 0:
             host_spill_mib = max(0, estimated_total - usable_vram_mib)
             wddm_shared_risk = True
+
+    total_pinned_mib = host_spill_mib + kv_ram_mib
+    if host_ram_available_mib > 0 and total_pinned_mib > host_ram_available_mib * c.host_warn_frac:
+        wddm_shared_risk = True
 
     return VramBudget(
         total_vram_mib=total_vram_mib,
@@ -108,4 +231,13 @@ def estimate_vram_budget(
         fit_mode=fit_mode,
         recommended_lme_gib=rec_lme_gib,
         wddm_shared_risk=wddm_shared_risk,
+        recurrent_state_mib=recurrent_state_mib,
+        ple_host_mib=ple_host_mib,
+        kv_unified=bool(config.kv_unified and max(1, int(config.n_parallel)) > 1),
+        kv_vram_mib=kv_vram_mib,
+        kv_ram_mib=kv_ram_mib,
+        kv_pool_active=kv_pool_active,
+        kv_pool_eligible=kv_pool_eligible,
+        kv_pool_reason_zh=kv_pool_reason_zh,
+        kv_pool_reason_en=kv_pool_reason_en,
     )

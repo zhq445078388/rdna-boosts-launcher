@@ -145,6 +145,98 @@ class TestGgufAndLibrary(unittest.TestCase):
         generic = get_output_limits("custom_arch")
         self.assertEqual(generic.family, "generic")
 
+    def test_tensor_breakdown_hybrid_kv_layers_and_classification(self) -> None:
+        def _pack_tensor(name: str, dims: list[int], offset: int) -> bytes:
+            nb = name.encode("utf-8")
+            out = struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(dims))
+            for d in dims:
+                out += struct.pack("<Q", d)
+            out += struct.pack("<I", 0)  # F32
+            out += struct.pack("<Q", offset)
+            return out
+
+        def _kv_u32(key: str, val: int) -> bytes:
+            kb = key.encode("utf-8")
+            return struct.pack("<Q", len(kb)) + kb + struct.pack("<I", 4) + struct.pack("<I", val)
+
+        def _kv_bool_array(key: str, vals: list[bool]) -> bytes:
+            kb = key.encode("utf-8")
+            return (
+                struct.pack("<Q", len(kb)) + kb
+                + struct.pack("<I", 9) + struct.pack("<I", 7) + struct.pack("<Q", len(vals))
+                + bytes(1 if v else 0 for v in vals)
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d_off = root / "Qwen4-35B-A3B"
+            d_unc = root / "Qwen4-35B-A3B-Heretic"
+            d_off.mkdir()
+            d_unc.mkdir()
+
+            p_off = d_off / "Qwen4-35B-A3B-Q4_K_M.gguf"
+            p_unc = d_unc / "Qwen4-35B-A3B-Heretic-Q4_K_M.gguf"
+
+            # 65-layer recurrent mask: 16 full attention layers (tests _KEEP_ARRAY_LIMIT > 64)
+            rec_65 = [((i + 1) % 4 != 0) for i in range(65)]
+            kvs = [
+                _kv_str("general.architecture", "qwen4exp"),
+                _kv_str("general.name", "Qwen4-35B-A3B"),
+                _kv_u32("general.alignment", 32),
+                _kv_u32("qwen4exp.block_count", 65),
+                _kv_u32("qwen4exp.context_length", 1048576),
+                _kv_u32("qwen4exp.full_attention_interval", 4),
+                _kv_u32("qwen4exp.ssm.inner_size", 4096),
+                _kv_u32("qwen4exp.ssm.state_size", 128),
+                _kv_u32("qwen4exp.ssm.conv_kernel", 4),
+                _kv_bool_array("qwen4exp.attention.recurrent_layers", rec_65),
+            ]
+            # Tensor table: dense=1024, expert=4096, ple=8192
+            tensors = [
+                _pack_tensor("token_embd.weight", [16, 16], 0),
+                _pack_tensor("blk.0.ffn_gate_exps.weight", [32, 32], 1024),
+                _pack_tensor("per_layer_token_embd.weight", [64, 32], 5120),
+            ]
+            hdr = bytearray(b"GGUF")
+            hdr += struct.pack("<I", 3)
+            hdr += struct.pack("<Q", len(tensors))
+            hdr += struct.pack("<Q", len(kvs))
+            for item in kvs:
+                hdr += item
+            for t_item in tensors:
+                hdr += t_item
+            pad = (32 - (len(hdr) % 32)) % 32
+            hdr += b"\x00" * pad
+            payload_len = 1024 + 4096 + 8192
+            p_off.write_bytes(bytes(hdr) + b"\x00" * payload_len)
+            _write_gguf(p_unc, [_kv_str("general.architecture", "qwen4exp"), _kv_str("general.name", "Qwen4 Heretic")])
+
+            entries = ModelLibraryScanner().scan([root])
+            by_ed = {e.edition: e for e in entries}
+            self.assertEqual(set(by_ed.keys()), {"official", "uncensored"})
+            off = by_ed["official"]
+            self.assertEqual(off.family_name, "Qwen4-35B-A3B")
+            self.assertEqual(off.quant_label, "Q4_K_M")
+            self.assertEqual(by_ed["uncensored"].family_name, "Qwen4-35B-A3B")
+            self.assertIsNotNone(off.info)
+            assert off.info is not None
+            self.assertEqual(off.info.kv_layer_count, 16)
+            self.assertEqual(off.info.full_attention_interval, 4)
+            self.assertEqual(off.info.ssm_inner_size, 4096)
+            self.assertEqual(off.info.ssm_state_size, 128)
+            self.assertEqual(off.info.ssm_conv_kernel, 4)
+            self.assertEqual(off.info.dense_and_emb_bytes, 1024)
+            self.assertEqual(off.info.expert_bytes, 4096)
+            self.assertEqual(off.info.ple_bytes, 8192)
+
+    def test_standalone_q4_k_xl_classification(self) -> None:
+        from rdna_launcher.models.library import classify_model_fields
+
+        fam, ed, quant = classify_model_fields(Path("/models"), "MyModel-Q4_K_XL", None, root_dirs={str(Path("/models").resolve()).lower()})
+        self.assertEqual(fam, "MyModel")
+        self.assertEqual(ed, "official")
+        self.assertEqual(quant, "Q4_K_XL")
+
 
 if __name__ == "__main__":
     unittest.main()

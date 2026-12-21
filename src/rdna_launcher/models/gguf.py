@@ -39,7 +39,9 @@ _SCALAR_SIZE: dict[int, int] = {k: size for k, (_, size) in _SCALAR_FMT.items()}
 _MAX_STRING_BYTES = 20_000_000
 _MAX_ARRAY_LEN = 4_000_000
 _MAX_NESTING_DEPTH = 8
-_KEEP_ARRAY_LIMIT = 64
+_KEEP_ARRAY_LIMIT = 256
+_MAX_TENSOR_DIMS = 8
+_MAX_TENSOR_COUNT = 200_000
 _SKIP_CHUNK_BYTES = 1 << 20  # 1 MiB
 
 _SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
@@ -280,6 +282,16 @@ class GgufInfo:
     shard_index: int = 1
     shard_count: int = 1
     total_size_bytes: int = 0
+    full_attention_interval: int = 0
+    kv_layer_count: int = 0
+    ssm_inner_size: int = 0
+    ssm_state_size: int = 0
+    ssm_conv_kernel: int = 0
+    dense_and_emb_bytes: int = 0
+    expert_bytes: int = 0
+    ple_bytes: int = 0
+    compress_ratios: list[int] = field(default_factory=list)
+    indexer_top_k: int = 0
     kv_preview: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -302,6 +314,123 @@ def _kv_arch_raw(kv: dict[str, Any], arch: str, suffix: str) -> Any:
 
 def _kv_arch_int(kv: dict[str, Any], arch: str, suffix: str) -> int | None:
     return _int_or_none(_kv_arch_raw(kv, arch, suffix))
+
+
+def _align_up(offset: int, alignment: int) -> int:
+    align = alignment if alignment > 0 else 32
+    rem = offset % align
+    return offset if rem == 0 else offset + (align - rem)
+
+
+def _compute_kv_layer_count(
+    kv: dict[str, Any],
+    arch: str,
+    block_count: int | None,
+    full_attention_interval: int,
+) -> int:
+    recurrent = _kv_arch_raw(kv, arch, "attention.recurrent_layers")
+    if isinstance(recurrent, list) and recurrent:
+        return sum(1 for v in recurrent if not bool(v))
+    compress = _kv_arch_raw(kv, arch, "attention.compress_ratios")
+    if isinstance(compress, list) and compress:
+        nums = [_int_or_none(v) for v in compress]
+        valid = [n for n in nums if n is not None]
+        if valid and any(n > 0 for n in valid):
+            return sum(1 for n in valid if n > 0)
+    total_blocks = int(block_count or 0)
+    if total_blocks <= 0:
+        return 0
+    if full_attention_interval > 1:
+        return sum(1 for i in range(total_blocks) if (i + 1) % full_attention_interval == 0)
+    return total_blocks
+
+
+def _scan_shard_tensor_bytes(path: Path) -> tuple[int, int, int]:
+    """Read a single GGUF shard header+tensor table (zero payload reads).
+
+    Returns ``(dense_and_emb_bytes, expert_bytes, ple_bytes)``.
+    """
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        file_size = 0
+    if file_size <= 0:
+        return (0, 0, 0)
+
+    with path.open("rb") as fh:
+        magic = _read_exact(fh, 4)
+        if magic != b"GGUF":
+            raise GgufError(f"Not a GGUF file (bad magic: {magic!r})")
+        version = _U32.unpack(_read_exact(fh, 4))[0]
+        if version not in (2, 3):
+            raise GgufError(f"Unsupported GGUF version: {version}")
+        tensor_count = _U64.unpack(_read_exact(fh, 8))[0]
+        kv_count = _U64.unpack(_read_exact(fh, 8))[0]
+        if tensor_count > _MAX_TENSOR_COUNT:
+            raise GgufError(f"Invalid GGUF tensor count: {tensor_count}")
+
+        alignment = 32
+        stream_size = file_size if file_size > 0 else None
+        for _ in range(kv_count):
+            key = _read_str(fh)
+            val_type = _U32.unpack(_read_exact(fh, 4))[0]
+            if key == "general.alignment":
+                val = _read_value(fh, val_type, keep=True, file_size=stream_size, depth=0)
+                parsed_align = _int_or_none(val)
+                if parsed_align and parsed_align > 0:
+                    alignment = parsed_align
+            else:
+                _read_value(fh, val_type, keep=False, file_size=stream_size, depth=0)
+
+        if tensor_count == 0:
+            return (0, 0, 0)
+
+        tensors: list[tuple[int, str]] = []
+        for _ in range(tensor_count):
+            name = _read_str(fh)
+            n_dims = _U32.unpack(_read_exact(fh, 4))[0]
+            if n_dims > _MAX_TENSOR_DIMS:
+                raise GgufError(f"Invalid GGUF tensor dims for {name!r}: {n_dims}")
+            if n_dims:
+                _seek_checked(fh, 8 * n_dims, stream_size)
+            _read_exact(fh, 4)  # ggml_type
+            offset = _U64.unpack(_read_exact(fh, 8))[0]
+            tensors.append((offset, name))
+
+        data_start = _align_up(fh.tell(), alignment)
+
+    tensors.sort(key=lambda item: item[0])
+    dense_and_emb = 0
+    expert = 0
+    ple = 0
+    last_idx = len(tensors) - 1
+    for i, (off, name) in enumerate(tensors):
+        if i < last_idx:
+            size_b = max(0, tensors[i + 1][0] - off)
+        else:
+            size_b = max(0, file_size - data_start - off)
+        if name.startswith("per_layer_token_embd"):
+            ple += size_b
+        elif name.startswith("blk.") and "_exps" in name:
+            expert += size_b
+        else:
+            dense_and_emb += size_b
+    return (dense_and_emb, expert, ple)
+
+
+def populate_shard_tensor_breakdown(info: GgufInfo, shards: list[Path]) -> None:
+    """Populate dense/expert/PLE byte totals across all GGUF shards (header-only)."""
+    dense_total = 0
+    expert_total = 0
+    ple_total = 0
+    for sp in shards:
+        d_b, e_b, p_b = _scan_shard_tensor_bytes(sp)
+        dense_total += d_b
+        expert_total += e_b
+        ple_total += p_b
+    info.dense_and_emb_bytes = dense_total
+    info.expert_bytes = expert_total
+    info.ple_bytes = ple_total
 
 
 def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufInfo:
@@ -356,6 +485,16 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
     expert_count = _kv_arch_int(kv, arch, "expert_count")
     expert_used_count = _kv_arch_int(kv, arch, "expert_used_count")
     nextn_layers = _kv_arch_int(kv, arch, "nextn_predict_layers") or 0
+    full_attn_interval = _kv_arch_int(kv, arch, "full_attention_interval") or 0
+    kv_layer_count = _compute_kv_layer_count(kv, arch, block_count, full_attn_interval)
+    ssm_inner_size = _kv_arch_int(kv, arch, "ssm.inner_size") or 0
+    ssm_state_size = _kv_arch_int(kv, arch, "ssm.state_size") or 0
+    ssm_conv_kernel = _kv_arch_int(kv, arch, "ssm.conv_kernel") or 0
+    raw_compress = _kv_arch_raw(kv, arch, "attention.compress_ratios")
+    compress_ratios: list[int] = []
+    if isinstance(raw_compress, list) and raw_compress:
+        compress_ratios = [int(_int_or_none(v) or 0) for v in raw_compress]
+    indexer_top_k = _kv_arch_int(kv, arch, "attention.indexer.top_k") or 0
 
     low_name = p.name.lower()
     is_mmproj = (
@@ -427,6 +566,13 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
         shard_index=shard_index,
         shard_count=shard_count,
         total_size_bytes=file_size,
+        full_attention_interval=full_attn_interval,
+        kv_layer_count=kv_layer_count,
+        ssm_inner_size=ssm_inner_size,
+        ssm_state_size=ssm_state_size,
+        ssm_conv_kernel=ssm_conv_kernel,
+        compress_ratios=compress_ratios,
+        indexer_top_k=indexer_top_k,
         kv_preview=preview,
     )
 

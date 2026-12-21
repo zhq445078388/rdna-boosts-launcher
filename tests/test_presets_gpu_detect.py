@@ -116,11 +116,53 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
             self.assertIn("GPU 0 + GPU 1", s_zh["gpu_line"])
             self.assertIn("2× R9700", s_zh["gpu_line"])
             self.assertIn("-sm tensor", s_zh["parallel_line"])
-            self.assertIn("256K (KV q8_0) × 1 槽", s_zh["ctx_line"])
+            self.assertIn("256K (k8v8) × 1 槽", s_zh["ctx_line"])
             self.assertEqual(set(s_zh["tags"]), {"-cmoe", "MTP", "mmproj"})
 
             s_en = format_preset_summary(p1, [model], devs, lang="en")
-            self.assertIn("256K (KV q8_0) × 1 slot", s_en["ctx_line"])
+            self.assertIn("256K (k8v8) × 1 slot", s_en["ctx_line"])
+
+            # Verify default kv_unified=False and 1M YaRN extension + uncensored label formatting
+            self.assertFalse(p1.config["kv_unified"])
+            m_256 = ModelEntry(
+                model_id="m256",
+                display_name="Qwen3.8-27B",
+                family_name="Qwen3.8-27B",
+                edition="uncensored",
+                quant_label="Q8_0",
+                primary_path=Path("/models/Qwen3.8-27B-Heretic/RVN-Q8_0.gguf"),
+                directory=Path("/models/Qwen3.8-27B-Heretic"),
+                shards=[Path("/models/Qwen3.8-27B-Heretic/RVN-Q8_0.gguf")],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=27 * 1024 ** 3,
+                info=GgufInfo(
+                    path=Path("/models/Qwen3.8-27B-Heretic/RVN-Q8_0.gguf"),
+                    quant_label="Q8_0",
+                    block_count=65,
+                    context_length=262144,
+                    is_moe=False,
+                ),
+            )
+            p_ext = LauncherPreset(
+                id="pext",
+                name="Ext",
+                config={
+                    "model_path": str(m_256.primary_path),
+                    "context_size": 1048576,
+                    "kv_quant": "k8v4",
+                    "n_parallel": 16,
+                    "kv_unified": True,
+                },
+            ).normalized()
+            sx_zh = format_preset_summary(p_ext, [m_256], devs, lang="zh")
+            self.assertIn("去审核版", sx_zh["model_line"])
+            self.assertIn("1M (扩展4倍 · k8v4) × 16 槽", sx_zh["ctx_line"])
+            self.assertIn("-kvu", sx_zh["tags"])
+            sx_en = format_preset_summary(p_ext, [m_256], devs, lang="en")
+            self.assertIn("Uncensored", sx_en["model_line"])
+            self.assertIn("1M (4x ext · k8v4) × 16 slots", sx_en["ctx_line"])
 
             # Auto-generate starter presets
             gen = generate_recommended_presets([model], devices=devs)

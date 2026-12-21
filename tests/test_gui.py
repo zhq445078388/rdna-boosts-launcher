@@ -1148,11 +1148,12 @@ class TestNativeGui(unittest.TestCase):
                 self.assertEqual(wiz.current_step(), 2)
                 wiz._ctx_buttons[131072].click()
                 self.assertEqual(wiz.spin_ctx.value(), 131072)
-                idx_q4 = wiz.combo_kv.findData("q4_0")
+                idx_q4 = wiz.combo_kv.findData("k4v4")
                 self.assertGreaterEqual(idx_q4, 0)
                 wiz.combo_kv.setCurrentIndex(idx_q4)
                 wiz._slot_buttons[2].click()
                 self.assertEqual(wiz.spin_np.value(), 2)
+                self.assertFalse(wiz.chk_kv_unified.isChecked())
 
                 # Step 3 -> Step 4 (Summary, VRAM estimate, CLI preview, Finish)
                 wiz._next_step()
@@ -1192,8 +1193,9 @@ class TestNativeGui(unittest.TestCase):
                 self.assertEqual(res.config["selected_devices"], [0, 1])
                 self.assertEqual(res.config["split_mode"], "tensor")
                 self.assertEqual(res.config["context_size"], 131072)
-                self.assertEqual(res.config["kv_quant"], "q4_0")
+                self.assertEqual(res.config["kv_quant"], "k4v4")
                 self.assertEqual(res.config["n_parallel"], 2)
+                self.assertFalse(res.config["kv_unified"])
                 self.assertTrue(res.config["flash_attn"])
                 self.assertTrue(res.config["use_mtp"])
                 self.assertTrue(res.config["use_mmproj"])
@@ -1394,7 +1396,7 @@ class TestNativeGui(unittest.TestCase):
 
                 # Switch to 120 GiB MoE -> exceeds 64 GiB -> notice visible + -cmoe + -lme auto
                 wiz_fit.set_step(0)
-                wiz_fit.tbl_models.selectRow(1)
+                self.assertTrue(wiz_fit.select_model(1))
                 wiz_fit.set_step(1)
                 self.assertTrue(wiz_fit.box_moe_notice.isVisibleTo(wiz_fit))
                 cfg_spill = wiz_fit.export_config()
@@ -1433,6 +1435,364 @@ class TestNativeGui(unittest.TestCase):
                     dlg.close()
             finally:
                 win.quit_application()
+
+    def test_ux_budget_hierarchy_yarn_slots_kvu_and_editor(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, get_stylesheet
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        def _mk_entry(
+            fam: str,
+            quant: str,
+            ed: str,
+            native_ctx: int,
+            gpu_gib: float,
+            ple_gib: float,
+            moe: bool,
+        ) -> ModelEntry:
+            dense_gib = 3.5 if moe else gpu_gib
+            exp_gib = max(0.0, gpu_gib - dense_gib) if moe else 0.0
+            p = Path(f"/models/{fam}-{ed}/{fam}-{quant}.gguf")
+            return ModelEntry(
+                model_id=f"{fam}-{quant}-{ed}",
+                display_name=fam,
+                family_name=fam,
+                edition=ed,
+                quant_label=quant,
+                primary_path=p,
+                directory=p.parent,
+                shards=[p],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=int((gpu_gib + ple_gib) * 1024 ** 3),
+                info=GgufInfo(
+                    path=p,
+                    architecture="qwen4exp" if moe else "qwen35",
+                    quant_label=quant,
+                    block_count=48 if moe else 65,
+                    full_attention_interval=4,
+                    kv_layer_count=12 if moe else 16,
+                    context_length=native_ctx,
+                    embedding_length=2560,
+                    head_count=24,
+                    head_count_kv=2,
+                    key_length=256,
+                    value_length=256,
+                    is_moe=moe,
+                    ssm_inner_size=6144,
+                    ssm_state_size=128,
+                    ssm_conv_kernel=4,
+                    compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(48 if moe else 65)] if moe else [],
+                    indexer_top_k=2048 if moe else 0,
+                    dense_and_emb_bytes=int(dense_gib * 1024 ** 3),
+                    expert_bytes=int(exp_gib * 1024 ** 3),
+                    ple_bytes=int(ple_gib * 1024 ** 3),
+                    total_size_bytes=int((gpu_gib + ple_gib) * 1024 ** 3),
+                ),
+            )
+
+        models = [
+            _mk_entry("Qwen4-35B-A3B", "Q4_K_M", "official", 1048576, 19.90, 10.73, True),
+            _mk_entry("Qwen4-35B-A3B", "Q4_K_M", "uncensored", 1048576, 20.41, 13.11, True),
+            _mk_entry("Qwen3.8-Flash-Next", "GSQ-RCO-IQ3_S", "official", 262144, 51.04, 26.82, True),
+        ]
+        devs = [
+            HipDevice("ROCm0", 0, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+            HipDevice("ROCm1", 1, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+        ]
+        app = QApplication.instance() or QApplication([])
+        app.setStyleSheet(get_stylesheet(DARK_PALETTE))
+
+        for lang in ("zh", "en"):
+            i18n = I18n(lang)
+            wiz = PresetWizardDialog(
+                i18n,
+                models=models,
+                devices=devs,
+                host_ram_available_mib=128 * 1024,
+                allow_dxgi_fallback=False,
+            )
+            try:
+                # Step 1: 3-level hierarchy
+                self.assertEqual(list(wiz._family_buttons.keys()), ["Qwen4-35B-A3B", "Qwen3.8-Flash-Next"])
+                self.assertTrue(wiz.radio_edition_official.isEnabled())
+                self.assertTrue(wiz.radio_edition_uncensored.isEnabled())
+                self.assertTrue(wiz.lbl_selected_model_ple.isVisibleTo(wiz))
+
+                # Switch to native 1M model -> 1M button has NO extension badge
+                wiz.set_step(2)
+                btn_1m = wiz._ctx_buttons[1048576]
+                self.assertEqual(btn_1m.text(), "1M")
+                btn_1m.click()
+                self.assertFalse(wiz.box_yarn_notice.isVisibleTo(wiz))
+
+                # Switch to Flash-Next (native 256K, 51.04 GiB GPU + 26.82 GiB PLE)
+                wiz.set_step(0)
+                wiz._family_buttons["Qwen3.8-Flash-Next"].setChecked(True)
+                self.assertFalse(wiz.radio_edition_uncensored.isEnabled())
+                # At 1M (k8v8), GPU weights (51.04) + 1M KV (~12.75) > 62 GiB usable -> notice ON
+                wiz.set_step(1)
+                self.assertTrue(wiz.box_moe_notice.isVisibleTo(wiz))
+                # At 256K (k8v8), GPU weights (51.04) + 256K KV (~3.19) <= 62 GiB usable -> fits!
+                wiz.set_step(2)
+                wiz._ctx_buttons[262144].click()
+                wiz.set_step(1)
+                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
+                # Restore 1M for YaRN extension assertion below
+                wiz.set_step(2)
+                wiz._ctx_buttons[1048576].click()
+
+                # Step 3: 1M shows extension 4x badge, 4 plain KV labels, 16 slots, chk_kv_unified default False
+                wiz.set_step(2)
+                if lang == "zh":
+                    self.assertIn("扩展4倍", wiz._ctx_buttons[1048576].text())
+                else:
+                    self.assertIn("4x ext", wiz._ctx_buttons[1048576].text())
+                self.assertTrue(wiz.box_yarn_notice.isVisibleTo(wiz))
+
+                kv_texts = [wiz.combo_kv.itemText(i) for i in range(wiz.combo_kv.count())]
+                self.assertEqual(len(kv_texts), 4)
+                self.assertIn("fp16", kv_texts[0])
+                self.assertIn("k8v8", kv_texts[1])
+                self.assertIn("k8v4", kv_texts[2])
+                self.assertIn("k4v4", kv_texts[3])
+
+                self.assertEqual(set(wiz._slot_buttons.keys()), {1, 2, 4, 8, 16})
+                self.assertFalse(wiz.chk_kv_unified.isChecked())
+                self.assertFalse(wiz.chk_kv_unified.isEnabled())
+
+                wiz._slot_buttons[16].click()
+                self.assertEqual(wiz.spin_np.value(), 16)
+                self.assertTrue(wiz.chk_kv_unified.isEnabled())
+                self.assertFalse(wiz.chk_kv_unified.isChecked())
+                wiz.set_step(3)
+                self.assertNotIn("-kvu", wiz.txt_cmd.toPlainText())
+                self.assertIn("--rope-scaling", wiz.txt_cmd.toPlainText())
+                self.assertTrue(wiz.lbl_b_ple_note.isVisibleTo(wiz))
+
+                # Check '复用一个槽位' -> emits -kvu & -c 1048576
+                wiz.set_step(2)
+                wiz.chk_kv_unified.setChecked(True)
+                # Switch to layer split on Step 2 -> KV host paging checkbox becomes enabled
+                wiz.set_step(1)
+                wiz.radio_sm_layer.setChecked(True)
+                wiz.set_step(2)
+                self.assertTrue(wiz.chk_kv_pool.isEnabled())
+                self.assertFalse(wiz.chk_kv_pool.isChecked())
+                vram_before = wiz.lbl_s3_kv_vram_val.text()
+                wiz.chk_kv_pool.setChecked(True)
+                vram_after = wiz.lbl_s3_kv_vram_val.text()
+                self.assertNotEqual(vram_before, vram_after)
+                self.assertIn("MiB", vram_after)
+                self.assertIn("GiB", wiz.lbl_s3_kv_ram_val.text())
+                wiz.set_step(3)
+                self.assertIn("-kvu", wiz.txt_cmd.toPlainText())
+                self.assertIn("--kv-attendance-pool", wiz.txt_cmd.toPlainText())
+                self.assertIn("1048576", wiz.txt_cmd.toPlainText())
+
+                # Zero crushing at 900x740 and 820x620
+                for w, h in ((900, 740), (820, 620)):
+                    wiz.resize(w, h)
+                    for step in range(4):
+                        wiz.set_step(step)
+                        app.processEvents()
+                        self.assertGreater(wiz.height(), 500)
+            finally:
+                wiz.close()
+
+        # PresetEditorDialog backward compat ("q8_0" -> "k8v8", missing kv_unified -> False)
+        editor = PresetEditorDialog(
+            I18n("zh"),
+            models=models,
+            devices=devs,
+            host_ram_available_mib=128 * 1024,
+        )
+        try:
+            editor.apply_config({
+                "model_path": str(models[2].primary_path),
+                "context_size": 1048576,
+                "kv_quant": "q8_0",
+                "n_parallel": 8,
+            })
+            self.assertEqual(editor.combo_kv.currentData(), "k8v8")
+            self.assertFalse(editor.chk_kv_unified.isChecked())
+            self.assertTrue(editor.chk_kv_unified.isEnabled())
+            self.assertTrue(editor.lbl_ctx_yarn_hint.isVisibleTo(editor))
+            editor.recompute_plan()
+            assert editor.current_plan is not None
+            self.assertNotIn("-kvu", editor.current_plan.argv)
+            editor.chk_kv_unified.setChecked(True)
+            editor.recompute_plan()
+            assert editor.current_plan is not None
+            self.assertIn("-kvu", editor.current_plan.argv)
+        finally:
+            editor.close()
+
+    def test_review1_round2_editor_sync_geometry_fp16_and_collision(self) -> None:
+        from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit, QSpinBox
+
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, get_stylesheet
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        q4 = ModelEntry(
+            model_id="q4",
+            display_name="Qwen4-35B-A3B",
+            family_name="Qwen4-35B-A3B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=Path("/models/q4/Qwen4-35B-A3B-Q4_K_M.gguf"),
+            directory=Path("/models/q4"),
+            shards=[Path("/models/q4/Qwen4-35B-A3B-Q4_K_M.gguf")],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=int(30.63 * 1024 ** 3),
+            info=GgufInfo(
+                path=Path("/models/q4/Qwen4-35B-A3B-Q4_K_M.gguf"),
+                architecture="qwen4exp",
+                quant_label="Q4_K_M",
+                block_count=40,
+                full_attention_interval=4,
+                kv_layer_count=10,
+                context_length=1048576,
+                embedding_length=2048,
+                head_count=16,
+                head_count_kv=2,
+                key_length=256,
+                value_length=256,
+                is_moe=True,
+                compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+                indexer_top_k=2048,
+                dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+                expert_bytes=int(16.88 * 1024 ** 3),
+                ple_bytes=int(10.73 * 1024 ** 3),
+                total_size_bytes=int(30.63 * 1024 ** 3),
+            ),
+        )
+        m27 = ModelEntry(
+            model_id="m27",
+            display_name="Qwen3.8-27B",
+            family_name="Qwen3.8-27B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=Path("/models/27b/Qwen3.8-27B-Q4_K_M.gguf"),
+            directory=Path("/models/27b"),
+            shards=[Path("/models/27b/Qwen3.8-27B-Q4_K_M.gguf")],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=int(15.65 * 1024 ** 3),
+            info=GgufInfo(
+                path=Path("/models/27b/Qwen3.8-27B-Q4_K_M.gguf"),
+                architecture="qwen35",
+                quant_label="Q4_K_M",
+                block_count=65,
+                full_attention_interval=4,
+                kv_layer_count=16,
+                context_length=262144,
+                embedding_length=5120,
+                head_count=24,
+                head_count_kv=4,
+                key_length=256,
+                value_length=256,
+                total_size_bytes=int(15.65 * 1024 ** 3),
+            ),
+        )
+        devs = [
+            HipDevice("ROCm0", 0, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+            HipDevice("ROCm1", 1, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+        ]
+        app = QApplication.instance() or QApplication([])
+        app.setStyleSheet(get_stylesheet(DARK_PALETTE))
+
+        # P1-3 + P2-2 + P2-3
+        for lang in ("zh", "en"):
+            ed = PresetEditorDialog(I18n(lang), models=[q4, m27], devices=devs, host_ram_available_mib=128 * 1024)
+            try:
+                ed.apply_config({
+                    "model_path": str(q4.primary_path),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "context_size": 1048576,
+                    "kv_quant": "fp16",
+                    "n_parallel": 1,
+                    "kv_attendance_pool": True,
+                })
+                # P2-3: fp16 round-trips cleanly without mutating to f16
+                self.assertEqual(ed.combo_kv.currentData(), "fp16")
+                self.assertEqual(ed.export_config()["kv_quant"], "fp16")
+                assert ed.current_plan is not None
+                self.assertTrue(ed.current_plan.budget.kv_pool_active)
+                self.assertTrue(ed.chk_kv_pool.isEnabled())
+
+                # P1-3: Q4 -> 27B -> Q4 immediately restores pool_flag=True on first step!
+                ed.combo_model.setCurrentIndex(1)
+                self.assertFalse(ed.chk_kv_pool.isEnabled())
+                assert ed.current_plan is not None
+                self.assertFalse(ed.current_plan.budget.kv_pool_active)
+                ed.combo_model.setCurrentIndex(0)
+                self.assertTrue(ed.chk_kv_pool.isEnabled())
+                self.assertTrue(ed.chk_kv_pool.isChecked())
+                assert ed.current_plan is not None
+                self.assertTrue(ed.current_plan.budget.kv_pool_active)
+                self.assertIn("MiB", ed.lbl_kv_live_vram_val.text())
+
+                # P1-3: layer -> tensor -> layer immediately restores pool_flag=True!
+                ed.combo_split_mode.setCurrentIndex(ed.combo_split_mode.findData("tensor"))
+                self.assertFalse(ed.chk_kv_pool.isEnabled())
+                self.assertFalse(ed.current_plan.budget.kv_pool_active)
+                ed.combo_split_mode.setCurrentIndex(ed.combo_split_mode.findData("layer"))
+                self.assertTrue(ed.chk_kv_pool.isEnabled())
+                self.assertTrue(ed.current_plan.budget.kv_pool_active)
+
+                # P2-2: zero crushed controls (<22px) at default size
+                ed.show()
+                app.processEvents()
+                crushed = []
+                for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                    for w in ed.findChildren(cls):
+                        if w.isVisible() and w.height() < 22:
+                            crushed.append((cls.__name__, w.height()))
+                self.assertEqual(crushed, [], f"Crushed controls in {lang}: {crushed}")
+            finally:
+                ed.close()
+
+        # P2-1 (usable_vram denominator match) + P2-4 (colliding family/quant/edition preserved)
+        q4_dup = ModelEntry(
+            model_id="q4_dup",
+            display_name="Qwen4-35B-A3B",
+            family_name="Qwen4-35B-A3B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=Path("/models/q4/Qwen4-35B-A3B-Q4_K_M-alt.gguf"),
+            directory=Path("/models/q4"),
+            shards=[Path("/models/q4/Qwen4-35B-A3B-Q4_K_M-alt.gguf")],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=int(30.63 * 1024 ** 3),
+            info=q4.info,
+        )
+        wiz = PresetWizardDialog(I18n("zh"), models=[q4, q4_dup], devices=devs, host_ram_available_mib=128 * 1024, allow_dxgi_fallback=False)
+        try:
+            self.assertEqual(len(wiz._quant_buttons), 2)
+            wiz.set_step(2)
+            s3_denom = wiz.lbl_s3_tot_vram_val.text().split("/")[1].strip()
+            wiz.set_step(3)
+            s4_denom = wiz.lbl_b_vram_val.text().split("/")[1].strip()
+            self.assertEqual(s3_denom, s4_denom)
+        finally:
+            wiz.close()
 
 
 if __name__ == "__main__":

@@ -206,6 +206,323 @@ class TestDeriveEngine(unittest.TestCase):
         self.assertEqual(oom_plan.budget.fit_mode, "oom_risk")
         self.assertTrue(len(oom_plan.warnings) >= 1)
 
+    def test_kv_tiers_yarn_unified_kv_and_ple_exclusion(self) -> None:
+        from rdna_launcher.derive.calibration import normalize_kv_tier_code, resolve_kv_pair
+
+        self.assertEqual(resolve_kv_pair("fp16"), ("f16", "f16"))
+        self.assertEqual(resolve_kv_pair("k8v8"), ("q8_0", "q8_0"))
+        self.assertEqual(resolve_kv_pair("q8_0"), ("q8_0", "q8_0"))
+        self.assertEqual(resolve_kv_pair("k8v4"), ("q8_0", "q4_0"))
+        self.assertEqual(resolve_kv_pair("k4v4"), ("q4_0", "q4_0"))
+        self.assertEqual(resolve_kv_pair("q4_0"), ("q4_0", "q4_0"))
+        self.assertEqual(resolve_kv_pair("q5_1"), ("q5_1", "q5_1"))
+        self.assertEqual(normalize_kv_tier_code("q8_0"), "k8v8")
+        self.assertEqual(normalize_kv_tier_code("q4_0"), "k4v4")
+        self.assertEqual(normalize_kv_tier_code("f16"), "fp16")
+
+        # Model like Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S (51.04 GiB GPU + 26.82 GiB PLE, native 256K)
+        flash = GgufInfo(
+            path=Path("flash.gguf"),
+            architecture="qwen4exp",
+            block_count=48,
+            full_attention_interval=4,
+            kv_layer_count=12,
+            context_length=262144,
+            embedding_length=2560,
+            head_count=24,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            expert_count=512,
+            expert_used_count=10,
+            is_moe=True,
+            ssm_inner_size=6144,
+            ssm_state_size=128,
+            ssm_conv_kernel=4,
+            dense_and_emb_bytes=int(4.20 * 1024 ** 3),
+            expert_bytes=int(46.84 * 1024 ** 3),
+            ple_bytes=int(26.82 * 1024 ** 3),
+            total_size_bytes=int(77.86 * 1024 ** 3),
+        )
+        # Default kv_unified=False -> no -kvu, -c = ctx * np, KV scaled by np
+        cfg_ded = LaunchConfig(model_path="flash.gguf", context_size=262144, kv_quant="k8v4", n_parallel=4)
+        self.assertFalse(cfg_ded.kv_unified)
+        plan_ded = derive_launch_plan(cfg_ded, [_r9700(0), _r9700(1)], flash, host_ram_available_mib=128 * 1024)
+        self.assertNotIn("-kvu", plan_ded.argv)
+        self.assertEqual(plan_ded.argv[plan_ded.argv.index("-c") + 1], str(262144 * 4))
+        self.assertEqual(plan_ded.argv[plan_ded.argv.index("-ctk") + 1], "q8_0")
+        self.assertEqual(plan_ded.argv[plan_ded.argv.index("-ctv") + 1], "q4_0")
+        self.assertNotIn("--rope-scaling", plan_ded.argv)
+        self.assertGreater(plan_ded.budget.ple_host_mib, 27000)
+        self.assertGreater(plan_ded.budget.recurrent_state_mib, 0)
+        self.assertEqual(plan_ded.budget.model_weights_mib, 52265)
+
+        # kv_unified=True + 1M on 256K native -> -kvu, -c 1048576, 1x KV, YaRN 4x flags!
+        cfg_uni = LaunchConfig(
+            model_path="flash.gguf",
+            context_size=1048576,
+            kv_quant="k8v4",
+            n_parallel=16,
+            kv_unified=True,
+        )
+        plan_uni = derive_launch_plan(cfg_uni, [_r9700(0), _r9700(1)], flash, host_ram_available_mib=128 * 1024)
+        self.assertIn("-kvu", plan_uni.argv)
+        self.assertEqual(plan_uni.argv[plan_uni.argv.index("-c") + 1], "1048576")
+        self.assertEqual(plan_uni.argv[plan_uni.argv.index("-np") + 1], "16")
+        self.assertEqual(plan_uni.argv[plan_uni.argv.index("--rope-scaling") + 1], "yarn")
+        self.assertEqual(plan_uni.argv[plan_uni.argv.index("--rope-scale") + 1], "4")
+        self.assertEqual(plan_uni.argv[plan_uni.argv.index("--yarn-orig-ctx") + 1], "262144")
+        self.assertTrue(plan_uni.budget.kv_unified)
+        # 16 slots unified @ 1M has exact same KV VRAM as 4 slots dedicated @ 256K!
+        self.assertEqual(plan_uni.budget.kv_cache_mib, plan_ded.budget.kv_cache_mib)
+
+        # Native 1M model (Qwen4-35B-A3B) @ 1M -> NO YaRN flags!
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        plan_q4 = derive_launch_plan(
+            LaunchConfig(model_path="q4.gguf", context_size=1048576, kv_quant="k8v8", n_parallel=1),
+            [_r9700(0), _r9700(1)],
+            q4,
+        )
+        self.assertNotIn("--rope-scaling", plan_q4.argv)
+        self.assertEqual(plan_q4.budget.fit_mode, "full_vram")
+        self.assertIsNone(plan_q4.budget.recommended_lme_gib)
+
+    def test_kv_attendance_pool_eligibility_budget_and_cli(self) -> None:
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        # 1) 1M single-slot on single R9700 -> eligible, kv_vram_mib < 250 MiB, kv_ram_mib == full KV
+        p_pool = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=1,
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertTrue(p_pool.budget.kv_pool_eligible)
+        self.assertTrue(p_pool.budget.kv_pool_active)
+        self.assertLess(p_pool.budget.kv_vram_mib, 250)
+        self.assertEqual(p_pool.budget.kv_ram_mib, p_pool.budget.kv_cache_mib)
+        self.assertGreater(p_pool.budget.kv_ram_mib, 7500)
+        self.assertIn("--kv-attendance-pool", p_pool.argv)
+        self.assertEqual(p_pool.argv[p_pool.argv.index("--kv-attendance-pool") + 1], "on")
+        self.assertIn("-fa", p_pool.argv)
+        self.assertNotIn("-kvu", p_pool.argv)
+
+        # 2) Multi-slot with kv_unified=False + kv_attendance_pool=True -> auto -kvu + --kv-unified-per-slot <ctx>
+        p_multi_ded = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=262144,
+                kv_quant="k8v4",
+                n_parallel=4,
+                split_mode="layer",
+                kv_unified=False,
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0), _r9700(1)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertTrue(p_multi_ded.budget.kv_pool_active)
+        self.assertIn("-kvu", p_multi_ded.argv)
+        self.assertEqual(p_multi_ded.argv[p_multi_ded.argv.index("--kv-unified-per-slot") + 1], "262144")
+        self.assertEqual(p_multi_ded.argv[p_multi_ded.argv.index("-c") + 1], str(262144 * 4))
+
+        # 3) Multi-slot with kv_unified=True + kv_attendance_pool=True -> -kvu, NO --kv-unified-per-slot
+        p_multi_uni = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=8,
+                split_mode="layer",
+                kv_unified=True,
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0), _r9700(1)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertIn("-kvu", p_multi_uni.argv)
+        self.assertNotIn("--kv-unified-per-slot", p_multi_uni.argv)
+        self.assertEqual(p_multi_uni.argv[p_multi_uni.argv.index("-c") + 1], "1048576")
+
+        # 4) Tensor parallel on dual-GPU -> declined with clear warning
+        p_tp = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                split_mode="tensor",
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0), _r9700(1)],
+            q4,
+        )
+        self.assertFalse(p_tp.budget.kv_pool_eligible)
+        self.assertFalse(p_tp.budget.kv_pool_active)
+        self.assertNotIn("--kv-attendance-pool", p_tp.argv)
+        self.assertTrue(any("--kv-attendance-pool" in w for w in p_tp.warnings))
+
+        # 5) Non-qwen4exp (qwen35) -> declined with clear warning
+        q35 = GgufInfo(
+            path=Path("q35.gguf"),
+            architecture="qwen35",
+            block_count=65,
+            full_attention_interval=4,
+            kv_layer_count=16,
+            context_length=262144,
+            embedding_length=5120,
+            head_count=24,
+            head_count_kv=4,
+            key_length=256,
+            value_length=256,
+            total_size_bytes=int(27.04 * 1024 ** 3),
+        )
+        p_q35 = derive_launch_plan(
+            LaunchConfig(model_path="q35.gguf", context_size=262144, kv_quant="k8v4", kv_attendance_pool=True),
+            [_r9700(0)],
+            q35,
+        )
+        self.assertFalse(p_q35.budget.kv_pool_eligible)
+        self.assertNotIn("--kv-attendance-pool", p_q35.argv)
+        self.assertTrue(any("--kv-attendance-pool" in w for w in p_q35.warnings))
+
+    def test_review1_p1_host_ram_and_manual_lme_with_kv_pool(self) -> None:
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        # P1-1: full_vram fit, but kv_ram_mib (~8.1 GiB) > 85% of 9 GiB host RAM -> wddm_shared_risk + warning
+        p_full_warn = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=1,
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0)],
+            q4,
+            host_ram_available_mib=9 * 1024,
+        )
+        self.assertEqual(p_full_warn.budget.fit_mode, "full_vram")
+        self.assertTrue(p_full_warn.budget.wddm_shared_risk)
+        self.assertTrue(any("KV RAM" in w and "MoE spill" in w for w in p_full_warn.warnings))
+
+        # P1-2: Manual -lme 120 on 128 GiB host with ~9.8 GiB KV RAM -> falls back to -lme auto
+        flash = GgufInfo(
+            path=Path("flash.gguf"),
+            architecture="qwen4exp",
+            block_count=48,
+            full_attention_interval=4,
+            kv_layer_count=12,
+            context_length=262144,
+            embedding_length=2560,
+            head_count=24,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(48)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.17 * 1024 ** 3),
+            expert_bytes=int(75.00 * 1024 ** 3),
+            ple_bytes=int(32.78 * 1024 ** 3),
+            total_size_bytes=int(110.96 * 1024 ** 3),
+        )
+        p_lme = derive_launch_plan(
+            LaunchConfig(
+                model_path="flash.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=1,
+                moe_offload_mode="cmoe",
+                lme_mode="manual",
+                lme_gib=120,
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0), _r9700(1)],
+            flash,
+            host_ram_available_mib=128 * 1024,
+        )
+        self.assertEqual(p_lme.argv[p_lme.argv.index("-lme") + 1], "auto")
+        self.assertTrue(any("pinned KV RAM" in w and "remaining RAM for -lme" in w for w in p_lme.warnings))
+
+        # P1-2: WDDM warning combines MoE spill + KV RAM
+        p_wddm = derive_launch_plan(
+            LaunchConfig(
+                model_path="flash.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                n_parallel=1,
+                split_mode="layer",
+                moe_offload_mode="cmoe",
+                kv_attendance_pool=True,
+            ),
+            [_r9700(0), _r9700(1)],
+            flash,
+            host_ram_available_mib=30 * 1024,
+        )
+        self.assertTrue(p_wddm.budget.wddm_shared_risk)
+        self.assertTrue(any("MoE spill" in w and "KV RAM" in w for w in p_wddm.warnings))
+
 
 if __name__ == "__main__":
     unittest.main()

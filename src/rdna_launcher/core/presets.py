@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..derive.calibration import normalize_kv_tier_code
 from ..derive.resolve import apply_preset, normalize_devices
 from ..derive.types import LaunchConfig
 from ..hardware.devices import HipDevice
@@ -22,7 +23,19 @@ VALID_MOE_MODES = frozenset({"auto", "cmoe", "ncmoe", "none"})
 VALID_LME_MODES = frozenset({"auto", "mirror", "manual", "off"})
 VALID_HEATMAP_MODES = frozenset({"off", "on", "load"})
 VALID_SEEDS = frozenset({"auto", "lazy", "eager", ""})
-VALID_KV_QUANTS = frozenset({"f16", "q8_0", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3"})
+VALID_KV_QUANTS = frozenset({
+    "fp16",
+    "k8v8",
+    "k8v4",
+    "k4v4",
+    "f16",
+    "q8_0",
+    "q4_0",
+    "q5_1",
+    "bf16",
+    "iq4_nl",
+    "f8_e4m3",
+})
 
 
 def default_preset_config(
@@ -56,6 +69,8 @@ def default_preset_config(
         "kv_quant": "q8_0",
         "flash_attn": True,
         "n_parallel": 1,
+        "kv_unified": False,
+        "kv_attendance_pool": False,
         "host": str(host or "127.0.0.1").strip() or "127.0.0.1",
         "port": int(port) if 1 <= int(port) <= 65535 else 8080,
     }
@@ -134,6 +149,8 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["kv_quant"] = kvq if kvq in VALID_KV_QUANTS else "q8_0"
     base["flash_attn"] = bool(raw.get("flash_attn", True))
     base["n_parallel"] = _safe_int(raw.get("n_parallel"), 1, 1, 32)
+    base["kv_unified"] = bool(raw.get("kv_unified", False))
+    base["kv_attendance_pool"] = bool(raw.get("kv_attendance_pool", False))
     base["host"] = str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     base["port"] = _safe_int(raw.get("port"), 8080, 1, 65535)
     return base
@@ -247,12 +264,16 @@ def preset_to_launch_config(
         batch_size=int(cfg["batch_size"]),
         ubatch_size=int(cfg["ubatch_size"]),
         n_parallel=int(cfg["n_parallel"]),
+        kv_unified=bool(cfg.get("kv_unified", False)),
+        kv_attendance_pool=bool(cfg.get("kv_attendance_pool", False)),
         host=str(cfg["host"]),
         port=int(cfg["port"]),
     )
 
 
 def _format_ctx_k(ctx: int) -> str:
+    if ctx >= 1048576 and ctx % 1048576 == 0:
+        return f"{ctx // 1048576}M"
     if ctx >= 1024 and ctx % 1024 == 0:
         return f"{ctx // 1024}K"
     if ctx >= 1024:
@@ -268,20 +289,26 @@ def _short_gpu_name(name: str) -> str:
     return text.strip() or str(name or "GPU")
 
 
-def _model_name_and_quant(preset: LauncherPreset, models: list[ModelEntry] | None) -> tuple[str, str]:
+def _match_model(preset: LauncherPreset, models: list[ModelEntry] | None) -> ModelEntry | None:
     cfg = normalize_preset_config(preset.config)
     mp = cfg["model_path"]
-    matched: ModelEntry | None = None
     if models and mp:
         for m in models:
             if str(m.primary_path) == mp or Path(str(m.primary_path)).name == Path(mp).name:
-                matched = m
-                break
+                return m
+    return None
+
+
+def _model_name_and_quant(preset: LauncherPreset, models: list[ModelEntry] | None) -> tuple[str, str]:
+    cfg = normalize_preset_config(preset.config)
+    mp = cfg["model_path"]
+    matched = _match_model(preset, models)
     if matched is not None:
-        quant = matched.info.quant_label if (matched.info and matched.info.quant_label) else ""
-        if not quant:
+        quant = matched.quant_label or (matched.info.quant_label if (matched.info and matched.info.quant_label) else "")
+        if not quant or quant.upper() == "UNKNOWN":
             quant = _guess_quant_from_name(Path(str(matched.primary_path)).name)
-        return matched.display_name, quant
+        name = matched.family_name or matched.display_name
+        return name, quant
     if mp:
         stem = Path(mp).stem
         return stem, _guess_quant_from_name(Path(mp).name)
@@ -344,8 +371,12 @@ def format_preset_summary(
     cfg = normalize_preset_config(preset.config)
     is_zh = str(lang or "zh").lower() != "en"
 
+    matched = _match_model(preset, models)
     model_name, quant = _model_name_and_quant(preset, models)
-    model_line = f"{model_name} ({quant})" if quant else model_name
+    edition_suffix = ""
+    if matched is not None and matched.edition == "uncensored":
+        edition_suffix = " · 去审核版" if is_zh else " · Uncensored"
+    model_line = (f"{model_name} ({quant})" if quant else model_name) + edition_suffix
     gpu_line = _format_gpu_line(list(cfg["selected_devices"]), devices, detected_gpus)
 
     sm = str(cfg["split_mode"])
@@ -356,13 +387,24 @@ def format_preset_summary(
     else:
         parallel_line = "单卡" if is_zh else "Single GPU"
 
-    ctx_txt = _format_ctx_k(int(cfg["context_size"]))
-    kv_txt = str(cfg["kv_quant"])
+    ctx_val = int(cfg["context_size"])
+    ctx_txt = _format_ctx_k(ctx_val)
+    kv_txt = normalize_kv_tier_code(str(cfg["kv_quant"]))
     np_val = int(cfg["n_parallel"])
     slot_txt = f"{np_val} 槽" if is_zh else (f"{np_val} slot" if np_val == 1 else f"{np_val} slots")
-    ctx_line = f"{ctx_txt} (KV {kv_txt}) × {slot_txt}"
+    native_ctx = int(matched.info.context_length) if (matched and matched.info and matched.info.context_length) else 0
+    if native_ctx > 0 and ctx_val > native_ctx:
+        factor_str = f"{ctx_val / float(native_ctx):g}"
+        ext_txt = f"扩展{factor_str}倍 · " if is_zh else f"{factor_str}x ext · "
+        ctx_line = f"{ctx_txt} ({ext_txt}{kv_txt}) × {slot_txt}"
+    else:
+        ctx_line = f"{ctx_txt} ({kv_txt}) × {slot_txt}"
 
     tags: list[str] = []
+    if cfg.get("kv_attendance_pool"):
+        tags.append("KV分页" if is_zh else "KV-Pool")
+    if cfg.get("kv_unified") and np_val > 1:
+        tags.append("-kvu")
     if cfg["moe_offload_mode"] == "cmoe":
         tags.append("-cmoe")
     elif cfg["moe_offload_mode"] == "ncmoe" and int(cfg["n_cpu_moe"]) > 0:
@@ -416,7 +458,11 @@ def generate_recommended_presets(
     presets: list[LauncherPreset] = []
 
     for m in complete_models:
-        size_gib = m.total_size_bytes / (1024.0 ** 3)
+        if m.info and (m.info.dense_and_emb_bytes > 0 or m.info.expert_bytes > 0):
+            gpu_bytes = m.info.dense_and_emb_bytes + m.info.expert_bytes
+        else:
+            gpu_bytes = m.total_size_bytes
+        size_gib = gpu_bytes / (1024.0 ** 3)
         quant = (m.info.quant_label if (m.info and m.info.quant_label) else "") or _guess_quant_from_name(
             Path(str(m.primary_path)).name
         )

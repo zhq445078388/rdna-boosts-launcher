@@ -12,7 +12,6 @@ from typing import Any
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QMouseEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -20,7 +19,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -32,8 +30,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -43,6 +39,7 @@ from ..core.presets import (
     format_preset_summary,
     normalize_preset_config,
 )
+from ..derive.budget import estimate_vram_budget
 from ..derive.rdna_derive import derive_launch_plan
 from ..derive.types import DerivedPlan, LaunchConfig
 from ..hardware.devices import HipDevice
@@ -57,9 +54,45 @@ _CTX_PRESETS: tuple[tuple[int, str], ...] = (
     (65536, "64K"),
     (131072, "128K"),
     (262144, "256K"),
+    (524288, "512K"),
+    (1048576, "1M"),
 )
-_SLOT_PRESETS: tuple[int, ...] = (1, 2, 4)
-_KV_QUANTS: tuple[str, ...] = ("q8_0", "f16", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3")
+_SLOT_PRESETS: tuple[int, ...] = (1, 2, 4, 8, 16)
+_KV_QUANTS: tuple[str, ...] = ("fp16", "k8v8", "k8v4", "k4v4")
+
+
+def _fmt_mib(mib: int) -> str:
+    val = max(0, int(mib))
+    if val >= 1024:
+        return f"{val / 1024.0:.2f} GiB"
+    return f"{val} MiB"
+
+
+def _fmt_ctx_short(ctx: int) -> str:
+    if ctx >= 1048576 and ctx % 1048576 == 0:
+        return f"{ctx // 1048576}M"
+    if ctx >= 1024 and ctx % 1024 == 0:
+        return f"{ctx // 1024}K"
+    return str(ctx)
+
+
+def _effective_family(m: ModelEntry) -> str:
+    return (m.family_name or m.display_name or Path(str(m.primary_path)).stem).strip()
+
+
+def _effective_quant(m: ModelEntry) -> str:
+    q = (m.quant_label or (m.info.quant_label if m.info else "") or "").strip()
+    return q if (q and q.upper() != "UNKNOWN") else "DEFAULT"
+
+
+def _effective_edition(m: ModelEntry) -> str:
+    return "uncensored" if str(m.edition or "").lower() == "uncensored" else "official"
+
+
+def _gpu_weight_bytes(m: ModelEntry) -> int:
+    if m.info is not None and (m.info.dense_and_emb_bytes > 0 or m.info.expert_bytes > 0):
+        return int(m.info.dense_and_emb_bytes) + int(m.info.expert_bytes)
+    return int(m.total_size_bytes)
 
 
 def _repolish(widget: QWidget) -> None:
@@ -134,8 +167,17 @@ class PresetWizardDialog(QDialog):
         self._suppress_sync = False
 
         self._all_models: list[ModelEntry] = list(models or [])
-        self._filtered_models: list[ModelEntry] = []
+        self._complete_models: list[ModelEntry] = [m for m in self._all_models if m.complete]
         self._selected_model: ModelEntry | None = None
+        self._selected_family: str = ""
+        self._selected_quant: str = ""
+        self._selected_edition: str = "official"
+        self._family_order: list[str] = []
+        self._family_groups: dict[str, dict[str, dict[str, ModelEntry]]] = {}
+        self._family_buttons: dict[str, QRadioButton] = {}
+        self._family_cards: dict[str, _RadioOptionCard] = {}
+        self._family_meta_labels: dict[str, QLabel] = {}
+        self._quant_buttons: dict[str, QPushButton] = {}
 
         self._hip_devices: list[HipDevice] = list(devices or [])
         self._detected_gpus: list[DetectedAmdGpu] = list(detected_gpus or [])
@@ -177,12 +219,13 @@ class PresetWizardDialog(QDialog):
         self.setModal(True)
 
         self._build_ui()
-        self._populate_model_table()
+        self._populate_model_hierarchy()
         self._rebuild_gpu_checkboxes()
         self._sync_model_dependent_defaults(force_name=True)
         self._sync_parallel_mode_ui()
         self._sync_ctx_buttons()
         self._sync_slot_buttons()
+        self._sync_kv_unified_ui()
         self.retranslate()
         self._update_step_ui()
         self._lang_conn = self._i18n.language_changed.connect(self._on_language_changed)
@@ -217,6 +260,28 @@ class PresetWizardDialog(QDialog):
 
     def selected_model(self) -> ModelEntry | None:
         return self._selected_model
+
+    def select_model(self, target: int | ModelEntry) -> bool:
+        """Programmatically select a complete model by index or ModelEntry."""
+        if isinstance(target, int):
+            if not (0 <= target < len(self._complete_models)):
+                return False
+            entry = self._complete_models[target]
+        else:
+            entry = target
+        fam = _effective_family(entry)
+        quant = _effective_quant(entry)
+        edition = _effective_edition(entry)
+        if fam not in self._family_groups:
+            return False
+        self._selected_family = fam
+        self._selected_quant = quant
+        self._selected_edition = edition
+        self._sync_family_card_styles()
+        self._rebuild_quant_buttons()
+        self._sync_edition_radios()
+        self._apply_selected_hierarchy_model()
+        return True
 
     def selected_device_indices(self) -> list[int]:
         chosen = [dev.index for dev, chk in self._gpu_checks if chk.isChecked()]
@@ -334,8 +399,13 @@ class PresetWizardDialog(QDialog):
 
     def _build_step1_model(self) -> QWidget:
         page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(10)
 
         self.s1_title = QLabel()
         self.s1_title.setObjectName("cardTitle")
@@ -345,29 +415,119 @@ class PresetWizardDialog(QDialog):
         lay.addWidget(self.s1_title)
         lay.addWidget(self.s1_desc)
 
-        search_row = QHBoxLayout()
-        self.edit_model_search = QLineEdit()
-        self.edit_model_search.setClearButtonEnabled(True)
-        self.edit_model_search.textChanged.connect(self._on_model_search_changed)
-        search_row.addWidget(self.edit_model_search, 1)
-        lay.addLayout(search_row)
+        self.step1_content_box = QWidget()
+        content_lay = QVBoxLayout(self.step1_content_box)
+        content_lay.setContentsMargins(0, 0, 0, 0)
+        content_lay.setSpacing(10)
 
-        self.tbl_models = QTableWidget(0, 5)
-        self.tbl_models.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_models.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.tbl_models.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tbl_models.verticalHeader().setVisible(False)
-        self.tbl_models.setAlternatingRowColors(False)
-        self.tbl_models.setShowGrid(False)
-        hdr = self.tbl_models.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.tbl_models.itemSelectionChanged.connect(self._on_model_selection_changed)
-        self.tbl_models.cellDoubleClicked.connect(lambda _r, _c: self._next_step() if self._selected_model else None)
-        lay.addWidget(self.tbl_models, 1)
+        # Level 1: Model Family
+        fam_card = QFrame()
+        fam_card.setProperty("subcard", "true")
+        fl = QVBoxLayout(fam_card)
+        fl.setContentsMargins(14, 10, 14, 10)
+        fl.setSpacing(6)
+        self.lbl_family_group = QLabel()
+        self.lbl_family_group.setObjectName("accentLabel")
+        fl.addWidget(self.lbl_family_group)
+        self.family_group = QButtonGroup(self)
+        self.family_list_widget = QWidget()
+        self.family_list_layout = QVBoxLayout(self.family_list_widget)
+        self.family_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.family_list_layout.setSpacing(6)
+        fl.addWidget(self.family_list_widget)
+        content_lay.addWidget(fam_card)
+
+        # Level 2: Quant Level
+        quant_card = QFrame()
+        quant_card.setProperty("subcard", "true")
+        ql = QVBoxLayout(quant_card)
+        ql.setContentsMargins(14, 10, 14, 10)
+        ql.setSpacing(6)
+        self.lbl_quant_group = QLabel()
+        self.lbl_quant_group.setObjectName("accentLabel")
+        ql.addWidget(self.lbl_quant_group)
+        self.quant_grid_widget = QWidget()
+        self.quant_grid_layout = QGridLayout(self.quant_grid_widget)
+        self.quant_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.quant_grid_layout.setHorizontalSpacing(8)
+        self.quant_grid_layout.setVerticalSpacing(8)
+        ql.addWidget(self.quant_grid_widget)
+        content_lay.addWidget(quant_card)
+
+        # Level 3: Edition (Official / Uncensored)
+        ed_card = QFrame()
+        ed_card.setProperty("subcard", "true")
+        el = QVBoxLayout(ed_card)
+        el.setContentsMargins(14, 10, 14, 10)
+        el.setSpacing(6)
+        self.lbl_edition_group = QLabel()
+        self.lbl_edition_group.setObjectName("accentLabel")
+        el.addWidget(self.lbl_edition_group)
+
+        ed_row = QHBoxLayout()
+        ed_row.setSpacing(10)
+        self.edition_group = QButtonGroup(self)
+        self.radio_edition_official = QRadioButton()
+        self.radio_edition_uncensored = QRadioButton()
+        self.edition_group.addButton(self.radio_edition_official)
+        self.edition_group.addButton(self.radio_edition_uncensored)
+        self.radio_edition_official.toggled.connect(lambda checked: self._on_edition_toggled("official", checked))
+        self.radio_edition_uncensored.toggled.connect(lambda checked: self._on_edition_toggled("uncensored", checked))
+
+        self.card_edition_official = _RadioOptionCard(self.radio_edition_official)
+        eol = QHBoxLayout(self.card_edition_official)
+        eol.setContentsMargins(12, 8, 12, 8)
+        eol.addWidget(self.radio_edition_official)
+        eol.addStretch(1)
+        self.lbl_edition_official_hint = QLabel()
+        self.lbl_edition_official_hint.setObjectName("mutedLabel")
+        eol.addWidget(self.lbl_edition_official_hint)
+
+        self.card_edition_uncensored = _RadioOptionCard(self.radio_edition_uncensored)
+        eul = QHBoxLayout(self.card_edition_uncensored)
+        eul.setContentsMargins(12, 8, 12, 8)
+        eul.addWidget(self.radio_edition_uncensored)
+        eul.addStretch(1)
+        self.lbl_edition_uncensored_hint = QLabel()
+        self.lbl_edition_uncensored_hint.setObjectName("mutedLabel")
+        eul.addWidget(self.lbl_edition_uncensored_hint)
+
+        ed_row.addWidget(self.card_edition_official, 1)
+        ed_row.addWidget(self.card_edition_uncensored, 1)
+        el.addLayout(ed_row)
+        content_lay.addWidget(ed_card)
+
+        # Selected Model Summary Card
+        self.card_selected_model = QFrame()
+        self.card_selected_model.setProperty("banner", "true")
+        sml = QVBoxLayout(self.card_selected_model)
+        sml.setContentsMargins(14, 10, 14, 10)
+        sml.setSpacing(4)
+        sm_hdr = QHBoxLayout()
+        self.lbl_selected_model_cap = QLabel()
+        self.lbl_selected_model_cap.setObjectName("accentLabel")
+        self.lbl_selected_model_badges = QLabel("—")
+        self.lbl_selected_model_badges.setObjectName("mutedLabel")
+        sm_hdr.addWidget(self.lbl_selected_model_cap)
+        sm_hdr.addStretch(1)
+        sm_hdr.addWidget(self.lbl_selected_model_badges)
+        sml.addLayout(sm_hdr)
+
+        self.lbl_selected_model_file = QLabel("—")
+        self.lbl_selected_model_file.setWordWrap(True)
+        self.lbl_selected_model_meta = QLabel("—")
+        self.lbl_selected_model_meta.setObjectName("mutedLabel")
+        self.lbl_selected_model_meta.setWordWrap(True)
+        self.lbl_selected_model_ple = QLabel("")
+        self.lbl_selected_model_ple.setObjectName("mutedLabel")
+        self.lbl_selected_model_ple.setWordWrap(True)
+        self.lbl_selected_model_ple.setVisible(False)
+        sml.addWidget(self.lbl_selected_model_file)
+        sml.addWidget(self.lbl_selected_model_meta)
+        sml.addWidget(self.lbl_selected_model_ple)
+        content_lay.addWidget(self.card_selected_model)
+
+        lay.addWidget(self.step1_content_box)
 
         self.box_no_models = QFrame()
         self.box_no_models.setProperty("subcard", "guide")
@@ -386,6 +546,12 @@ class PresetWizardDialog(QDialog):
         self.box_no_models.setVisible(False)
         lay.addWidget(self.box_no_models, 1)
 
+        lay.addStretch(1)
+        scroll.setWidget(inner)
+        self.step1_scroll = scroll
+        page_lay = QVBoxLayout(page)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        page_lay.addWidget(scroll)
         return page
 
     def _build_step2_gpu(self) -> QWidget:
@@ -550,24 +716,41 @@ class PresetWizardDialog(QDialog):
         self.lbl_ctx_group.setObjectName("accentLabel")
         cl.addWidget(self.lbl_ctx_group)
 
-        ctx_row = QHBoxLayout()
-        ctx_row.setSpacing(8)
-        for val, label in _CTX_PRESETS:
+        ctx_grid = QGridLayout()
+        ctx_grid.setHorizontalSpacing(8)
+        ctx_grid.setVerticalSpacing(8)
+        for idx, (val, label) in enumerate(_CTX_PRESETS):
             btn = QPushButton(label)
             btn.setProperty("variant", "segment")
-            btn.setMinimumWidth(70)
+            btn.setMinimumWidth(84)
             btn.clicked.connect(lambda _=False, v=val: self._set_ctx_value(v))
             self._ctx_buttons[val] = btn
-            ctx_row.addWidget(btn)
-        ctx_row.addSpacing(8)
+            ctx_grid.addWidget(btn, idx // 3, idx % 3)
+        ctx_grid.setColumnStretch(0, 1)
+        ctx_grid.setColumnStretch(1, 1)
+        ctx_grid.setColumnStretch(2, 1)
+        cl.addLayout(ctx_grid)
+
+        ctx_spin_row = QHBoxLayout()
+        ctx_spin_row.setSpacing(8)
         self.spin_ctx = QSpinBox()
         self.spin_ctx.setRange(4096, 1048576)
         self.spin_ctx.setSingleStep(4096)
         self.spin_ctx.setValue(32768)
         self.spin_ctx.setSuffix(" tokens")
         self.spin_ctx.valueChanged.connect(lambda _: self._sync_ctx_buttons())
-        ctx_row.addWidget(self.spin_ctx, 1)
-        cl.addLayout(ctx_row)
+        ctx_spin_row.addWidget(self.spin_ctx, 1)
+        cl.addLayout(ctx_spin_row)
+
+        self.box_yarn_notice = QFrame()
+        self.box_yarn_notice.setProperty("banner", "true")
+        ynl = QHBoxLayout(self.box_yarn_notice)
+        ynl.setContentsMargins(10, 6, 10, 6)
+        self.lbl_yarn_notice = QLabel()
+        self.lbl_yarn_notice.setWordWrap(True)
+        ynl.addWidget(self.lbl_yarn_notice)
+        self.box_yarn_notice.setVisible(False)
+        cl.addWidget(self.box_yarn_notice)
 
         kv_row = QHBoxLayout()
         kv_row.setSpacing(14)
@@ -575,15 +758,30 @@ class PresetWizardDialog(QDialog):
         self.combo_kv = QComboBox()
         for q in _KV_QUANTS:
             self.combo_kv.addItem(q, q)
-        self.combo_kv.setMinimumWidth(210)
+        idx_default_kv = self.combo_kv.findData("k8v8")
+        if idx_default_kv >= 0:
+            self.combo_kv.setCurrentIndex(idx_default_kv)
+        self.combo_kv.setMinimumWidth(200)
+        self.combo_kv.currentIndexChanged.connect(lambda _: self._refresh_step3_live_budget())
         self.chk_fa = QCheckBox()
         self.chk_fa.setChecked(True)
+        self.chk_fa.toggled.connect(lambda _: self._refresh_step3_live_budget())
         kv_row.addWidget(self.lbl_kv_quant)
         kv_row.addWidget(self.combo_kv)
         kv_row.addSpacing(12)
         kv_row.addWidget(self.chk_fa)
         kv_row.addStretch(1)
         cl.addLayout(kv_row)
+
+        self.chk_kv_pool = QCheckBox()
+        self.chk_kv_pool.setChecked(False)
+        self.chk_kv_pool.toggled.connect(lambda _: self._refresh_step3_live_budget())
+        cl.addWidget(self.chk_kv_pool)
+
+        self.lbl_kv_pool_hint = QLabel()
+        self.lbl_kv_pool_hint.setObjectName("mutedLabel")
+        self.lbl_kv_pool_hint.setWordWrap(True)
+        cl.addWidget(self.lbl_kv_pool_hint)
         lay.addWidget(ctx_card)
 
         # Concurrent slots card
@@ -602,18 +800,28 @@ class PresetWizardDialog(QDialog):
         for n in _SLOT_PRESETS:
             btn = QPushButton(str(n))
             btn.setProperty("variant", "segment")
-            btn.setMinimumWidth(76)
+            btn.setMinimumWidth(68)
             btn.clicked.connect(lambda _=False, v=n: self._set_slot_value(v))
             self._slot_buttons[n] = btn
             slot_row.addWidget(btn)
         slot_row.addSpacing(8)
         self.spin_np = QSpinBox()
-        self.spin_np.setRange(1, 16)
+        self.spin_np.setRange(1, 32)
         self.spin_np.setValue(1)
         self.spin_np.valueChanged.connect(lambda _: self._sync_slot_buttons())
         slot_row.addWidget(self.spin_np, 0)
         slot_row.addStretch(1)
         sl.addLayout(slot_row)
+
+        self.chk_kv_unified = QCheckBox()
+        self.chk_kv_unified.setChecked(False)
+        self.chk_kv_unified.toggled.connect(lambda _: self._sync_kv_unified_ui())
+        sl.addWidget(self.chk_kv_unified)
+
+        self.lbl_kv_unified_hint = QLabel()
+        self.lbl_kv_unified_hint.setObjectName("mutedLabel")
+        self.lbl_kv_unified_hint.setWordWrap(True)
+        sl.addWidget(self.lbl_kv_unified_hint)
 
         self.lbl_slot_hint = QLabel()
         self.lbl_slot_hint.setObjectName("mutedLabel")
@@ -633,6 +841,7 @@ class PresetWizardDialog(QDialog):
         fl.addWidget(self.lbl_feat_group)
 
         self.chk_mtp = QCheckBox()
+        self.chk_mtp.toggled.connect(lambda _: self._refresh_step3_live_budget())
         self.lbl_mtp_hint = QLabel()
         self.lbl_mtp_hint.setObjectName("mutedLabel")
         self.lbl_mtp_hint.setWordWrap(True)
@@ -640,12 +849,62 @@ class PresetWizardDialog(QDialog):
         fl.addWidget(self.lbl_mtp_hint)
 
         self.chk_mmproj = QCheckBox()
+        self.chk_mmproj.toggled.connect(lambda _: self._refresh_step3_live_budget())
         self.lbl_mmproj_hint = QLabel()
         self.lbl_mmproj_hint.setObjectName("mutedLabel")
         self.lbl_mmproj_hint.setWordWrap(True)
         fl.addWidget(self.chk_mmproj)
         fl.addWidget(self.lbl_mmproj_hint)
         lay.addWidget(feat_card)
+
+        # Live VRAM / RAM Footprint Card (Step 3)
+        live_card = QFrame()
+        live_card.setProperty("banner", "true")
+        lvl = QVBoxLayout(live_card)
+        lvl.setContentsMargins(14, 10, 14, 10)
+        lvl.setSpacing(6)
+        lv_hdr = QHBoxLayout()
+        self.lbl_s3_live_title = QLabel()
+        self.lbl_s3_live_title.setObjectName("accentLabel")
+        self.badge_s3_fit = QLabel("—")
+        self.badge_s3_fit.setProperty("pill", "ok")
+        lv_hdr.addWidget(self.lbl_s3_live_title)
+        lv_hdr.addStretch(1)
+        lv_hdr.addWidget(self.badge_s3_fit)
+        lvl.addLayout(lv_hdr)
+
+        lv_grid = QGridLayout()
+        lv_grid.setHorizontalSpacing(18)
+        lv_grid.setVerticalSpacing(2)
+        self.lbl_s3_kv_vram_cap = QLabel()
+        self.lbl_s3_kv_vram_cap.setObjectName("mutedLabel")
+        self.lbl_s3_kv_vram_val = QLabel("—")
+        self.lbl_s3_kv_ram_cap = QLabel()
+        self.lbl_s3_kv_ram_cap.setObjectName("mutedLabel")
+        self.lbl_s3_kv_ram_val = QLabel("—")
+        self.lbl_s3_tot_vram_cap = QLabel()
+        self.lbl_s3_tot_vram_cap.setObjectName("mutedLabel")
+        self.lbl_s3_tot_vram_val = QLabel("—")
+        self.lbl_s3_tot_ram_cap = QLabel()
+        self.lbl_s3_tot_ram_cap.setObjectName("mutedLabel")
+        self.lbl_s3_tot_ram_val = QLabel("—")
+        for col, (cap, val) in enumerate((
+            (self.lbl_s3_kv_vram_cap, self.lbl_s3_kv_vram_val),
+            (self.lbl_s3_kv_ram_cap, self.lbl_s3_kv_ram_val),
+            (self.lbl_s3_tot_vram_cap, self.lbl_s3_tot_vram_val),
+            (self.lbl_s3_tot_ram_cap, self.lbl_s3_tot_ram_val),
+        )):
+            lv_grid.addWidget(cap, 0, col)
+            lv_grid.addWidget(val, 1, col)
+            lv_grid.setColumnStretch(col, 1)
+        lvl.addLayout(lv_grid)
+
+        self.lbl_s3_ple_note = QLabel("")
+        self.lbl_s3_ple_note.setObjectName("mutedLabel")
+        self.lbl_s3_ple_note.setWordWrap(True)
+        self.lbl_s3_ple_note.setVisible(False)
+        lvl.addWidget(self.lbl_s3_ple_note)
+        lay.addWidget(live_card)
 
         lay.addStretch(1)
         scroll.setWidget(inner)
@@ -760,12 +1019,12 @@ class PresetWizardDialog(QDialog):
 
         vrow = QHBoxLayout()
         self.lbl_b_vram = QLabel()
-        self.lbl_b_vram.setMinimumWidth(92)
+        self.lbl_b_vram.setMinimumWidth(116)
         self.bar_b_vram = QProgressBar()
         self.bar_b_vram.setRange(0, 100)
         self.bar_b_vram.setTextVisible(True)
         self.lbl_b_vram_val = QLabel("—")
-        self.lbl_b_vram_val.setMinimumWidth(140)
+        self.lbl_b_vram_val.setMinimumWidth(160)
         self.lbl_b_vram_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         vrow.addWidget(self.lbl_b_vram)
         vrow.addWidget(self.bar_b_vram, 1)
@@ -774,17 +1033,28 @@ class PresetWizardDialog(QDialog):
 
         rrow = QHBoxLayout()
         self.lbl_b_ram = QLabel()
-        self.lbl_b_ram.setMinimumWidth(92)
+        self.lbl_b_ram.setMinimumWidth(116)
         self.bar_b_ram = QProgressBar()
         self.bar_b_ram.setRange(0, 100)
         self.bar_b_ram.setTextVisible(True)
         self.lbl_b_ram_val = QLabel("—")
-        self.lbl_b_ram_val.setMinimumWidth(140)
+        self.lbl_b_ram_val.setMinimumWidth(160)
         self.lbl_b_ram_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         rrow.addWidget(self.lbl_b_ram)
         rrow.addWidget(self.bar_b_ram, 1)
         rrow.addWidget(self.lbl_b_ram_val)
         bl.addLayout(rrow)
+
+        self.lbl_b_breakdown = QLabel("")
+        self.lbl_b_breakdown.setObjectName("mutedLabel")
+        self.lbl_b_breakdown.setWordWrap(True)
+        bl.addWidget(self.lbl_b_breakdown)
+
+        self.lbl_b_ple_note = QLabel("")
+        self.lbl_b_ple_note.setObjectName("mutedLabel")
+        self.lbl_b_ple_note.setWordWrap(True)
+        self.lbl_b_ple_note.setVisible(False)
+        bl.addWidget(self.lbl_b_ple_note)
         lay.addWidget(bud_card)
 
         # Collapsible CLI command preview
@@ -811,82 +1081,261 @@ class PresetWizardDialog(QDialog):
         return page
 
     # ---- Step 1 logic ----
-    def _populate_model_table(self) -> None:
-        query = self.edit_model_search.text().strip().lower()
+    def _populate_model_hierarchy(self) -> None:
         complete = [m for m in self._all_models if m.complete]
-        if query:
-            filtered = []
-            for m in complete:
-                quant = (m.info.quant_label if m.info else "") or ""
-                hay = " ".join([m.display_name, Path(str(m.primary_path)).name, quant, " ".join(m.tags)]).lower()
-                if query in hay:
-                    filtered.append(m)
-        else:
-            filtered = complete
-        self._filtered_models = filtered
+        self._complete_models = complete
+        self._family_groups.clear()
+        self._family_order.clear()
 
-        has_any_complete = bool(complete)
-        self.tbl_models.setVisible(has_any_complete)
-        self.edit_model_search.setVisible(has_any_complete)
-        self.box_no_models.setVisible(not has_any_complete)
+        for m in complete:
+            fam = _effective_family(m)
+            quant = _effective_quant(m)
+            edition = _effective_edition(m)
+            if fam not in self._family_groups:
+                self._family_groups[fam] = {}
+                self._family_order.append(fam)
+            qmap = self._family_groups[fam]
+            if edition in qmap.get(quant, {}):
+                stem_suffix = Path(str(m.primary_path)).stem
+                cand_q = f"{quant} · {stem_suffix}"
+                counter = 2
+                while edition in qmap.get(cand_q, {}):
+                    cand_q = f"{quant} · {stem_suffix} #{counter}"
+                    counter += 1
+                quant = cand_q
+            qmap.setdefault(quant, {})[edition] = m
+
+        has_any = bool(complete)
+        self.step1_content_box.setVisible(has_any)
+        self.box_no_models.setVisible(not has_any)
+
+        # Rebuild family cards
+        while self.family_list_layout.count():
+            item = self.family_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        for btn in list(self.family_group.buttons()):
+            self.family_group.removeButton(btn)
+        self._family_buttons.clear()
+        self._family_cards.clear()
+        self._family_meta_labels.clear()
+
+        if not has_any:
+            self._selected_family = ""
+            self._selected_quant = ""
+            self._selected_model = None
+            self._update_next_enabled()
+            return
+
+        for fam in self._family_order:
+            radio = QRadioButton(fam)
+            card = _RadioOptionCard(radio)
+            row = QHBoxLayout(card)
+            row.setContentsMargins(12, 8, 12, 8)
+            row.setSpacing(10)
+            meta = QLabel("")
+            meta.setObjectName("mutedLabel")
+            row.addWidget(radio, 1)
+            row.addWidget(meta, 0)
+            self.family_group.addButton(radio)
+            radio.toggled.connect(lambda checked, f=fam: self._on_family_toggled(f, checked))
+            self.family_list_layout.addWidget(card)
+            self._family_buttons[fam] = radio
+            self._family_cards[fam] = card
+            self._family_meta_labels[fam] = meta
+
+        if self._selected_family not in self._family_groups:
+            self._selected_family = self._family_order[0]
+        self._update_family_meta_labels()
+        self._sync_family_card_styles()
+        self._rebuild_quant_buttons()
+        self._sync_edition_radios()
+        self._apply_selected_hierarchy_model()
+
+    def _update_family_meta_labels(self) -> None:
+        t = self._i18n.tr
+        for fam in self._family_order:
+            qmap = self._family_groups.get(fam, {})
+            entries = [m for emap in qmap.values() for m in emap.values()]
+            if not entries:
+                continue
+            sample = entries[0]
+            is_moe = bool((sample.info and sample.info.is_moe) or ("moe" in sample.tags))
+            parts = ["MoE" if is_moe else "Dense"]
+            nctx = int(sample.info.context_length) if (sample.info and sample.info.context_length) else 0
+            if nctx > 0:
+                parts.append(t("pwiz.step1.native_ctx", ctx=_fmt_ctx_short(nctx)))
+            parts.append(t("pwiz.step1.variant_count", n=len(entries)))
+            lbl = self._family_meta_labels.get(fam)
+            if lbl is not None:
+                lbl.setText(" · ".join(parts))
+
+    def _sync_family_card_styles(self) -> None:
+        self._suppress_sync = True
+        try:
+            for fam, card in self._family_cards.items():
+                active = fam == self._selected_family
+                radio = self._family_buttons[fam]
+                radio.setChecked(active)
+                card.setProperty("banner", "true" if active else "false")
+                card.setProperty("subcard", "false" if active else "true")
+                _repolish(card)
+        finally:
+            self._suppress_sync = False
+
+    def _on_family_toggled(self, fam: str, checked: bool) -> None:
+        if self._suppress_sync or not checked:
+            return
+        if fam == self._selected_family:
+            return
+        self._selected_family = fam
+        qmap = self._family_groups.get(fam, {})
+        if self._selected_quant not in qmap:
+            self._selected_quant = next(iter(qmap.keys()), "")
+        self._sync_family_card_styles()
+        self._rebuild_quant_buttons()
+        self._sync_edition_radios()
+        self._apply_selected_hierarchy_model()
+
+    def _rebuild_quant_buttons(self) -> None:
+        while self.quant_grid_layout.count():
+            item = self.quant_grid_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._quant_buttons.clear()
+
+        qmap = self._family_groups.get(self._selected_family, {})
+        quants = list(qmap.keys())
+        if not quants:
+            self._selected_quant = ""
+            return
+        if self._selected_quant not in qmap:
+            self._selected_quant = quants[0]
+
+        for idx, q in enumerate(quants):
+            emap = qmap[q]
+            sample = emap.get("official") or emap.get("uncensored") or next(iter(emap.values()))
+            gw_gib = _gpu_weight_bytes(sample) / (1024.0 ** 3)
+            btn = QPushButton(f"{q} ({gw_gib:.1f} GiB)")
+            btn.setProperty("variant", "segment")
+            btn.setProperty("active", "true" if q == self._selected_quant else "false")
+            btn.setMinimumWidth(120)
+            btn.clicked.connect(lambda _=False, qv=q: self._on_quant_clicked(qv))
+            self._quant_buttons[q] = btn
+            self.quant_grid_layout.addWidget(btn, idx // 3, idx % 3)
+
+    def _on_quant_clicked(self, quant: str) -> None:
+        if quant == self._selected_quant:
+            return
+        self._selected_quant = quant
+        for q, btn in self._quant_buttons.items():
+            btn.setProperty("active", "true" if q == self._selected_quant else "false")
+            _repolish(btn)
+        self._sync_edition_radios()
+        self._apply_selected_hierarchy_model()
+
+    def _sync_edition_radios(self) -> None:
+        t = self._i18n.tr
+        emap = self._family_groups.get(self._selected_family, {}).get(self._selected_quant, {})
+        has_off = "official" in emap
+        has_unc = "uncensored" in emap
+
+        if self._selected_edition == "official" and not has_off and has_unc:
+            self._selected_edition = "uncensored"
+        elif self._selected_edition == "uncensored" and not has_unc and has_off:
+            self._selected_edition = "official"
+        elif not has_off and has_unc:
+            self._selected_edition = "uncensored"
+        elif has_off and not has_unc:
+            self._selected_edition = "official"
 
         self._suppress_sync = True
         try:
-            self.tbl_models.setRowCount(len(filtered))
-            prev_path = str(self._selected_model.primary_path) if self._selected_model else ""
-            select_row = 0 if filtered else -1
-            for row, m in enumerate(filtered):
-                quant = (m.info.quant_label if (m.info and m.info.quant_label) else "—")
-                is_moe = bool(m.info and m.info.is_moe) or ("moe" in m.tags)
-                arch = "MoE" if is_moe else "Dense"
-                badges = []
-                if m.mmproj_path:
-                    badges.append("mmproj")
-                if m.mtp_draft_path or (m.info and m.info.nextn_predict_layers > 0):
-                    badges.append("MTP")
-                badge_txt = " · ".join(badges) if badges else "—"
+            self.radio_edition_official.setEnabled(has_off)
+            self.card_edition_official.setEnabled(has_off)
+            self.radio_edition_uncensored.setEnabled(has_unc)
+            self.card_edition_uncensored.setEnabled(has_unc)
+            self.lbl_edition_official_hint.setText("" if has_off else t("pwiz.step1.edition_missing"))
+            self.lbl_edition_uncensored_hint.setText("" if has_unc else t("pwiz.step1.edition_missing"))
 
-                self.tbl_models.setItem(row, 0, QTableWidgetItem(m.display_name))
-                self.tbl_models.setItem(row, 1, QTableWidgetItem(quant))
-                self.tbl_models.setItem(row, 2, QTableWidgetItem(_fmt_gib(m.total_size_bytes)))
-                self.tbl_models.setItem(row, 3, QTableWidgetItem(arch))
-                self.tbl_models.setItem(row, 4, QTableWidgetItem(badge_txt))
-                if str(m.primary_path) == prev_path:
-                    select_row = row
-            if select_row >= 0:
-                self.tbl_models.selectRow(select_row)
-                self._selected_model = filtered[select_row]
-            else:
-                self._selected_model = None
+            off_checked = has_off and self._selected_edition == "official"
+            unc_checked = has_unc and self._selected_edition == "uncensored"
+            self.radio_edition_official.setChecked(off_checked)
+            self.radio_edition_uncensored.setChecked(unc_checked)
+            self.card_edition_official.setProperty("banner", "true" if off_checked else "false")
+            self.card_edition_official.setProperty("subcard", "false" if off_checked else "true")
+            self.card_edition_uncensored.setProperty("banner", "true" if unc_checked else "false")
+            self.card_edition_uncensored.setProperty("subcard", "false" if unc_checked else "true")
+            _repolish(self.card_edition_official)
+            _repolish(self.card_edition_uncensored)
         finally:
             self._suppress_sync = False
-        self._update_next_enabled()
 
-    def _on_model_search_changed(self, _text: str) -> None:
-        self._populate_model_table()
-        self._sync_model_dependent_defaults(force_name=False)
-
-    def _on_model_selection_changed(self) -> None:
-        if self._suppress_sync:
+    def _on_edition_toggled(self, edition: str, checked: bool) -> None:
+        if self._suppress_sync or not checked:
             return
-        rows = self.tbl_models.selectionModel().selectedRows() if self.tbl_models.selectionModel() else []
-        if rows:
-            idx = rows[0].row()
-            if 0 <= idx < len(self._filtered_models):
-                self._selected_model = self._filtered_models[idx]
-                self._sync_model_dependent_defaults(force_name=False)
-                self._refresh_moe_notice()
-        else:
-            self._selected_model = None
+        self._selected_edition = edition
+        self._sync_edition_radios()
+        self._apply_selected_hierarchy_model()
+
+    def _apply_selected_hierarchy_model(self) -> None:
+        emap = self._family_groups.get(self._selected_family, {}).get(self._selected_quant, {})
+        m = emap.get(self._selected_edition) or (next(iter(emap.values())) if emap else None)
+        self._selected_model = m
+        self._update_selected_model_card()
+        self._sync_model_dependent_defaults(force_name=False)
+        self._sync_ctx_buttons()
+        self._refresh_moe_notice()
         self._update_next_enabled()
+
+    def _update_selected_model_card(self) -> None:
+        t = self._i18n.tr
+        m = self._selected_model
+        if m is None:
+            self.lbl_selected_model_file.setText("—")
+            self.lbl_selected_model_meta.setText("—")
+            self.lbl_selected_model_badges.setText("—")
+            self.lbl_selected_model_ple.setVisible(False)
+            return
+        self.lbl_selected_model_file.setText(Path(str(m.primary_path)).name)
+        is_moe = bool((m.info and m.info.is_moe) or ("moe" in m.tags))
+        gw_gib = _gpu_weight_bytes(m) / (1024.0 ** 3)
+        parts = [
+            "MoE" if is_moe else "Dense",
+            t("pwiz.step1.gpu_weight", gib=f"{gw_gib:.2f}"),
+        ]
+        nctx = int(m.info.context_length) if (m.info and m.info.context_length) else 0
+        if nctx > 0:
+            parts.append(t("pwiz.step1.native_ctx", ctx=_fmt_ctx_short(nctx)))
+        self.lbl_selected_model_meta.setText(" · ".join(parts))
+
+        badges: list[str] = []
+        if m.mmproj_path:
+            badges.append("mmproj")
+        if m.mtp_draft_path or (m.info and m.info.nextn_predict_layers > 0):
+            badges.append("MTP")
+        self.lbl_selected_model_badges.setText(" · ".join(badges) if badges else "—")
+
+        ple_b = int(m.info.ple_bytes) if (m.info and m.info.ple_bytes > 0) else 0
+        if ple_b > 0:
+            self.lbl_selected_model_ple.setText(t("pwiz.step1.ple_note", gib=f"{ple_b / (1024.0 ** 3):.2f}"))
+            self.lbl_selected_model_ple.setVisible(True)
+        else:
+            self.lbl_selected_model_ple.setVisible(False)
 
     def _default_name_for_model(self, m: ModelEntry | None) -> str:
         if m is None:
             return self._i18n.tr("preset.default_name")
-        quant = (m.info.quant_label if (m.info and m.info.quant_label and m.info.quant_label != "UNKNOWN") else "")
-        if quant:
-            return f"{m.display_name} · {quant}"
-        return m.display_name
+        fam = _effective_family(m)
+        quant = _effective_quant(m)
+        ed_tag = ""
+        if _effective_edition(m) == "uncensored":
+            ed_tag = " · " + self._i18n.tr("pwiz.step1.edition_uncensored")
+        if quant and quant != "DEFAULT":
+            return f"{fam} · {quant}{ed_tag}"
+        return f"{fam}{ed_tag}"
 
     def _sync_model_dependent_defaults(self, *, force_name: bool = False) -> None:
         m = self._selected_model
@@ -985,16 +1434,94 @@ class PresetWizardDialog(QDialog):
         _repolish(self.card_sm_tensor)
         _repolish(self.card_sm_layer)
 
-    def _model_exceeds_selected_vram(self) -> bool:
+    def _build_step3_budget_config(self) -> tuple[list[HipDevice], LaunchConfig | None]:
         m = self._selected_model
         if m is None:
-            return False
+            return [], None
         chosen = set(self.selected_device_indices())
-        if not chosen:
+        active_devs = [d for d in self._hip_devices if d.index in chosen] if chosen else list(self._hip_devices)
+        n_slots = int(self.spin_np.value())
+        cfg = LaunchConfig(
+            model_path=str(m.primary_path),
+            selected_devices=sorted(d.index for d in active_devs),
+            split_mode=self._selected_split_mode(),  # type: ignore[arg-type]
+            context_size=int(self.spin_ctx.value()),
+            kv_quant=str(self.combo_kv.currentData() or "k8v8"),  # type: ignore[arg-type]
+            flash_attn=bool(self.chk_fa.isChecked()),
+            n_parallel=n_slots,
+            kv_unified=bool(self.chk_kv_unified.isChecked() and n_slots > 1),
+            kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
+            use_mtp=bool(self.chk_mtp.isChecked()),
+            mtp_draft_path=str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            use_mmproj=bool(self.chk_mmproj.isChecked() and m.mmproj_path),
+            mmproj_path=str(m.mmproj_path) if m.mmproj_path else "",
+        )
+        return active_devs, cfg
+
+    def _model_exceeds_selected_vram(self) -> bool:
+        m = self._selected_model
+        if m is None or not self.selected_device_indices():
             return False
-        total_mib = sum(d.vram_total_mib for d in self._hip_devices if d.index in chosen)
-        model_mib = m.total_size_bytes / (1024.0 * 1024.0)
-        return total_mib > 0 and model_mib > total_mib
+        active_devs, cfg = self._build_step3_budget_config()
+        if cfg is None or not active_devs or sum(max(0, int(d.vram_total_mib or 0)) for d in active_devs) <= 0:
+            return False
+        budget = estimate_vram_budget(
+            cfg,
+            active_devs,
+            m.info,
+            host_ram_available_mib=self._host_ram_available_mib,
+        )
+        return budget.fit_mode != "full_vram"
+
+    def _refresh_step3_live_budget(self) -> None:
+        if not hasattr(self, "lbl_s3_kv_vram_val"):
+            return
+        t = self._i18n.tr
+        is_zh = self._i18n.language != "en"
+        m = self._selected_model
+        active_devs, cfg = self._build_step3_budget_config()
+        if m is None or cfg is None:
+            self.chk_kv_pool.setEnabled(False)
+            self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
+            return
+        budget = estimate_vram_budget(
+            cfg,
+            active_devs,
+            m.info,
+            host_ram_available_mib=self._host_ram_available_mib,
+        )
+        self.chk_kv_pool.setEnabled(budget.kv_pool_eligible)
+        if budget.kv_pool_eligible:
+            self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
+        else:
+            reason = budget.kv_pool_reason_zh if is_zh else budget.kv_pool_reason_en
+            self.lbl_kv_pool_hint.setText(reason or t("pwiz.step3.kv_pool_hint"))
+
+        self.badge_s3_fit.setText(t(f"run.budget.fit.{budget.fit_mode}"))
+        tone = "ok" if budget.fit_mode == "full_vram" else ("warn" if budget.fit_mode == "moe_spill" else "error")
+        self.badge_s3_fit.setProperty("pill", tone)
+        _repolish(self.badge_s3_fit)
+
+        self.lbl_s3_kv_vram_val.setText(_fmt_mib(budget.kv_vram_mib))
+        self.lbl_s3_kv_ram_val.setText(_fmt_mib(budget.kv_ram_mib))
+        tot_v = max(0, budget.usable_vram_mib)
+        self.lbl_s3_tot_vram_val.setText(
+            f"{budget.estimated_total_mib / 1024.0:.1f} / {tot_v / 1024.0:.1f} GiB" if tot_v > 0 else _fmt_mib(budget.estimated_total_mib)
+        )
+        locked_ram_mib = budget.kv_ram_mib + budget.estimated_host_spill_mib
+        ram_avail_gib = (budget.host_ram_available_mib / 1024.0) if budget.host_ram_available_mib > 0 else 0.0
+        if ram_avail_gib > 0:
+            lme_tag = f" (-lme {budget.recommended_lme_gib}G)" if budget.recommended_lme_gib else ""
+            self.lbl_s3_tot_ram_val.setText(f"{locked_ram_mib / 1024.0:.1f} / {ram_avail_gib:.1f} GiB{lme_tag}")
+        else:
+            self.lbl_s3_tot_ram_val.setText(_fmt_mib(locked_ram_mib))
+
+        if budget.ple_host_mib > 0:
+            self.lbl_s3_ple_note.setText(t("pwiz.step4.ple_note", gib=f"{budget.ple_host_mib / 1024.0:.2f}"))
+            self.lbl_s3_ple_note.setVisible(True)
+        else:
+            self.lbl_s3_ple_note.setVisible(False)
+        self._refresh_moe_notice()
 
     def _is_selected_moe(self) -> bool:
         m = self._selected_model
@@ -1005,15 +1532,40 @@ class PresetWizardDialog(QDialog):
         self.box_moe_notice.setVisible(show)
 
     # ---- Step 3 logic ----
+    def _selected_native_ctx(self) -> int:
+        m = self._selected_model
+        if m and m.info and m.info.context_length and m.info.context_length > 0:
+            return int(m.info.context_length)
+        return 0
+
     def _set_ctx_value(self, value: int) -> None:
         self.spin_ctx.setValue(int(value))
         self._sync_ctx_buttons()
 
     def _sync_ctx_buttons(self) -> None:
+        t = self._i18n.tr
         cur = int(self.spin_ctx.value())
+        native_ctx = self._selected_native_ctx()
+        label_map = dict(_CTX_PRESETS)
         for val, btn in self._ctx_buttons.items():
+            base_lbl = label_map.get(val, _fmt_ctx_short(val))
+            if native_ctx > 0 and val > native_ctx:
+                factor_str = f"{val / float(native_ctx):g}"
+                btn.setText(t("pwiz.step3.ctx_ext_badge", label=base_lbl, factor=factor_str))
+            else:
+                btn.setText(base_lbl)
             btn.setProperty("active", "true" if cur == val else "false")
             _repolish(btn)
+
+        if native_ctx > 0 and cur > native_ctx:
+            factor_str = f"{cur / float(native_ctx):g}"
+            self.lbl_yarn_notice.setText(
+                t("pwiz.step3.yarn_notice", native=_fmt_ctx_short(native_ctx), factor=factor_str)
+            )
+            self.box_yarn_notice.setVisible(True)
+        else:
+            self.box_yarn_notice.setVisible(False)
+        self._refresh_step3_live_budget()
 
     def _set_slot_value(self, value: int) -> None:
         self.spin_np.setValue(int(value))
@@ -1024,6 +1576,17 @@ class PresetWizardDialog(QDialog):
         for val, btn in self._slot_buttons.items():
             btn.setProperty("active", "true" if cur == val else "false")
             _repolish(btn)
+        self._sync_kv_unified_ui()
+
+    def _sync_kv_unified_ui(self) -> None:
+        t = self._i18n.tr
+        multi = int(self.spin_np.value()) > 1
+        self.chk_kv_unified.setEnabled(multi)
+        if multi:
+            self.lbl_kv_unified_hint.setText(t("pwiz.step3.kv_unified_hint"))
+        else:
+            self.lbl_kv_unified_hint.setText(t("pwiz.step3.kv_unified_single_hint"))
+        self._refresh_step3_live_budget()
 
     # ---- Config & Derivation ----
     def _selected_split_mode(self) -> str:
@@ -1082,9 +1645,11 @@ class PresetWizardDialog(QDialog):
             "mmproj_path": mmproj_path,
             "auto_mtp": False,
             "context_size": int(self.spin_ctx.value()),
-            "kv_quant": str(self.combo_kv.currentData() or "q8_0"),
+            "kv_quant": str(self.combo_kv.currentData() or "k8v8"),
             "flash_attn": bool(self.chk_fa.isChecked()),
             "n_parallel": int(self.spin_np.value()),
+            "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
+            "kv_attendance_pool": bool(self.chk_kv_pool.isChecked() and self.chk_kv_pool.isEnabled()),
             "host": "127.0.0.1",
             "port": int(self.spin_port.value()),
         })
@@ -1113,6 +1678,8 @@ class PresetWizardDialog(QDialog):
             batch_size=int(cfg["batch_size"]),
             ubatch_size=int(cfg["ubatch_size"]),
             n_parallel=int(cfg["n_parallel"]),
+            kv_unified=bool(cfg.get("kv_unified", False)),
+            kv_attendance_pool=bool(cfg.get("kv_attendance_pool", False)),
             host=str(cfg["host"]),
             port=int(cfg["port"]),
         )
@@ -1167,23 +1734,58 @@ class PresetWizardDialog(QDialog):
         self.badge_fit.setProperty("pill", tone)
         _repolish(self.badge_fit)
 
-        total_v = max(1, b.total_vram_mib)
-        vram_pct = min(100, int(round((b.estimated_total_mib / total_v) * 100.0)))
+        usable_v = max(1, b.usable_vram_mib if b.usable_vram_mib > 0 else b.total_vram_mib)
+        vram_pct = min(100, int(round((b.estimated_total_mib / usable_v) * 100.0)))
         self.bar_b_vram.setValue(vram_pct)
         self.bar_b_vram.setProperty("tone", "ok" if vram_pct <= 85 else ("warn" if vram_pct <= 100 else "error"))
         _repolish(self.bar_b_vram)
         self.lbl_b_vram_val.setText(
-            f"{b.estimated_total_mib / 1024.0:.1f} / {b.total_vram_mib / 1024.0:.1f} GiB"
+            f"{b.estimated_total_mib / 1024.0:.1f} / {usable_v / 1024.0:.1f} GiB"
         )
+        if b.total_vram_mib > 0:
+            self.lbl_b_vram_val.setToolTip(
+                f"Usable: {b.usable_vram_mib / 1024.0:.1f} GiB / Total: {b.total_vram_mib / 1024.0:.1f} GiB "
+                f"(reserve {b.per_card_reserve_mib} MiB/card)"
+            )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
-        spill_gib = b.estimated_host_spill_mib / 1024.0
+        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
+        locked_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
-        ram_pct = min(100, int(round((b.estimated_host_spill_mib / ram_avail) * 100.0)))
+        ram_pct = min(100, int(round((locked_mib / ram_avail) * 100.0)))
         self.bar_b_ram.setValue(ram_pct)
         self.bar_b_ram.setProperty("tone", "accent" if ram_pct > 75 else "info")
         _repolish(self.bar_b_ram)
-        self.lbl_b_ram_val.setText(f"{spill_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
+        if locked_mib <= 0:
+            self.lbl_b_ram_val.setText(t("pwiz.step4.lme_zero"))
+        else:
+            self.lbl_b_ram_val.setText(f"{locked_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
+
+        w_txt = f"{b.model_weights_mib / 1024.0:.2f} GiB"
+        if b.ple_host_mib > 0:
+            w_txt += f" ({t('pwiz.step4.excl_ple_hint')})"
+        if b.kv_pool_active:
+            kv_txt = f"{_fmt_mib(b.kv_vram_mib)}{t('pwiz.step4.kv_paged_tag')} / RAM {_fmt_mib(b.kv_ram_mib)}"
+        else:
+            kv_txt = f"{b.kv_vram_mib / 1024.0:.2f} GiB"
+            if int(self.spin_np.value()) > 1:
+                kv_txt += t("pwiz.step4.kv_shared_tag" if b.kv_unified else "pwiz.step4.kv_dedicated_tag")
+        ssm_txt = t("pwiz.step4.ssm_part", ssm=f"{b.recurrent_state_mib / 1024.0:.2f} GiB") if b.recurrent_state_mib > 0 else ""
+        scratch_txt = f"{b.compute_scratch_mib / 1024.0:.2f} GiB"
+        extra_parts: list[str] = []
+        if b.mtp_overhead_mib > 0:
+            extra_parts.append(f"MTP {b.mtp_overhead_mib / 1024.0:.2f} GiB")
+        if b.mmproj_overhead_mib > 0:
+            extra_parts.append(f"mmproj {b.mmproj_overhead_mib / 1024.0:.2f} GiB")
+        extra_txt = (" · " + " · ".join(extra_parts)) if extra_parts else ""
+        self.lbl_b_breakdown.setText(
+            t("pwiz.step4.breakdown", weights=w_txt, kv=kv_txt, ssm=ssm_txt, scratch=scratch_txt, extra=extra_txt)
+        )
+        if b.ple_host_mib > 0:
+            self.lbl_b_ple_note.setText(t("pwiz.step4.ple_note", gib=f"{b.ple_host_mib / 1024.0:.2f}"))
+            self.lbl_b_ple_note.setVisible(True)
+        else:
+            self.lbl_b_ple_note.setVisible(False)
 
         env_lines = [f"{k}={v}" for k, v in plan.env.items()]
         if os.name == "nt":
@@ -1218,6 +1820,8 @@ class PresetWizardDialog(QDialog):
         if self._step == 1:
             self._sync_parallel_mode_ui()
             self._refresh_moe_notice()
+        elif self._step == 2:
+            self._refresh_step3_live_budget()
         elif self._step == 3:
             self._refresh_summary_step()
         self._update_next_enabled()
@@ -1264,16 +1868,17 @@ class PresetWizardDialog(QDialog):
         # Step 1
         self.s1_title.setText(t("pwiz.step1.title"))
         self.s1_desc.setText(t("pwiz.step1.desc"))
-        self.edit_model_search.setPlaceholderText(t("pwiz.step1.search_ph"))
-        self.tbl_models.setHorizontalHeaderLabels([
-            t("pwiz.step1.col_name"),
-            t("pwiz.step1.col_quant"),
-            t("pwiz.step1.col_size"),
-            t("pwiz.step1.col_arch"),
-            t("pwiz.step1.col_badges"),
-        ])
+        self.lbl_family_group.setText(t("pwiz.step1.family_group"))
+        self.lbl_quant_group.setText(t("pwiz.step1.quant_group"))
+        self.lbl_edition_group.setText(t("pwiz.step1.edition_group"))
+        self.radio_edition_official.setText(t("pwiz.step1.edition_official"))
+        self.radio_edition_uncensored.setText(t("pwiz.step1.edition_uncensored"))
+        self.lbl_selected_model_cap.setText(t("pwiz.step1.selected_title"))
         self.lbl_no_models_title.setText(t("pwiz.step1.empty_title"))
         self.lbl_no_models_desc.setText(t("pwiz.step1.empty_desc"))
+        self._update_family_meta_labels()
+        self._sync_edition_radios()
+        self._update_selected_model_card()
 
         # Step 2
         self.s2_title.setText(t("pwiz.step2.title"))
@@ -1297,9 +1902,10 @@ class PresetWizardDialog(QDialog):
         self.lbl_ctx_group.setText(t("pwiz.step3.ctx_group"))
         self.lbl_kv_quant.setText(t("run.kv.quant"))
         kv_labels = {
-            "q8_0": t("pwiz.step3.kv_q8_0"),
-            "f16": t("pwiz.step3.kv_f16"),
-            "q4_0": t("pwiz.step3.kv_q4_0"),
+            "fp16": t("pwiz.step3.kv_fp16"),
+            "k8v8": t("pwiz.step3.kv_k8v8"),
+            "k8v4": t("pwiz.step3.kv_k8v4"),
+            "k4v4": t("pwiz.step3.kv_k4v4"),
         }
         for idx, q in enumerate(_KV_QUANTS):
             self.combo_kv.setItemText(idx, kv_labels.get(q, q))
@@ -1308,10 +1914,20 @@ class PresetWizardDialog(QDialog):
         for n, btn in self._slot_buttons.items():
             key = "pwiz.step3.slot_btn_1" if n == 1 else "pwiz.step3.slot_btn"
             btn.setText(t(key, n=n))
+        self.chk_kv_unified.setText(t("pwiz.step3.kv_unified_label"))
+        self.chk_kv_pool.setText(t("pwiz.step3.kv_pool_label"))
+        self.lbl_s3_live_title.setText(t("pwiz.step3.live_card_title"))
+        self.lbl_s3_kv_vram_cap.setText(t("pwiz.step3.live_kv_vram"))
+        self.lbl_s3_kv_ram_cap.setText(t("pwiz.step3.live_kv_ram"))
+        self.lbl_s3_tot_vram_cap.setText(t("pwiz.step3.live_total_vram"))
+        self.lbl_s3_tot_ram_cap.setText(t("pwiz.step3.live_total_ram"))
         self.lbl_slot_hint.setText(t("pwiz.step3.slot_hint"))
         self.lbl_feat_group.setText(t("pwiz.step3.feat_group"))
         self.chk_mtp.setText(t("pwiz.step3.mtp_label"))
         self.chk_mmproj.setText(t("pwiz.step3.mmproj_label"))
+        self._sync_ctx_buttons()
+        self._sync_kv_unified_ui()
+        self._refresh_step3_live_budget()
         self._update_feature_hints()
 
         # Step 4
@@ -1327,7 +1943,7 @@ class PresetWizardDialog(QDialog):
         self.lbl_sum_ctx_cap.setText(t("preset.col.ctx"))
         self.lbl_budget_title.setText(t("run.card.budget"))
         self.lbl_b_vram.setText(t("run.budget.vram"))
-        self.lbl_b_ram.setText(t("run.budget.ram"))
+        self.lbl_b_ram.setText(t("pwiz.step4.lme_label"))
         self.btn_toggle_cmd.setText(
             t("pwiz.step4.cmd_hide" if self.btn_toggle_cmd.isChecked() else "pwiz.step4.cmd_show")
         )

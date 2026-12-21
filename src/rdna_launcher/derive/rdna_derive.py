@@ -6,7 +6,7 @@ import math
 from ..hardware.devices import HipDevice
 from ..models.gguf import GgufInfo
 from .budget import estimate_vram_budget
-from .calibration import CalibrationConstants
+from .calibration import CalibrationConstants, resolve_kv_pair
 from .resolve import apply_preset, compute_tensor_split_weights, normalize_devices, recommended_split_mode
 from .types import DerivedPlan, FlagExplanation, LaunchConfig
 
@@ -60,25 +60,96 @@ def derive_launch_plan(
         "Listening endpoint for llama-server API.",
     )
 
-    argv += ["-c", str(int(resolved.context_size))]
-    _note(
-        "-c",
-        str(int(resolved.context_size)),
-        f"上下文窗口长度（估算 KV 占用约 {budget.kv_cache_mib} MiB）。",
-        f"Context length (estimated KV cache ~{budget.kv_cache_mib} MiB).",
-    )
+    n_slots = max(1, int(resolved.n_parallel))
+    ctx_per_slot = int(resolved.context_size)
+    use_kvu = n_slots > 1 and bool(resolved.kv_unified)
+    cli_ctx = ctx_per_slot if (n_slots <= 1 or use_kvu) else (ctx_per_slot * n_slots)
+
+    argv += ["-c", str(cli_ctx)]
+    if n_slots > 1 and not use_kvu:
+        _note(
+            "-c",
+            str(cli_ctx),
+            f"每槽独享上下文 {ctx_per_slot} × {n_slots} 槽 = 总池 {cli_ctx}（估算 KV 占用约 {budget.kv_cache_mib} MiB）。",
+            f"Dedicated context {ctx_per_slot} × {n_slots} slots = {cli_ctx} total (estimated KV ~{budget.kv_cache_mib} MiB).",
+        )
+    elif use_kvu:
+        _note(
+            "-c",
+            str(cli_ctx),
+            f"多槽共享统一上下文池 {cli_ctx}（估算 KV 占用约 {budget.kv_cache_mib} MiB）。",
+            f"Unified shared context pool {cli_ctx} across {n_slots} slots (estimated KV ~{budget.kv_cache_mib} MiB).",
+        )
+    else:
+        _note(
+            "-c",
+            str(cli_ctx),
+            f"上下文窗口长度（估算 KV 占用约 {budget.kv_cache_mib} MiB）。",
+            f"Context length (estimated KV cache ~{budget.kv_cache_mib} MiB).",
+        )
 
     argv += [
         "-b", str(int(resolved.batch_size)),
         "-ub", str(int(resolved.ubatch_size)),
-        "-np", str(int(resolved.n_parallel)),
+        "-np", str(n_slots),
     ]
     _note(
         "-b/-ub/-np",
-        f"{resolved.batch_size}/{resolved.ubatch_size}/{resolved.n_parallel}",
+        f"{resolved.batch_size}/{resolved.ubatch_size}/{n_slots}",
         "批处理大小、微批处理与并发槽位数。",
         "Logical batch size, physical ubatch size, and parallel slots.",
     )
+
+    if use_kvu or (n_slots > 1 and budget.kv_pool_active):
+        argv.append("-kvu")
+        if budget.kv_pool_active and not use_kvu:
+            argv += ["--kv-unified-per-slot", str(ctx_per_slot)]
+            _note(
+                "-kvu/--kv-unified-per-slot",
+                str(ctx_per_slot),
+                f"KV 内存分页需要单流统一池：已自动附加 -kvu，并通过 --kv-unified-per-slot {ctx_per_slot} 限制每槽上限（完整多槽 KV 驻留锁页内存）。",
+                f"KV host paging requires a single unified stream: emitted -kvu with --kv-unified-per-slot {ctx_per_slot} (full per-slot KV stays in host RAM).",
+            )
+        else:
+            _note(
+                "-kvu",
+                "enabled",
+                "复用一个槽位：启用统一共享 KV 池，多槽共用 1 份 KV 显存以最小化显存占用。",
+                "Unified shared KV pool (-kvu): all slots share 1× KV cache VRAM.",
+            )
+
+    if budget.kv_pool_active:
+        argv += ["--kv-attendance-pool", "on"]
+        _note(
+            "--kv-attendance-pool",
+            "on",
+            f"KV 内存分页（稀疏页池）：显存仅留热页池约 {budget.kv_vram_mib} MiB，完整 KV（约 {budget.kv_ram_mib / 1024.0:.2f} GiB）驻留锁页系统内存。",
+            f"KV host paging (attendance pool): keeps ~{budget.kv_vram_mib} MiB hot pool in VRAM and ~{budget.kv_ram_mib / 1024.0:.2f} GiB full KV in pinned host RAM.",
+        )
+    elif resolved.kv_attendance_pool and not budget.kv_pool_eligible:
+        reason = budget.kv_pool_reason_zh or budget.kv_pool_reason_en or "not eligible"
+        warnings.append(f"--kv-attendance-pool on skipped: {reason}")
+
+    # YaRN RoPE extension when requested context exceeds model native context_length
+    native_ctx = int(model.context_length) if (model and model.context_length and model.context_length > 0) else 0
+    if native_ctx > 0 and ctx_per_slot > native_ctx:
+        factor = ctx_per_slot / float(native_ctx)
+        factor_str = f"{factor:g}"
+        argv += [
+            "--rope-scaling", "yarn",
+            "--rope-scale", factor_str,
+            "--yarn-orig-ctx", str(native_ctx),
+        ]
+        _note(
+            "--rope-scaling/--rope-scale/--yarn-orig-ctx",
+            f"yarn/{factor_str}/{native_ctx}",
+            f"请求上下文超出模型原生 {native_ctx}，已启用 YaRN 扩展 {factor_str} 倍。",
+            f"Requested context exceeds native {native_ctx}; enabled YaRN {factor_str}x scaling.",
+        )
+        warnings.append(
+            f"Context ({ctx_per_slot}) exceeds native context ({native_ctx}); "
+            f"已启用 YaRN 扩展 {factor_str} 倍 (YaRN {factor_str}x)."
+        )
 
     # Multi-GPU topology
     if len(active_devices) >= 2 and resolved.split_mode in ("layer", "tensor"):
@@ -103,17 +174,18 @@ def derive_launch_plan(
                 "Proportional per-GPU tensor/layer split weights.",
             )
 
-    # Diagonal KV quantization & Flash Attention
-    kv_q = str(resolved.kv_quant or "f16").strip().lower()
-    argv += ["-ctk", kv_q, "-ctv", kv_q]
+    # KV cache quantization & Flash Attention
+    ctk, ctv = resolve_kv_pair(resolved.kv_quant)
+    argv += ["-ctk", ctk, "-ctv", ctv]
+    kv_desc = ctk if ctk == ctv else f"K={ctk}, V={ctv}"
     _note(
         "-ctk/-ctv",
-        kv_q,
-        f"对角 KV 缓存量化档位（K/V 均使用 {kv_q}）。",
-        f"Diagonal KV cache quantization ({kv_q} for both K and V).",
+        f"{ctk}/{ctv}" if ctk != ctv else ctk,
+        f"KV 缓存量化档位（{kv_desc}）。",
+        f"KV cache quantization ({kv_desc}).",
     )
 
-    if resolved.flash_attn or kv_q not in ("f16", "bf16"):
+    if resolved.flash_attn or budget.kv_pool_active or ctk not in ("f16", "bf16") or ctv not in ("f16", "bf16"):
         argv += ["-fa", "on"]
         _note(
             "-fa",
@@ -182,22 +254,38 @@ def derive_launch_plan(
                         f"(truncating to {int(math.floor(requested_raw))} GiB)."
                     )
                 req_gib = int(math.floor(requested_raw))
+                kv_ram_gib = budget.kv_ram_mib / 1024.0
+                avail_for_lme_gib = max(0.0, host_ram_gib - kv_ram_gib) if host_ram_gib > 0 else 0.0
                 if req_gib <= 0:
                     warnings.append("Truncated lme_gib is 0; falling back to '-lme auto'.")
                     lme_mode = "auto"
-                elif host_ram_gib > 0 and req_gib >= host_ram_gib:
-                    warnings.append(
-                        f"Requested -lme {req_gib} GiB >= available host RAM ({host_ram_gib:.1f} GiB). "
-                        "Upstream llama-server refuses non-swappable pinned expert limits >= 100% of available RAM; "
-                        "falling back to '-lme auto'."
-                    )
+                elif host_ram_gib > 0 and req_gib >= avail_for_lme_gib:
+                    if kv_ram_gib > 0:
+                        warnings.append(
+                            f"Requested -lme {req_gib} GiB + pinned KV RAM ({kv_ram_gib:.1f} GiB) >= "
+                            f"available host RAM ({host_ram_gib:.1f} GiB); remaining RAM for -lme is "
+                            f"{avail_for_lme_gib:.1f} GiB. Falling back to '-lme auto'."
+                        )
+                    else:
+                        warnings.append(
+                            f"Requested -lme {req_gib} GiB >= available host RAM ({host_ram_gib:.1f} GiB). "
+                            "Upstream llama-server refuses non-swappable pinned expert limits >= 100% of available RAM; "
+                            "falling back to '-lme auto'."
+                        )
                     lme_mode = "auto"
                 else:
-                    if host_ram_gib > 0 and req_gib >= host_ram_gib * c.host_warn_frac:
-                        warnings.append(
-                            f"Requested -lme {req_gib} GiB is >= {int(c.host_warn_frac * 100)}% of available host RAM "
-                            f"({host_ram_gib:.1f} GiB); upstream accepts this with a warning."
-                        )
+                    if host_ram_gib > 0 and (req_gib + kv_ram_gib) >= host_ram_gib * c.host_warn_frac:
+                        if kv_ram_gib > 0:
+                            warnings.append(
+                                f"Requested -lme {req_gib} GiB + pinned KV RAM ({kv_ram_gib:.1f} GiB) is >= "
+                                f"{int(c.host_warn_frac * 100)}% of available host RAM ({host_ram_gib:.1f} GiB); "
+                                "upstream accepts this with a warning."
+                            )
+                        else:
+                            warnings.append(
+                                f"Requested -lme {req_gib} GiB is >= {int(c.host_warn_frac * 100)}% of available host RAM "
+                                f"({host_ram_gib:.1f} GiB); upstream accepts this with a warning."
+                            )
                     argv += ["-lme", str(req_gib)]
                     _note(
                         "-lme",
@@ -296,15 +384,20 @@ def derive_launch_plan(
         argv.extend(str(a) for a in resolved.extra_args if str(a).strip())
 
     # Budget warnings
+    total_pinned_mib = budget.estimated_host_spill_mib + budget.kv_ram_mib
     if budget.fit_mode == "oom_risk":
         warnings.append(
             f"Estimated VRAM requirement ({budget.estimated_total_mib} MiB) exceeds usable VRAM "
             f"({budget.usable_vram_mib} MiB). Consider enabling -cmoe + -lme auto or lowering -c."
         )
-    elif budget.wddm_shared_risk:
+    if budget.wddm_shared_risk or (
+        budget.host_ram_available_mib > 0 and budget.kv_ram_mib > budget.host_ram_available_mib * c.host_warn_frac
+    ):
         warnings.append(
-            f"Estimated host spill ({budget.estimated_host_spill_mib} MiB) approaches/exceeds available host RAM "
-            f"({budget.host_ram_available_mib} MiB); WDDM shared memory thrashing may occur."
+            f"Estimated pinned host RAM ({total_pinned_mib} MiB: "
+            f"MoE spill {budget.estimated_host_spill_mib} MiB + KV RAM {budget.kv_ram_mib} MiB) "
+            f"approaches/exceeds available host RAM ({budget.host_ram_available_mib} MiB); "
+            "WDDM shared memory thrashing may occur."
         )
 
     return DerivedPlan(

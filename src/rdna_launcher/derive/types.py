@@ -10,7 +10,19 @@ MoeOffloadMode = Literal["auto", "cmoe", "ncmoe", "none"]
 LmeMode = Literal["auto", "mirror", "manual", "off"]
 MoeExpertSeed = Literal["auto", "lazy", "eager", ""]
 MoeHeatmapMode = Literal["off", "on", "load"]
-KvQuant = Literal["f16", "q8_0", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3"]
+KvQuant = Literal[
+    "fp16",
+    "k8v8",
+    "k8v4",
+    "k4v4",
+    "f16",
+    "q8_0",
+    "q4_0",
+    "q5_1",
+    "bf16",
+    "iq4_nl",
+    "f8_e4m3",
+]
 
 
 @dataclass
@@ -54,6 +66,8 @@ class LaunchConfig:
     batch_size: int = 2048
     ubatch_size: int = 512
     n_parallel: int = 1
+    kv_unified: bool = False
+    kv_attendance_pool: bool = False
 
     # Server endpoint & extra args
     host: str = "127.0.0.1"
@@ -93,6 +107,15 @@ class VramBudget:
     # Recommended integer GiB for `-lme <N>` (non-swappable pinned host RAM).
     recommended_lme_gib: int | None = None
     wddm_shared_risk: bool = False
+    recurrent_state_mib: int = 0
+    ple_host_mib: int = 0
+    kv_unified: bool = False
+    kv_vram_mib: int = 0
+    kv_ram_mib: int = 0
+    kv_pool_active: bool = False
+    kv_pool_eligible: bool = False
+    kv_pool_reason_zh: str = ""
+    kv_pool_reason_en: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

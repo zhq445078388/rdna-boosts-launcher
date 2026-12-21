@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.presets import LauncherPreset, default_preset_config, normalize_preset_config
+from ..derive.calibration import normalize_kv_tier_code
 from ..derive.rdna_derive import derive_launch_plan
 from ..derive.resolve import apply_preset, normalize_devices
 from ..derive.types import DerivedPlan, LaunchConfig, PresetId
@@ -44,7 +45,7 @@ from .i18n import I18n
 from .icon import create_app_icon
 from .theme import apply_win11_titlebar_theme
 
-_KV_QUANTS = ("q8_0", "f16", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3")
+_KV_QUANTS = ("fp16", "k8v8", "k8v4", "k4v4")
 _QUICK_PRESETS: list[tuple[PresetId, str]] = [
     ("rdna_auto", "run.preset.auto"),
     ("dual_gpu_moe", "run.preset.dual_gpu_moe"),
@@ -113,8 +114,8 @@ class PresetEditorDialog(QDialog):
         self.deleted: bool = False
 
         self.setWindowIcon(create_app_icon("idle"))
-        self.resize(1120, 740)
-        self.setMinimumSize(940, 620)
+        self.resize(1140, 780)
+        self.setMinimumSize(940, 660)
         self.setModal(True)
 
         self._build_ui()
@@ -167,12 +168,14 @@ class PresetEditorDialog(QDialog):
         # LEFT: Scrollable detailed knobs
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(420)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setMinimumWidth(440)
         left_container = QWidget()
         left_lay = QVBoxLayout(left_container)
         left_lay.setContentsMargins(0, 0, 8, 8)
         left_lay.setSpacing(10)
         left_scroll.setWidget(left_container)
+        self._left_container = left_container
         splitter.addWidget(left_scroll)
 
         # Card 1: Model & Quick Templates
@@ -382,6 +385,9 @@ class PresetEditorDialog(QDialog):
         self.combo_kv = QComboBox()
         for q in _KV_QUANTS:
             self.combo_kv.addItem(q, q)
+        idx_def_kv = self.combo_kv.findData("k8v8")
+        if idx_def_kv >= 0:
+            self.combo_kv.setCurrentIndex(idx_def_kv)
         self.combo_kv.currentIndexChanged.connect(self.recompute_plan)
         self.chk_fa = QCheckBox()
         self.chk_fa.setChecked(True)
@@ -396,17 +402,77 @@ class PresetEditorDialog(QDialog):
         self.spin_ctx.setRange(512, 1048576)
         self.spin_ctx.setSingleStep(4096)
         self.spin_ctx.setValue(32768)
-        self.spin_ctx.valueChanged.connect(self.recompute_plan)
+        self.spin_ctx.valueChanged.connect(self._on_ctx_or_np_changed)
         self.lbl_np = QLabel()
         self.spin_np = QSpinBox()
         self.spin_np.setRange(1, 32)
         self.spin_np.setValue(1)
-        self.spin_np.valueChanged.connect(self.recompute_plan)
+        self.spin_np.valueChanged.connect(self._on_ctx_or_np_changed)
         ctx_row.addWidget(self.spin_ctx, 1)
         ctx_row.addSpacing(8)
         ctx_row.addWidget(self.lbl_np)
         ctx_row.addWidget(self.spin_np)
         form_mtp.addRow(self.lbl_ctx, ctx_row)
+
+        self.lbl_ctx_yarn_hint = QLabel("")
+        self.lbl_ctx_yarn_hint.setObjectName("mutedLabel")
+        self.lbl_ctx_yarn_hint.setWordWrap(True)
+        self.lbl_ctx_yarn_hint.setVisible(False)
+        form_mtp.addRow("", self.lbl_ctx_yarn_hint)
+
+        self.chk_kv_unified = QCheckBox()
+        self.chk_kv_unified.setChecked(False)
+        self.chk_kv_unified.setEnabled(False)
+        self.chk_kv_unified.toggled.connect(self._on_ctx_or_np_changed)
+        self.lbl_kv_unified_hint = QLabel("")
+        self.lbl_kv_unified_hint.setObjectName("mutedLabel")
+        self.lbl_kv_unified_hint.setWordWrap(True)
+        kvu_col = QVBoxLayout()
+        kvu_col.setSpacing(2)
+        kvu_col.addWidget(self.chk_kv_unified)
+        kvu_col.addWidget(self.lbl_kv_unified_hint)
+        form_mtp.addRow("", kvu_col)
+
+        self.chk_kv_pool = QCheckBox()
+        self.chk_kv_pool.setChecked(False)
+        self.chk_kv_pool.toggled.connect(self._on_ctx_or_np_changed)
+        self.lbl_kv_pool_hint = QLabel("")
+        self.lbl_kv_pool_hint.setObjectName("mutedLabel")
+        self.lbl_kv_pool_hint.setWordWrap(True)
+        kvp_col = QVBoxLayout()
+        kvp_col.setSpacing(2)
+        kvp_col.addWidget(self.chk_kv_pool)
+        kvp_col.addWidget(self.lbl_kv_pool_hint)
+        form_mtp.addRow("", kvp_col)
+
+        self.box_kv_live = QFrame()
+        self.box_kv_live.setProperty("banner", "true")
+        kl_grid = QGridLayout(self.box_kv_live)
+        kl_grid.setContentsMargins(10, 6, 10, 6)
+        kl_grid.setHorizontalSpacing(14)
+        kl_grid.setVerticalSpacing(2)
+        self.lbl_kv_live_vram_cap = QLabel()
+        self.lbl_kv_live_vram_cap.setObjectName("mutedLabel")
+        self.lbl_kv_live_vram_val = QLabel("—")
+        self.lbl_kv_live_ram_cap = QLabel()
+        self.lbl_kv_live_ram_cap.setObjectName("mutedLabel")
+        self.lbl_kv_live_ram_val = QLabel("—")
+        self.lbl_kv_live_totv_cap = QLabel()
+        self.lbl_kv_live_totv_cap.setObjectName("mutedLabel")
+        self.lbl_kv_live_totv_val = QLabel("—")
+        self.lbl_kv_live_totr_cap = QLabel()
+        self.lbl_kv_live_totr_cap.setObjectName("mutedLabel")
+        self.lbl_kv_live_totr_val = QLabel("—")
+        for col, (cap, val) in enumerate((
+            (self.lbl_kv_live_vram_cap, self.lbl_kv_live_vram_val),
+            (self.lbl_kv_live_ram_cap, self.lbl_kv_live_ram_val),
+            (self.lbl_kv_live_totv_cap, self.lbl_kv_live_totv_val),
+            (self.lbl_kv_live_totr_cap, self.lbl_kv_live_totr_val),
+        )):
+            kl_grid.addWidget(cap, 0, col)
+            kl_grid.addWidget(val, 1, col)
+            kl_grid.setColumnStretch(col, 1)
+        form_mtp.addRow("", self.box_kv_live)
 
         self.lbl_host = QLabel()
         hp_row = QHBoxLayout()
@@ -491,7 +557,13 @@ class PresetEditorDialog(QDialog):
         lay_cmd.addWidget(self.txt_cmd, 1)
         right_lay.addWidget(card_cmd, 2)
 
-        splitter.setSizes([580, 480])
+        splitter.setSizes([600, 490])
+
+        # Guard against vertical compression of form controls in compact/English layouts
+        for ctrl_cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+            for ctrl in self._left_container.findChildren(ctrl_cls):
+                if ctrl.minimumHeight() < 24:
+                    ctrl.setMinimumHeight(24)
 
         # Footer action bar
         footer = QHBoxLayout()
@@ -543,6 +615,7 @@ class PresetEditorDialog(QDialog):
                 chk = QCheckBox(
                     f"[{dev.index}] {dev.id} · {dev.name} ({dev.arch or 'hip'}) — {free_gib:.1f}/{vram_gib:.1f} GiB"
                 )
+                chk.setMinimumHeight(24)
                 checked = True if prev_checked is None else (dev.index in prev_checked)
                 if checked:
                     any_matched = True
@@ -565,11 +638,19 @@ class PresetEditorDialog(QDialog):
         if not self._models:
             self.combo_model.addItem(self._i18n.tr("run.model.empty"), "")
         else:
+            t = self._i18n.tr
             select_idx = 0
             for idx, m in enumerate(self._models):
-                size_gib = m.total_size_bytes / (1024.0 ** 3)
-                q = m.info.quant_label if m.info else "?"
-                self.combo_model.addItem(f"{m.display_name} [{q} · {size_gib:.1f} GiB]", str(m.primary_path))
+                if m.info is not None and (m.info.dense_and_emb_bytes > 0 or m.info.expert_bytes > 0):
+                    gpu_b = int(m.info.dense_and_emb_bytes) + int(m.info.expert_bytes)
+                else:
+                    gpu_b = int(m.total_size_bytes)
+                size_gib = gpu_b / (1024.0 ** 3)
+                fam = (m.family_name or m.display_name).strip()
+                q = (m.quant_label or (m.info.quant_label if m.info else "") or "?").strip()
+                ed_key = "pwiz.step1.edition_uncensored" if m.edition == "uncensored" else "pwiz.step1.edition_official"
+                ed = t(ed_key)
+                self.combo_model.addItem(f"{fam} · {q} · {ed} ({size_gib:.1f} GiB)", str(m.primary_path))
                 if prev and str(m.primary_path) == prev:
                     select_idx = idx
             self.combo_model.setCurrentIndex(select_idx)
@@ -618,7 +699,30 @@ class PresetEditorDialog(QDialog):
         self.chk_auto_mtp.setEnabled(bool(m.mtp_draft_path))
         if m.mtp_draft_path and self.chk_auto_mtp.isChecked() and not self._suppress_update:
             self.edit_mtp_path.setText(str(m.mtp_draft_path))
+        self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
+
+    def _on_ctx_or_np_changed(self) -> None:
+        self._sync_ctx_and_kvu_hints()
+        self.recompute_plan()
+
+    def _sync_ctx_and_kvu_hints(self) -> None:
+        t = self._i18n.tr
+        multi = int(self.spin_np.value()) > 1
+        self.chk_kv_unified.setEnabled(multi)
+        self.lbl_kv_unified_hint.setText(
+            t("pwiz.step3.kv_unified_hint" if multi else "pwiz.step3.kv_unified_single_hint")
+        )
+        m = self.selected_model()
+        nctx = int(m.info.context_length) if (m and m.info and m.info.context_length) else 0
+        cur_ctx = int(self.spin_ctx.value())
+        if nctx > 0 and cur_ctx > nctx:
+            native_lbl = f"{nctx // 1048576}M" if (nctx >= 1048576 and nctx % 1048576 == 0) else f"{nctx // 1024}K"
+            factor_str = f"{cur_ctx / float(nctx):g}"
+            self.lbl_ctx_yarn_hint.setText(t("pwiz.step3.yarn_notice", native=native_lbl, factor=factor_str))
+            self.lbl_ctx_yarn_hint.setVisible(True)
+        else:
+            self.lbl_ctx_yarn_hint.setVisible(False)
 
     def _on_auto_mtp_toggled(self, checked: bool) -> None:
         if self._suppress_update:
@@ -714,11 +818,13 @@ class PresetEditorDialog(QDialog):
                 else ""
             ),
             context_size=int(self.spin_ctx.value()),
-            kv_quant=str(self.combo_kv.currentData() or "q8_0"),  # type: ignore[arg-type]
+            kv_quant=str(self.combo_kv.currentData() or "k8v8"),  # type: ignore[arg-type]
             flash_attn=self.chk_fa.isChecked(),
             batch_size=int(self.spin_batch.value()),
             ubatch_size=int(self.spin_ubatch.value()),
             n_parallel=int(self.spin_np.value()),
+            kv_unified=bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
+            kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
             host=self.edit_host.text().strip() or "127.0.0.1",
             port=int(self.spin_port.value()),
         )
@@ -757,9 +863,11 @@ class PresetEditorDialog(QDialog):
             "mmproj_path": effective_mmproj_path,
             "auto_mtp": bool(self.chk_auto_mtp.isChecked()),
             "context_size": int(self.spin_ctx.value()),
-            "kv_quant": str(self.combo_kv.currentData() or "q8_0"),
+            "kv_quant": str(self.combo_kv.currentData() or "k8v8"),
             "flash_attn": bool(self.chk_fa.isChecked()),
             "n_parallel": int(self.spin_np.value()),
+            "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
+            "kv_attendance_pool": bool(self.chk_kv_pool.isChecked() and self.chk_kv_pool.isEnabled()),
             "host": self.edit_host.text().strip() or "127.0.0.1",
             "port": int(self.spin_port.value()),
         })
@@ -824,15 +932,25 @@ class PresetEditorDialog(QDialog):
             self.chk_mmproj.setChecked(norm["use_mmproj"])
             self.chk_auto_mtp.setChecked(norm["auto_mtp"])
             _set_spin(self.spin_ctx, "context_size")
-            _set_combo(self.combo_kv, "kv_quant")
+            raw_kv = str(norm["kv_quant"]).strip().lower()
+            canon_kv = normalize_kv_tier_code(raw_kv)
+            idx_kv = self.combo_kv.findData(canon_kv)
+            if idx_kv >= 0:
+                self.combo_kv.setCurrentIndex(idx_kv)
+            else:
+                self.combo_kv.addItem(raw_kv, raw_kv)
+                self.combo_kv.setCurrentIndex(self.combo_kv.count() - 1)
             self.chk_fa.setChecked(norm["flash_attn"])
             _set_spin(self.spin_np, "n_parallel")
+            self.chk_kv_unified.setChecked(bool(norm.get("kv_unified", False)))
+            self.chk_kv_pool.setChecked(bool(norm.get("kv_attendance_pool", False)))
             self.edit_host.setText(norm["host"])
             _set_spin(self.spin_port, "port")
         finally:
             self._suppress_update = False
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
+        self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
 
     def apply_quick_template(self, preset: PresetId) -> None:
@@ -899,13 +1017,30 @@ class PresetEditorDialog(QDialog):
         )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
-        spill_gib = b.estimated_host_spill_mib / 1024.0
+        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
+        spill_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
-        ram_pct = min(100, int(round((b.estimated_host_spill_mib / ram_avail) * 100.0)))
+        ram_pct = min(100, int(round((locked_mib / ram_avail) * 100.0)))
         self.bar_b_ram.setValue(ram_pct)
         self.bar_b_ram.setProperty("tone", "accent" if ram_pct > 75 else "info")
         _repolish(self.bar_b_ram)
         self.lbl_b_ram_val.setText(f"{spill_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
+
+        is_zh = self._i18n.language != "en"
+        self.chk_kv_pool.setEnabled(b.kv_pool_eligible)
+        if b.kv_pool_eligible:
+            self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
+        else:
+            reason = b.kv_pool_reason_zh if is_zh else b.kv_pool_reason_en
+            self.lbl_kv_pool_hint.setText(reason or t("pwiz.step3.kv_pool_hint"))
+
+        def _fmt_mib(v: int) -> str:
+            return f"{v / 1024.0:.2f} GiB" if v >= 1024 else f"{max(0, int(v))} MiB"
+
+        self.lbl_kv_live_vram_val.setText(_fmt_mib(b.kv_vram_mib))
+        self.lbl_kv_live_ram_val.setText(_fmt_mib(b.kv_ram_mib))
+        self.lbl_kv_live_totv_val.setText(f"{b.estimated_total_mib / 1024.0:.1f} / {b.usable_vram_mib / 1024.0:.1f} GiB")
+        self.lbl_kv_live_totr_val.setText(f"{locked_mib / 1024.0:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
 
         is_zh = self._i18n.language == "zh"
         lines: list[str] = []
@@ -1013,9 +1148,26 @@ class PresetEditorDialog(QDialog):
         self.edit_mtp_path.setPlaceholderText(t("run.mtp.path_ph"))
         self.btn_browse_mtp.setText(t("common.browse"))
         self.lbl_kv_quant.setText(t("run.kv.quant"))
+        kv_labels = {
+            "fp16": t("pwiz.step3.kv_fp16"),
+            "k8v8": t("pwiz.step3.kv_k8v8"),
+            "k8v4": t("pwiz.step3.kv_k8v4"),
+            "k4v4": t("pwiz.step3.kv_k4v4"),
+        }
+        for i in range(self.combo_kv.count()):
+            code = str(self.combo_kv.itemData(i) or "")
+            if code in kv_labels:
+                self.combo_kv.setItemText(i, kv_labels[code])
         self.chk_fa.setText(t("run.kv.fa"))
         self.lbl_ctx.setText(t("run.kv.ctx"))
         self.lbl_np.setText(t("run.kv.parallel"))
+        self.chk_kv_unified.setText(t("pwiz.step3.kv_unified_label"))
+        self.chk_kv_pool.setText(t("pwiz.step3.kv_pool_label"))
+        self.lbl_kv_live_vram_cap.setText(t("pwiz.step3.live_kv_vram"))
+        self.lbl_kv_live_ram_cap.setText(t("pwiz.step3.live_kv_ram"))
+        self.lbl_kv_live_totv_cap.setText(t("pwiz.step3.live_total_vram"))
+        self.lbl_kv_live_totr_cap.setText(t("pwiz.step3.live_total_ram"))
+        self._sync_ctx_and_kvu_hints()
         self.lbl_host.setText(t("run.server.host"))
         self.lbl_port.setText(t("run.server.port"))
 
