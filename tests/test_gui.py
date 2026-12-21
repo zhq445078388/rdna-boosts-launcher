@@ -774,14 +774,18 @@ class TestNativeGui(unittest.TestCase):
         from rdna_launcher.gui.wizard import FirstRunWizard
         from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
 
-        # Wizard Step 2 detects already-present local models and does NOT queue redundant download
+        # Wizard Step 2 detects already-present local models, hides download form, and does NOT queue download
         wiz = FirstRunWizard(I18n("zh"), existing_model_count=4, probe_toolchain=False)
         try:
             wiz._next_step()
             self.assertFalse(wiz.banner_existing_models.isHidden())
+            self.assertFalse(wiz.btn_toggle_step2_more.isHidden())
+            self.assertTrue(wiz.step2_actions_container.isHidden())
             self.assertIn("4", wiz.lbl_existing_models.text())
             self.assertFalse(wiz.chk_start_now.isChecked())
             self.assertIsNone(wiz._collect_download_spec())
+            wiz.btn_toggle_step2_more.setChecked(True)
+            self.assertFalse(wiz.step2_actions_container.isHidden())
         finally:
             wiz.close()
 

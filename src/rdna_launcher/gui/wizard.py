@@ -286,15 +286,28 @@ class FirstRunWizard(QDialog):
 
         # Green banner shown automatically when existing local models are detected
         self.banner_existing_models = QFrame()
-        self.banner_existing_models.setProperty("subcard", "true")
+        self.banner_existing_models.setProperty("banner", "true")
         bem_lay = QHBoxLayout(self.banner_existing_models)
-        bem_lay.setContentsMargins(14, 10, 14, 10)
+        bem_lay.setContentsMargins(16, 14, 16, 14)
         self.lbl_existing_models = QLabel()
         self.lbl_existing_models.setObjectName("okLabel")
         self.lbl_existing_models.setWordWrap(True)
         bem_lay.addWidget(self.lbl_existing_models, 1)
         self.banner_existing_models.setVisible(self._existing_model_count > 0)
         l2.addWidget(self.banner_existing_models)
+
+        # Collapsible toggle shown ONLY when models already exist so download UI stays hidden!
+        self.btn_toggle_step2_more = QPushButton()
+        self.btn_toggle_step2_more.setProperty("variant", "ghost")
+        self.btn_toggle_step2_more.setCheckable(True)
+        self.btn_toggle_step2_more.setChecked(False)
+        self.btn_toggle_step2_more.toggled.connect(self._sync_step2_existing_ui)
+        l2.addWidget(self.btn_toggle_step2_more, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.step2_actions_container = QWidget()
+        s2_act_lay = QVBoxLayout(self.step2_actions_container)
+        s2_act_lay.setContentsMargins(0, 0, 0, 0)
+        s2_act_lay.setSpacing(10)
 
         self.model_group = QButtonGroup(self)
 
@@ -390,7 +403,7 @@ class FirstRunWizard(QDialog):
         dpl.addLayout(r_tot)
 
         dll.addWidget(self.dl_panel)
-        l2.addWidget(self.box_dl)
+        s2_act_lay.addWidget(self.box_dl)
 
         # Option 2 (Secondary): Attach External Model Folder + Structure Guide
         self.box_ext = QFrame()
@@ -427,7 +440,8 @@ class FirstRunWizard(QDialog):
         ext_split.addLayout(ext_left, 2)
         ext_split.addWidget(self.ext_guide, 3)
         exl.addLayout(ext_split)
-        l2.addWidget(self.box_ext)
+        s2_act_lay.addWidget(self.box_ext)
+        l2.addWidget(self.step2_actions_container)
         l2.addStretch(1)
         self.stack.addWidget(p2)
 
@@ -629,20 +643,34 @@ class FirstRunWizard(QDialog):
         self.lbl_dl_total.setVisible(True)
         self.lbl_dl_total.setText(self._i18n.tr("models.dl.total_size", size=_fmt_gib(total)))
 
+    def _sync_step2_existing_ui(self) -> None:
+        """Hide download/external forms by default whenever local models already exist."""
+        t = self._i18n.tr
+        has_existing = self._existing_model_count > 0
+        self.banner_existing_models.setVisible(has_existing)
+        self.btn_toggle_step2_more.setVisible(has_existing)
+        if has_existing:
+            self.s2_desc.setText(t("wizard.step2.desc_ready"))
+            self.lbl_existing_models.setText(
+                t("wizard.step2.existing_notice", count=self._existing_model_count)
+            )
+            self.radio_download.setText(t("wizard.step2.radio_download_optional"))
+            expanded = self.btn_toggle_step2_more.isChecked()
+            self.btn_toggle_step2_more.setText(
+                t("wizard.step2.more_toggle_hide" if expanded else "wizard.step2.more_toggle_show")
+            )
+            self.step2_actions_container.setVisible(expanded)
+        else:
+            self.s2_desc.setText(t("wizard.step2.desc"))
+            self.radio_download.setText(t("wizard.step2.radio_download"))
+            self.step2_actions_container.setVisible(True)
+
     def set_existing_model_count(self, count: int) -> None:
         """Update existing local model count dynamically (e.g. when async scan finishes)."""
         self._existing_model_count = max(0, int(count))
         if not self._user_toggled_start_now:
             self.chk_start_now.setChecked(self._existing_model_count == 0)
-        t = self._i18n.tr
-        if self._existing_model_count > 0:
-            self.lbl_existing_models.setText(
-                t("wizard.step2.existing_notice", count=self._existing_model_count)
-            )
-            self.radio_download.setText(t("wizard.step2.radio_download_optional"))
-        else:
-            self.radio_download.setText(t("wizard.step2.radio_download"))
-        self.banner_existing_models.setVisible(self._existing_model_count > 0)
+        self._sync_step2_existing_ui()
 
     def apply_gpu_recommendation(self, rec: ArchRecommendation, *, preselect: bool = True) -> None:
         self._gpu_recommendation = rec
@@ -721,15 +749,7 @@ class FirstRunWizard(QDialog):
         self.btn_browse_bin.setText(t("common.browse"))
 
         self.s2_title.setText(t("wizard.step2.title"))
-        self.s2_desc.setText(t("wizard.step2.desc"))
-        if self._existing_model_count > 0:
-            self.lbl_existing_models.setText(
-                t("wizard.step2.existing_notice", count=self._existing_model_count)
-            )
-            self.radio_download.setText(t("wizard.step2.radio_download_optional"))
-        else:
-            self.radio_download.setText(t("wizard.step2.radio_download"))
-        self.banner_existing_models.setVisible(self._existing_model_count > 0)
+        self._sync_step2_existing_ui()
         self.lbl_dl_family.setText(t("models.dl.family"))
         self.btn_ed_official.setText(t("models.dl.edition.official"))
         self.btn_ed_uncensored.setText(t("models.dl.edition.uncensored"))
@@ -914,6 +934,8 @@ class FirstRunWizard(QDialog):
         self.selected_minimize_to_tray = bool(self.chk_tray.isChecked())
 
     def _collect_download_spec(self) -> dict[str, Any] | None:
+        if self._existing_model_count > 0 and not self.btn_toggle_step2_more.isChecked():
+            return None
         if not self.radio_download.isChecked() or not self.chk_start_now.isChecked():
             return None
         ed = self._current_edition
