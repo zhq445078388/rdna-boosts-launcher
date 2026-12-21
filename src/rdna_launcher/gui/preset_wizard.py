@@ -7,6 +7,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,11 @@ from ..core.presets import (
     format_preset_summary,
     normalize_preset_config,
 )
-from ..derive.budget import estimate_vram_budget, evaluate_kv_attendance_pool
+from ..derive.budget import (
+    estimate_vram_budget,
+    evaluate_kv_attendance_pool,
+    should_auto_enable_kv_pool,
+)
 from ..derive.rdna_derive import derive_launch_plan
 from ..derive.resolve import recommended_split_mode
 from ..derive.types import DerivedPlan, LaunchConfig, VramBudget
@@ -365,6 +370,7 @@ class PresetWizardDialog(QDialog):
         self._step = 0
         self._name_edited_by_user = False
         self._user_picked_split_mode = False
+        self._user_toggled_kv_pool = False
         self._suppress_sync = False
 
         self._all_models: list[ModelEntry] = list(models or [])
@@ -980,7 +986,7 @@ class PresetWizardDialog(QDialog):
 
         self.chk_kv_pool = QCheckBox()
         self.chk_kv_pool.setChecked(False)
-        self.chk_kv_pool.toggled.connect(lambda _: self._refresh_step3_live_budget())
+        self.chk_kv_pool.toggled.connect(self._on_kv_pool_toggled)
         cl.addWidget(self.chk_kv_pool)
 
         self.lbl_kv_pool_hint = QLabel()
@@ -1520,6 +1526,7 @@ class PresetWizardDialog(QDialog):
         qmap = self._family_groups.get(self._selected_family, {}).get(self._selected_edition, {})
         m = qmap.get(self._selected_quant) or (next(iter(qmap.values())) if qmap else None)
         self._selected_model = m
+        self._user_toggled_kv_pool = False
         self._update_selected_model_card()
         self._sync_model_dependent_defaults(force_name=False)
         if not self._user_picked_split_mode:
@@ -1652,9 +1659,16 @@ class PresetWizardDialog(QDialog):
             self.lbl_gpu_fallback_note.setVisible(False)
 
     def _on_gpu_selection_changed(self, _checked: bool) -> None:
+        if not self._suppress_sync:
+            self._user_toggled_kv_pool = False
         self._sync_parallel_mode_ui()
-        self._refresh_moe_notice()
+        self._refresh_step3_live_budget()
         self._update_next_enabled()
+
+    def _on_kv_pool_toggled(self, _checked: bool) -> None:
+        if not self._suppress_sync:
+            self._user_toggled_kv_pool = True
+        self._refresh_step3_live_budget()
 
     def _apply_default_split_mode(self) -> None:
         if not hasattr(self, "radio_sm_tensor"):
@@ -1771,15 +1785,40 @@ class PresetWizardDialog(QDialog):
             self.chk_kv_pool.setEnabled(False)
             self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
             return
-        budget = estimate_vram_budget(
-            cfg,
+        budget_base = estimate_vram_budget(
+            replace(cfg, kv_attendance_pool=False),
             active_devs,
             m.info,
             host_ram_available_mib=self._host_ram_available_mib,
         )
+        auto_pool, weight_pct = should_auto_enable_kv_pool(budget_base)
+        if not self._user_toggled_kv_pool:
+            desired_pool = bool(auto_pool)
+            if self.chk_kv_pool.isChecked() != desired_pool:
+                prev_sup = self._suppress_sync
+                self._suppress_sync = True
+                try:
+                    self.chk_kv_pool.setChecked(desired_pool)
+                finally:
+                    self._suppress_sync = prev_sup
+                cfg = replace(cfg, kv_attendance_pool=desired_pool)
+
+        if cfg.kv_attendance_pool:
+            budget = estimate_vram_budget(
+                cfg,
+                active_devs,
+                m.info,
+                host_ram_available_mib=self._host_ram_available_mib,
+            )
+        else:
+            budget = budget_base
+
         self.chk_kv_pool.setEnabled(budget.kv_pool_eligible)
         if budget.kv_pool_eligible:
-            self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
+            if auto_pool and self.chk_kv_pool.isChecked():
+                self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_auto_hint", pct=weight_pct))
+            else:
+                self.lbl_kv_pool_hint.setText(t("pwiz.step3.kv_pool_hint"))
         else:
             reason = budget.kv_pool_reason_zh if is_zh else budget.kv_pool_reason_en
             self.lbl_kv_pool_hint.setText(reason or t("pwiz.step3.kv_pool_hint"))

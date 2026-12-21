@@ -675,6 +675,58 @@ class TestDeriveEngine(unittest.TestCase):
         self.assertEqual(p.argv[p.argv.index("-fa") + 1], "on")
         self.assertTrue(any(n.flag == "-fa" and n.value == "on" for n in p.notes))
 
+    def test_should_auto_enable_kv_pool_weight_threshold(self) -> None:
+        from rdna_launcher.derive.budget import estimate_vram_budget, should_auto_enable_kv_pool
+
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        # On 2x 32 GiB (62 GiB usable): 19.9 / 62 = 32% < 60% -> do NOT auto-enable
+        b_dual = estimate_vram_budget(
+            LaunchConfig(model_path="q4.gguf", context_size=262144, kv_quant="k8v4", split_mode="layer"),
+            [_r9700(0), _r9700(1)],
+            q4,
+        )
+        auto_dual, pct_dual = should_auto_enable_kv_pool(b_dual)
+        self.assertFalse(auto_dual)
+        self.assertLess(pct_dual, 60)
+
+        # On 1x 32 GiB (31 GiB usable): 19.9 / 31 = 64% >= 60% -> auto-enable!
+        b_single = estimate_vram_budget(
+            LaunchConfig(model_path="q4.gguf", context_size=262144, kv_quant="k8v4", split_mode="none"),
+            [_r9700(0)],
+            q4,
+        )
+        auto_single, pct_single = should_auto_enable_kv_pool(b_single)
+        self.assertTrue(auto_single)
+        self.assertGreaterEqual(pct_single, 60)
+
+        # Tensor split on 2x GPU makes pool ineligible -> never auto-enable
+        b_tensor = estimate_vram_budget(
+            LaunchConfig(model_path="q4.gguf", context_size=262144, kv_quant="k8v4", split_mode="tensor"),
+            [_r9700(0), _r9700(1)],
+            q4,
+        )
+        auto_tensor, _ = should_auto_enable_kv_pool(b_tensor)
+        self.assertFalse(auto_tensor)
+
 
 if __name__ == "__main__":
     unittest.main()

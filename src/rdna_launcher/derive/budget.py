@@ -249,3 +249,25 @@ def estimate_vram_budget(
         kv_pool_reason_zh=kv_pool_reason_zh,
         kv_pool_reason_en=kv_pool_reason_en,
     )
+
+
+AUTO_KV_POOL_WEIGHT_RATIO = 0.60
+
+
+def should_auto_enable_kv_pool(
+    budget: VramBudget,
+    *,
+    weight_ratio_threshold: float = AUTO_KV_POOL_WEIGHT_RATIO,
+) -> tuple[bool, int]:
+    """Recommend auto-enabling `--kv-attendance-pool on` when GPU weights occupy a high VRAM share.
+
+    Returns ``(should_enable, weight_pct)`` where ``weight_pct`` is the rounded integer
+    percentage ``model_weights_mib / usable_vram_mib * 100``.
+    """
+    if budget.usable_vram_mib <= 0 or budget.model_weights_mib <= 0:
+        return False, 0
+    ratio = budget.model_weights_mib / float(budget.usable_vram_mib)
+    pct = int(round(ratio * 100.0))
+    if not budget.kv_pool_eligible:
+        return False, pct
+    return (ratio >= weight_ratio_threshold), pct

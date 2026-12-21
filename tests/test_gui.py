@@ -1531,11 +1531,17 @@ class TestNativeGui(unittest.TestCase):
                 btn_1m.click()
                 self.assertFalse(wiz.box_yarn_notice.isVisibleTo(wiz))
 
-                # Switch to Flash-Next (native 256K, 51.04 GiB GPU + 26.82 GiB PLE)
+                # Switch to Flash-Next (native 256K, 51.04 GiB GPU + 26.82 GiB PLE; 82% VRAM -> KV paging auto-checked!)
                 wiz.set_step(0)
                 wiz._family_buttons["Qwen3.8-Flash-Next"].setChecked(True)
                 self.assertFalse(wiz.radio_edition_uncensored.isEnabled())
-                # At 1M (k8v8), GPU weights (51.04) + 1M KV (~12.75) > 62 GiB usable -> notice ON
+                self.assertTrue(wiz.chk_kv_pool.isChecked())
+                # With auto-checked KV paging, 51.04 + ~0.2 GiB hot pool <= 62 GiB usable -> fits without MoE spill!
+                wiz.set_step(1)
+                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
+                # Uncheck KV paging manually -> 51.04 + 1M KV (~12.75) > 62 GiB usable -> notice ON
+                wiz.set_step(2)
+                wiz.chk_kv_pool.setChecked(False)
                 wiz.set_step(1)
                 self.assertTrue(wiz.box_moe_notice.isVisibleTo(wiz))
                 # At 256K (k8v8), GPU weights (51.04) + 256K KV (~3.19) <= 62 GiB usable -> fits!
@@ -2367,6 +2373,139 @@ class TestNativeGui(unittest.TestCase):
                 self.assertIn("-lme", ed_both.lbl_b_ram_breakdown.text())
             finally:
                 ed_both.close()
+
+    def test_preset_wizard_auto_kv_pool_on_high_weight_ratio(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        app = QApplication.instance() or QApplication([])
+        devs = [
+            HipDevice(id="ROCm0", index=0, name="Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=32768),
+            HipDevice(id="ROCm1", index=1, name="Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=32768),
+        ]
+        q4_info = GgufInfo(
+            path=Path("/models/Qwen4-35B-A3B/Qwen4-35B-A3B-Q4_K_M.gguf"),
+            architecture="qwen4exp",
+            name="Qwen4-35B-A3B",
+            quant_label="Q4_K_M",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            expert_count=256,
+            expert_used_count=8,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        flash_info = GgufInfo(
+            path=Path("/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf"),
+            architecture="qwen4exp",
+            name="Qwen3.8-Flash-Next",
+            quant_label="GSQ-RCO-IQ3_S",
+            block_count=48,
+            full_attention_interval=4,
+            kv_layer_count=12,
+            context_length=262144,
+            embedding_length=2560,
+            head_count=24,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            expert_count=512,
+            expert_used_count=10,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(48)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(4.20 * 1024 ** 3),
+            expert_bytes=int(46.84 * 1024 ** 3),
+            ple_bytes=int(26.82 * 1024 ** 3),
+            total_size_bytes=int(77.86 * 1024 ** 3),
+        )
+        m_q4 = ModelEntry(
+            model_id="m_q4",
+            display_name="Qwen4-35B-A3B",
+            family_name="Qwen4-35B-A3B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=q4_info.path,
+            directory=q4_info.path.parent,
+            shards=[q4_info.path],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=q4_info.total_size_bytes,
+            info=q4_info,
+            tags=["moe"],
+        )
+        m_flash = ModelEntry(
+            model_id="m_flash",
+            display_name="Qwen3.8-Flash-Next",
+            family_name="Qwen3.8-Flash-Next",
+            edition="official",
+            quant_label="GSQ-RCO-IQ3_S",
+            primary_path=flash_info.path,
+            directory=flash_info.path.parent,
+            shards=[flash_info.path],
+            shard_count=1,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=flash_info.total_size_bytes,
+            info=flash_info,
+            tags=["moe"],
+        )
+        i18n = I18n("zh")
+        wiz = PresetWizardDialog(
+            i18n,
+            models=[m_q4, m_flash],
+            devices=devs,
+            host_ram_available_mib=64 * 1024,
+            allow_dxgi_fallback=False,
+        )
+        try:
+            # 1) Qwen4-35B-A3B on 2x R9700 (32% VRAM) -> NOT auto-checked
+            wiz.select_model(m_q4)
+            wiz.set_step(2)
+            app.processEvents()
+            self.assertFalse(wiz.chk_kv_pool.isChecked())
+
+            # 2) Switch to 1x R9700 (64% VRAM >= 60%) -> auto-checked with auto hint!
+            wiz.set_step(1)
+            wiz._gpu_checks[1][1].setChecked(False)
+            wiz.set_step(2)
+            app.processEvents()
+            self.assertTrue(wiz.chk_kv_pool.isChecked())
+            self.assertIn("已自动勾选", wiz.lbl_kv_pool_hint.text())
+
+            # 3) Manual uncheck is respected when changing context
+            wiz.chk_kv_pool.setChecked(False)
+            wiz._ctx_buttons[262144].click()
+            app.processEvents()
+            self.assertFalse(wiz.chk_kv_pool.isChecked())
+
+            # 4) Switching back to 2x R9700 + Flash-Next IQ3_S (82% VRAM >= 60%) -> auto-checked!
+            wiz.set_step(1)
+            wiz._gpu_checks[1][1].setChecked(True)
+            wiz.select_model(m_flash)
+            wiz.set_step(2)
+            app.processEvents()
+            self.assertTrue(wiz.chk_kv_pool.isChecked())
+            self.assertIn("已自动勾选", wiz.lbl_kv_pool_hint.text())
+        finally:
+            wiz.close()
 
 
 if __name__ == "__main__":
