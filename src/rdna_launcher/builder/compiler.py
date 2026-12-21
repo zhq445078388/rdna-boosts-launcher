@@ -626,15 +626,30 @@ class RdnaBuildRunner:
             if cb not in self._log_listeners:
                 self._log_listeners.append(cb)
 
+    def remove_log_listener(self, cb: LogCallback) -> None:
+        with self._lock:
+            if cb in self._log_listeners:
+                self._log_listeners.remove(cb)
+
     def add_state_listener(self, cb: StateCallback) -> None:
         with self._lock:
             if cb not in self._state_listeners:
                 self._state_listeners.append(cb)
 
+    def remove_state_listener(self, cb: StateCallback) -> None:
+        with self._lock:
+            if cb in self._state_listeners:
+                self._state_listeners.remove(cb)
+
     def add_progress_listener(self, cb: ProgressCallback) -> None:
         with self._lock:
             if cb not in self._progress_listeners:
                 self._progress_listeners.append(cb)
+
+    def remove_progress_listener(self, cb: ProgressCallback) -> None:
+        with self._lock:
+            if cb in self._progress_listeners:
+                self._progress_listeners.remove(cb)
 
     def _emit_state(self, new_state: RunnerState) -> None:
         with self._lock:

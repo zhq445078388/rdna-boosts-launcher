@@ -1,0 +1,896 @@
+"""Main desktop window shell with sidebar navigation, top bar, tray, and orchestration."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..builder.compiler import BuildOptions, RdnaBuildRunner, generate_build_plan, package_build_output
+from ..builder.patches import (
+    list_wip_patches,
+    load_release_manifest,
+    prepare_patched_worktree,
+    sync_repositories,
+)
+from ..builder.snapshots import BuildSnapshotManager
+from ..builder.toolchain import build_clean_cmake_env, detect_toolchain
+from ..core.diagnose import diagnose_logs
+from ..core.procman import LlamaServerManager
+from ..core.settings import LauncherSettings, load_settings, save_settings
+from ..derive.types import DerivedPlan
+from ..hardware.devices import discover_hip_devices
+from ..hardware.hw_info import collect_host_info
+from ..hardware.rocm_runtime import validate_bin_dir
+from ..hardware.sensors import TelemetrySnapshot
+from ..models.library import ModelLibraryScanner
+from ..paths import LauncherPaths
+from ..version import APP_VERSION
+from .i18n import I18n
+from .icon import IconStatus, create_app_icon
+from .theme import apply_win11_titlebar_theme, get_stylesheet
+from .tray import LauncherTrayController
+from .view_builder import BuildCenterView
+from .view_diagnostics import DiagnosticsView
+from .view_models import ModelLibraryView
+from .view_run import RunConsoleView
+from .view_settings import SettingsView
+from .wizard import FirstRunWizard
+from .workers import BuildSignalBridge, GenericAsyncTask, ServerSignalBridge, TelemetryPoller
+
+
+def _repolish(widget: QWidget) -> None:
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
+class MainWindow(QMainWindow):
+    """Primary native Windows desktop window for RDNA-Boosts Launcher."""
+
+    _PAGE_META = (
+        ("nav.run", "run.title", "run.subtitle"),
+        ("nav.models", "models.title", "models.subtitle"),
+        ("nav.builder", "builder.title", "builder.subtitle"),
+        ("nav.diagnostics", "diag.title", "diag.subtitle"),
+        ("nav.settings", "settings.title", "settings.subtitle"),
+    )
+
+    def __init__(
+        self,
+        paths: LauncherPaths,
+        settings: LauncherSettings | None = None,
+        *,
+        enable_background_services: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.paths = paths
+        self.paths.ensure_dirs()
+        self.settings = settings if settings is not None else load_settings(paths.settings_file)
+        self._explicit_quit = False
+        self._server_state = "stopped"
+        self._building = False
+        self._build_preparing = False
+        self._tasks: list[GenericAsyncTask] = []
+        self._save_run_timer = QTimer(self)
+        self._save_run_timer.setSingleShot(True)
+        self._save_run_timer.setInterval(400)
+        self._save_run_timer.timeout.connect(self._persist_run_config_now)
+
+        self.i18n = I18n(self.settings.language, self)
+        self.snapshots_mgr = BuildSnapshotManager(self.paths, self.settings)
+        self.server_mgr = LlamaServerManager()
+        self.build_runner = RdnaBuildRunner()
+        self.scanner = ModelLibraryScanner()
+
+        self.server_bridge = ServerSignalBridge(self)
+        self.server_bridge.attach(self.server_mgr)
+        self.build_bridge = BuildSignalBridge(self)
+        self.build_bridge.attach(self.build_runner)
+
+        self.telemetry_poller = TelemetryPoller(interval_ms=2000, parent=self)
+        self.telemetry_poller.snapshot_ready.connect(self._on_telemetry)
+
+        self.setWindowIcon(create_app_icon("idle"))
+        self.resize(1440, 900)
+        self.setMinimumSize(1100, 720)
+
+        self._build_ui()
+        self._build_tray()
+        self._connect_signals()
+
+        self.apply_theme(self.settings.theme)
+        self.retranslate()
+        self.set_page(0)
+        self._sync_snapshots_ui()
+        self.view_models.set_roots(self.settings.model_roots)
+        self.view_settings.load_settings(self.settings)
+        if isinstance(self.settings.last_run_config, dict):
+            self.view_run.apply_run_config(self.settings.last_run_config.get("run"))
+
+        if enable_background_services:
+            self.telemetry_poller.start()
+            QTimer.singleShot(120, self._initial_async_load)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("centralRoot")
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Sidebar
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(236)
+        sb = QVBoxLayout(self.sidebar)
+        sb.setContentsMargins(14, 18, 14, 14)
+        sb.setSpacing(6)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(create_app_icon("idle").pixmap(34, 34))
+        brand_row.addWidget(logo)
+        bt = QVBoxLayout()
+        bt.setSpacing(0)
+        self.lbl_brand_title = QLabel("RDNA-Boosts")
+        self.lbl_brand_title.setObjectName("brandTitle")
+        self.lbl_brand_sub = QLabel()
+        self.lbl_brand_sub.setObjectName("brandSubtitle")
+        bt.addWidget(self.lbl_brand_title)
+        bt.addWidget(self.lbl_brand_sub)
+        brand_row.addLayout(bt, 1)
+        sb.addLayout(brand_row)
+        sb.addSpacing(14)
+
+        self.nav_buttons: list[QPushButton] = []
+        for idx, (_nav_k, _t_k, _s_k) in enumerate(self._PAGE_META):
+            btn = QPushButton()
+            btn.setObjectName("navButton")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, i=idx: self.set_page(i))
+            self.nav_buttons.append(btn)
+            sb.addWidget(btn)
+
+        sb.addStretch(1)
+        self.lbl_version = QLabel(f"v{APP_VERSION} · PySide6 Native")
+        self.lbl_version.setObjectName("brandSubtitle")
+        sb.addWidget(self.lbl_version)
+        root.addWidget(self.sidebar)
+
+        # Main right column
+        right_col = QVBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(0)
+        root.addLayout(right_col, 1)
+
+        # Top Bar
+        self.top_bar = QFrame()
+        self.top_bar.setObjectName("topBar")
+        self.top_bar.setFixedHeight(66)
+        tb = QHBoxLayout(self.top_bar)
+        tb.setContentsMargins(20, 10, 20, 10)
+        tb.setSpacing(12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.lbl_page_title = QLabel()
+        self.lbl_page_title.setObjectName("pageTitle")
+        self.lbl_page_sub = QLabel()
+        self.lbl_page_sub.setObjectName("pageSubtitle")
+        self.lbl_page_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_page_sub.setMinimumWidth(0)
+        title_col.addWidget(self.lbl_page_title)
+        title_col.addWidget(self.lbl_page_sub)
+        tb.addLayout(title_col, 1)
+
+        # Compact mini-bars for Dedicated/Shared VRAM
+        mini_box = QVBoxLayout()
+        mini_box.setSpacing(3)
+        self.lbl_mini_gpu = QLabel("VRAM --")
+        self.lbl_mini_gpu.setObjectName("brandSubtitle")
+        bars_row = QHBoxLayout()
+        bars_row.setSpacing(4)
+        self.mini_bar_ded = QProgressBar()
+        self.mini_bar_ded.setRange(0, 100)
+        self.mini_bar_ded.setFixedSize(72, 10)
+        self.mini_bar_ded.setTextVisible(False)
+        self.mini_bar_ded.setProperty("mini", "true")
+        self.mini_bar_ded.setProperty("tone", "ok")
+        self.mini_bar_shared = QProgressBar()
+        self.mini_bar_shared.setRange(0, 100)
+        self.mini_bar_shared.setFixedSize(54, 10)
+        self.mini_bar_shared.setTextVisible(False)
+        self.mini_bar_shared.setProperty("mini", "true")
+        self.mini_bar_shared.setProperty("tone", "info")
+        bars_row.addWidget(self.mini_bar_ded)
+        bars_row.addWidget(self.mini_bar_shared)
+        mini_box.addWidget(self.lbl_mini_gpu)
+        mini_box.addLayout(bars_row)
+        tb.addLayout(mini_box)
+
+        self.badge_build = QLabel()
+        self.badge_build.setProperty("pill", "true")
+        tb.addWidget(self.badge_build)
+
+        self.badge_server = QLabel()
+        self.badge_server.setProperty("pill", "true")
+        tb.addWidget(self.badge_server)
+
+        self.btn_lang = QPushButton()
+        self.btn_lang.setMinimumWidth(52)
+        self.btn_lang.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.btn_lang.clicked.connect(self.toggle_language)
+        tb.addWidget(self.btn_lang)
+
+        self.btn_theme = QPushButton()
+        self.btn_theme.setMinimumWidth(68)
+        self.btn_theme.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        tb.addWidget(self.btn_theme)
+        right_col.addWidget(self.top_bar)
+
+        # Page Stack
+        content_wrap = QWidget()
+        cw = QVBoxLayout(content_wrap)
+        cw.setContentsMargins(18, 14, 18, 14)
+        self.stack = QStackedWidget()
+        cw.addWidget(self.stack, 1)
+        right_col.addWidget(content_wrap, 1)
+
+        self.view_run = RunConsoleView(
+            self.i18n,
+            default_heatmap_dir=str(self.paths.heatmaps_dir),
+        )
+        self.view_models = ModelLibraryView(self.i18n)
+        self.view_builder = BuildCenterView(self.i18n)
+        self.view_diagnostics = DiagnosticsView(self.i18n)
+        self.view_settings = SettingsView(self.i18n, self.paths.data_dir)
+
+        for v in (
+            self.view_run,
+            self.view_models,
+            self.view_builder,
+            self.view_diagnostics,
+            self.view_settings,
+        ):
+            self.stack.addWidget(v)
+
+    def _build_tray(self) -> None:
+        self.tray_controller = LauncherTrayController(
+            self.i18n,
+            self.paths.logs_dir,
+            on_toggle_window=self.toggle_visibility,
+            on_start_server=self._tray_start_server,
+            on_stop_server=self.stop_server,
+            on_copy_api_url=lambda: self.copy_api_url(self.view_run.api_url()),
+            on_quit=self.quit_application,
+            is_window_visible=lambda: self.isVisible() and not self.isMinimized(),
+            parent=self,
+        )
+
+    def _connect_signals(self) -> None:
+        self.i18n.language_changed.connect(lambda _: self.retranslate())
+
+        self.server_bridge.log_line.connect(self.view_run.append_log)
+        self.server_bridge.state_changed.connect(self._on_server_state_changed)
+
+        self.build_bridge.log_line.connect(self.view_builder.append_build_log)
+        self.build_bridge.state_changed.connect(self._on_build_state_changed)
+        self.build_bridge.progress.connect(self.view_builder.set_build_progress)
+
+        self.view_run.start_requested.connect(self.start_server)
+        self.view_run.stop_requested.connect(self.stop_server)
+        self.view_run.refresh_devices_requested.connect(self.refresh_hip_devices)
+        self.view_run.diagnose_requested.connect(self._diagnose_text_and_jump)
+        self.view_run.copy_api_requested.connect(self.copy_api_url)
+        self.view_run.run_config_changed.connect(self._schedule_save_run_config)
+
+        self.view_models.roots_changed.connect(self._on_model_roots_changed)
+        self.view_models.rescan_requested.connect(self.rescan_models)
+        self.view_models.load_model_requested.connect(self._load_model_into_run)
+
+        self.view_builder.recheck_toolchain_requested.connect(self.refresh_toolchain)
+        self.view_builder.sync_repos_requested.connect(self.sync_upstream_repos)
+        self.view_builder.start_build_requested.connect(self.start_self_build)
+        self.view_builder.cancel_build_requested.connect(self.build_runner.cancel)
+        self.view_builder.import_bin_requested.connect(self.import_local_bin)
+        self.view_builder.activate_snapshot_requested.connect(self.activate_snapshot)
+        self.view_builder.delete_snapshot_requested.connect(self.delete_snapshot)
+
+        self.view_diagnostics.run_diagnostics_requested.connect(self.run_diagnostics)
+        self.view_diagnostics.sweep_strays_requested.connect(self.sweep_stray_servers)
+
+        self.view_settings.settings_changed.connect(self._on_settings_edited)
+        self.view_settings.reopen_wizard_requested.connect(self.open_setup_wizard)
+
+    def _run_async(self, fn: Any, on_ok: Any = None, on_err: Any = None) -> GenericAsyncTask:
+        task = GenericAsyncTask(fn, parent=self)
+        self._tasks.append(task)
+
+        def _cleanup() -> None:
+            if task in self._tasks:
+                self._tasks.remove(task)
+
+        if on_ok is not None:
+            task.succeeded.connect(on_ok)
+        if on_err is not None:
+            task.failed.connect(on_err)
+        task.finished.connect(_cleanup)
+        task.finished.connect(task.deleteLater)
+        task.start()
+        return task
+
+    def _initial_async_load(self) -> None:
+        self.refresh_host_info()
+        self.refresh_toolchain()
+        self.rescan_models()
+        self._refresh_manifest_and_patches()
+        self.refresh_hip_devices()
+        self._refresh_runtime_validation()
+
+    def set_page(self, index: int) -> None:
+        idx = max(0, min(self.stack.count() - 1, int(index)))
+        self.stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setProperty("active", "true" if i == idx else "false")
+            _repolish(btn)
+        self._update_page_header()
+
+    def _update_page_header(self) -> None:
+        idx = self.stack.currentIndex()
+        if 0 <= idx < len(self._PAGE_META):
+            _nav_k, title_k, sub_k = self._PAGE_META[idx]
+            self.lbl_page_title.setText(self.i18n.tr(title_k))
+            self.lbl_page_sub.setText(self.i18n.tr(sub_k))
+
+    def apply_theme(self, theme: str) -> None:
+        norm = "light" if str(theme).lower() == "light" else "dark"
+        self.settings.theme = norm
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(get_stylesheet(norm))
+        self.setStyleSheet(get_stylesheet(norm))
+        apply_win11_titlebar_theme(self, dark=(norm != "light"))
+        self.btn_theme.setText(
+            self.i18n.tr("top.theme_to_light" if norm == "dark" else "top.theme_to_dark")
+        )
+
+    def toggle_theme(self) -> None:
+        next_theme = "light" if self.settings.theme != "light" else "dark"
+        self.apply_theme(next_theme)
+        self._save_settings()
+        self.view_settings.load_settings(self.settings)
+
+    def toggle_language(self) -> None:
+        next_lang = "en" if self.i18n.language == "zh" else "zh"
+        self.settings.language = next_lang
+        self.i18n.set_language(next_lang)
+        self._save_settings()
+        self.view_settings.load_settings(self.settings)
+
+    def _schedule_save_run_config(self, _cfg: object = None) -> None:
+        self._save_run_timer.start()
+
+    def _persist_run_config_now(self) -> None:
+        if not isinstance(self.settings.last_run_config, dict):
+            self.settings.last_run_config = {}
+        self.settings.last_run_config["run"] = self.view_run.export_run_config()
+        self._save_settings()
+
+    def _save_settings(self) -> None:
+        try:
+            save_settings(self.paths.settings_file, self.settings)
+        except OSError:
+            pass
+
+    def retranslate(self) -> None:
+        t = self.i18n.tr
+        self.setWindowTitle(f"{t('app.title')} v{APP_VERSION}")
+        self.lbl_brand_sub.setText(t("app.subtitle"))
+        for btn, (nav_k, _tk, _sk) in zip(self.nav_buttons, self._PAGE_META):
+            btn.setText(t(nav_k))
+        self.btn_lang.setText(t("top.lang_toggle"))
+        self.btn_theme.setText(
+            t("top.theme_to_light" if self.settings.theme != "light" else "top.theme_to_dark")
+        )
+        self._update_page_header()
+        self._sync_build_badge()
+        self._update_server_badge()
+
+    def _sync_build_badge(self) -> None:
+        active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+        if active is None:
+            self.badge_build.setText(self.i18n.tr("top.build_none"))
+            self.badge_build.setProperty("pill", "warn")
+            self.view_run.set_executable_state("llama-server.exe", False)
+        else:
+            label = active.label or active.id
+            self.badge_build.setText(self.i18n.tr("top.build_label", label=label))
+            self.badge_build.setProperty("pill", "ok" if active.runtime_ok else "warn")
+            exe = str(Path(active.bin_dir) / "llama-server.exe")
+            self.view_run.set_executable_state(exe, True)
+        _repolish(self.badge_build)
+
+    def _sync_snapshots_ui(self) -> None:
+        snaps = self.snapshots_mgr.list_snapshots()
+        self.view_builder.set_snapshots(snaps, self.settings.active_build_id)
+        self._sync_build_badge()
+
+    def _tray_status(self) -> IconStatus:
+        if self._building:
+            return "building"
+        if self._server_state in {"running", "starting"}:
+            return "running"
+        if self._server_state == "crashed":
+            return "error"
+        return "idle"
+
+    def _update_server_badge(self) -> None:
+        key = f"top.server.{self._server_state}"
+        self.badge_server.setText(self.i18n.tr(key))
+        tone = (
+            "ok"
+            if self._server_state == "running"
+            else ("warn" if self._server_state in {"starting", "stopping"} else ("error" if self._server_state == "crashed" else "true"))
+        )
+        self.badge_server.setProperty("pill", tone)
+        _repolish(self.badge_server)
+        st = self._tray_status()
+        self.setWindowIcon(create_app_icon(st))
+        self.tray_controller.set_status(st, self.view_run.endpoint)
+
+    def _on_server_state_changed(self, state: str) -> None:
+        self._server_state = state
+        self.view_run.set_server_state(state)
+        self._update_server_badge()
+        st = self.server_mgr.status()
+        self.telemetry_poller.set_target_pid(st.pid if state == "running" else None)
+
+    def _on_build_state_changed(self, state: str) -> None:
+        self._building = state == "running"
+        self.view_builder.set_build_state(state)
+        self._update_server_badge()
+
+    def _on_telemetry(self, snap: TelemetrySnapshot) -> None:
+        self.view_diagnostics.update_telemetry(snap)
+        if snap.host_memory and snap.host_memory.available_bytes > 0:
+            self.view_run.set_host_ram_available_mib(snap.host_memory.available_bytes // (1024 * 1024))
+        if snap.adapters:
+            ded_used = sum(a.used_bytes for a in snap.adapters)
+            ded_total = max(1, sum(a.total_bytes for a in snap.adapters))
+            sh_used = sum(a.shared_used_bytes for a in snap.adapters)
+            sh_lim = max(1, sum(a.shared_limit_bytes for a in snap.adapters))
+            self.mini_bar_ded.setValue(min(100, int(round(ded_used * 100.0 / ded_total))))
+            self.mini_bar_shared.setValue(min(100, int(round(sh_used * 100.0 / sh_lim))))
+            self.lbl_mini_gpu.setText(
+                f"VRAM {ded_used / (1024**3):.1f}/{ded_total / (1024**3):.0f}G · Sh {sh_used / (1024**3):.1f}G"
+            )
+
+    def refresh_host_info(self) -> None:
+        self._run_async(
+            lambda: collect_host_info(probe_paths=[self.paths.data_dir, self.paths.repo_root]),
+            on_ok=self.view_diagnostics.set_host_info,
+        )
+
+    def refresh_toolchain(self) -> None:
+        preferred = ""
+        if isinstance(self.settings.last_run_config, dict):
+            preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
+        self._run_async(
+            lambda: detect_toolchain(preferred_rocm_python=preferred or None),
+            on_ok=self.view_builder.set_toolchain,
+        )
+
+    def _refresh_manifest_and_patches(self) -> None:
+        rdna_repo = self.paths.repos_dir / "llama-cpp-rdna-boosts"
+        if not rdna_repo.is_dir():
+            self.view_builder.set_manifest(None)
+            return
+
+        def _load() -> tuple[Any, list[Path]]:
+            return load_release_manifest(rdna_repo), list_wip_patches(rdna_repo)
+
+        self._run_async(
+            _load,
+            on_ok=lambda res: (self.view_builder.set_manifest(res[0]), self.view_builder.set_wip_patches(res[1])),
+            on_err=lambda _err: self.view_builder.set_manifest(None),
+        )
+
+    def _refresh_runtime_validation(self) -> None:
+        active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+        if active is None:
+            self.view_diagnostics.set_runtime_report(None)
+            return
+        self._run_async(
+            lambda: validate_bin_dir(Path(active.bin_dir), expected_sha256=active.rocm_dll_sha256 or None),
+            on_ok=self.view_diagnostics.set_runtime_report,
+        )
+
+    def refresh_hip_devices(self) -> None:
+        active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+        if active is None:
+            return
+        exe = Path(active.bin_dir) / "llama-server.exe"
+        if not exe.is_file():
+            return
+        self._run_async(
+            lambda: discover_hip_devices(exe),
+            on_ok=self.view_run.set_devices,
+        )
+
+    def rescan_models(self) -> None:
+        roots = list(self.settings.model_roots)
+        if not roots:
+            self.view_models.set_models([])
+            self.view_run.set_models([])
+            return
+        self._run_async(
+            lambda: self.scanner.scan(roots),
+            on_ok=lambda entries: (self.view_models.set_models(entries), self.view_run.set_models(entries)),
+        )
+
+    def _on_model_roots_changed(self, roots: list[str]) -> None:
+        self.settings.model_roots = list(roots)
+        self._save_settings()
+        self.rescan_models()
+
+    def _load_model_into_run(self, primary_path: str) -> None:
+        self.view_run.select_model_by_path(primary_path)
+        self.set_page(0)
+
+    def _tray_start_server(self) -> None:
+        if self.view_run.current_plan is not None:
+            self.start_server(self.view_run.current_plan)
+
+    def start_server(self, plan: DerivedPlan) -> None:
+        self._persist_run_config_now()
+        active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+        if active is None:
+            QMessageBox.warning(self, self.i18n.tr("app.title"), self.i18n.tr("run.action.no_build"))
+            self.set_page(2)
+            return
+        exe = Path(active.bin_dir) / "llama-server.exe"
+        if not exe.is_file():
+            QMessageBox.warning(self, self.i18n.tr("app.title"), f"Missing executable: {exe}")
+            return
+        argv = [str(exe)] + list(plan.argv[1:])
+        try:
+            self.server_mgr.start(argv, env=plan.env, cwd=active.bin_dir)
+        except Exception as exc:
+            QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+
+    def stop_server(self) -> None:
+        self._run_async(lambda: self.server_mgr.stop(timeout=8.0))
+
+    def copy_api_url(self, url: str) -> None:
+        QApplication.clipboard().setText(url)
+
+    def sync_upstream_repos(self) -> None:
+        proxy = self.settings.effective_proxy()
+        self.view_builder.append_build_log("[sync] Syncing upstream repositories...")
+
+        def _do() -> Any:
+            return sync_repositories(
+                self.paths.repos_dir,
+                proxy_url=proxy,
+                log_cb=self.build_bridge.log_line.emit,
+            )
+
+        self._run_async(
+            _do,
+            on_ok=lambda _res: (
+                self.view_builder.append_build_log("[sync] Repositories synced successfully."),
+                self._refresh_manifest_and_patches(),
+            ),
+            on_err=lambda err: self.view_builder.append_build_log(f"[sync] ERROR: {err}"),
+        )
+
+    def start_self_build(self, options: BuildOptions, extra_patches: list[str]) -> None:
+        if self._building or self._build_preparing:
+            return
+        self._build_preparing = True
+        self.view_builder.set_build_state("preparing")
+
+        preferred = ""
+        if isinstance(self.settings.last_run_config, dict):
+            preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
+        llama_repo = self.paths.repos_dir / "llama.cpp"
+        rdna_repo = self.paths.repos_dir / "llama-cpp-rdna-boosts"
+        worktree = self.paths.builds_dir / "_worktree"
+        build_root = self.paths.builds_dir / "_cmake"
+
+        self.view_builder.append_build_log("[build] Probing toolchain and preparing patched worktree...")
+
+        def _prepare_and_start() -> dict[str, Any]:
+            tc = detect_toolchain(preferred_rocm_python=preferred or None)
+            if not tc.ready:
+                raise RuntimeError("Toolchain incomplete. Install missing components shown above.")
+            if not llama_repo.is_dir() or not rdna_repo.is_dir():
+                raise RuntimeError("Upstream repos not synced yet. Click 'Sync Upstream Repos' first.")
+            manifest = load_release_manifest(rdna_repo)
+            prep = prepare_patched_worktree(
+                llama_repo,
+                rdna_repo,
+                worktree,
+                mode="blocks",
+                extra_patches=[Path(p) for p in extra_patches if p],
+                log_cb=self.build_bridge.log_line.emit,
+            )
+            plan = generate_build_plan(worktree, build_root, tc, options)
+            env = build_clean_cmake_env(tc)
+            log_path = self.paths.logs_dir / "build.log"
+            safe_rel = re.sub(r"[^A-Za-z0-9._-]+", "-", str(manifest.release or "dev")).strip("-") or "dev"
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            snapshot_id = f"build-{safe_rel}-{stamp}"
+            dest_bin = self.paths.builds_dir / snapshot_id / "bin"
+            return {
+                "tc": tc,
+                "manifest": manifest,
+                "prep": prep,
+                "plan": plan,
+                "env": env,
+                "log_path": log_path,
+                "snapshot_id": snapshot_id,
+                "dest_bin": dest_bin,
+            }
+
+        def _on_prepare_err(err: str) -> None:
+            self._build_preparing = False
+            self.view_builder.set_build_state("failed")
+            self.view_builder.append_build_log(f"[build] ERROR: {err}")
+
+        def _on_ready(ctx: dict[str, Any]) -> None:
+            plan = ctx["plan"]
+            steps = plan["steps"]
+            snapshot_id = ctx["snapshot_id"]
+            dest_bin = ctx["dest_bin"]
+            try:
+                self.build_runner.start_async(steps, env=ctx["env"], log_path=ctx["log_path"], cwd=worktree)
+            except Exception as exc:
+                _on_prepare_err(str(exc))
+                return
+            self._build_preparing = False
+            self.view_builder.append_build_log(
+                f"[build] Started {len(steps)} CMake step(s) ({plan['shape']}) -> {snapshot_id}."
+            )
+
+            def _watch_finish() -> Any:
+                self.build_runner.wait()
+                res = self.build_runner.last_result
+                if not res or res.state != "succeeded":
+                    return None
+                package_build_output(
+                    plan["primary_bin_dir"],
+                    dest_bin,
+                    ctx["tc"],
+                    extra_bin_dirs=plan.get("extra_bin_dirs"),
+                    arch_bin_dirs=plan.get("arch_bin_dirs"),
+                    collective_bin_dir=plan.get("collective_bin_dir"),
+                )
+                return self.snapshots_mgr.register_self_build(
+                    dest_bin,
+                    snapshot_id=snapshot_id,
+                    label=f"{ctx['manifest'].release} ({','.join(options.gpu_targets)})",
+                    release_tag=ctx["manifest"].release,
+                    base_commit=ctx["manifest"].base,
+                    gpu_targets=options.gpu_targets,
+                    shape=plan["shape"],
+                    cmake_flags=options.to_cmake_flags_dict(),
+                    applied_patches=list(ctx["prep"].get("applied_patches", [])),
+                )
+
+            def _on_finish_ok(snap: Any) -> None:
+                if snap is None:
+                    return
+                self.snapshots_mgr.set_active(snap.id, self.settings)
+                self._sync_snapshots_ui()
+                self._refresh_runtime_validation()
+                self.refresh_hip_devices()
+                self.view_builder.append_build_log(f"[build] Packaged & activated snapshot: {snap.id}")
+
+            def _on_finish_err(err: str) -> None:
+                self.view_builder.append_build_log(f"[build] Packaging/register ERROR: {err}")
+                self._sync_snapshots_ui()
+
+            self._run_async(_watch_finish, on_ok=_on_finish_ok, on_err=_on_finish_err)
+
+        self._run_async(
+            _prepare_and_start,
+            on_ok=_on_ready,
+            on_err=_on_prepare_err,
+        )
+
+    def import_local_bin(self, bin_dir: str) -> None:
+        p = Path(bin_dir)
+        try:
+            snap = self.snapshots_mgr.import_local_bin(p, label=p.name or "imported-bin")
+            self.snapshots_mgr.set_active(snap.id, self.settings)
+            self._sync_snapshots_ui()
+            self._refresh_runtime_validation()
+            self.refresh_hip_devices()
+        except Exception as exc:
+            QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+
+    def activate_snapshot(self, snapshot_id: str) -> None:
+        try:
+            self.snapshots_mgr.set_active(snapshot_id, self.settings)
+            self._sync_snapshots_ui()
+            self._refresh_runtime_validation()
+            self.refresh_hip_devices()
+        except Exception as exc:
+            QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+
+    def delete_snapshot(self, snapshot_id: str, delete_files: bool) -> None:
+        try:
+            self.snapshots_mgr.delete_snapshot(snapshot_id, delete_files=delete_files, settings=self.settings)
+            self._sync_snapshots_ui()
+            self._refresh_runtime_validation()
+        except Exception as exc:
+            QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+
+    def _diagnose_text_and_jump(self, text: str) -> None:
+        items = diagnose_logs(text)
+        self.view_diagnostics.set_diagnosis_items(items)
+        self.set_page(3)
+
+    def run_diagnostics(self) -> None:
+        logs = self.server_mgr.get_logs()
+        if not logs:
+            logs = self.view_run.txt_logs.toPlainText().splitlines()
+        active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+        bin_dir_str = str(active.bin_dir) if active is not None else ""
+
+        def _collect() -> Any:
+            rt_issues = None
+            if bin_dir_str:
+                rt = validate_bin_dir(Path(bin_dir_str), compute_hashes=False)
+                if not rt.ok:
+                    rt_issues = rt.to_dict()
+            strays = self.server_mgr.find_stray_servers()
+            stray_pids = [int(d["pid"]) for d in strays if isinstance(d, dict) and d.get("pid")]
+            return diagnose_logs(logs, runtime_issues=rt_issues, stray_pids=stray_pids or None)
+
+        self._run_async(_collect, on_ok=self.view_diagnostics.set_diagnosis_items)
+
+    def sweep_stray_servers(self) -> None:
+        def _do() -> tuple[int, int]:
+            strays = self.server_mgr.find_stray_servers()
+            if not strays:
+                return 0, 0
+            killed = self.server_mgr.terminate_strays()
+            return killed, len(strays)
+
+        def _done(res: tuple[int, int]) -> None:
+            killed, total = res
+            if total == 0:
+                self.view_diagnostics.set_sweep_status(self.i18n.tr("diag.sweep_none"))
+            else:
+                self.view_diagnostics.set_sweep_status(
+                    self.i18n.tr("diag.sweep_done", killed=killed, total=total)
+                )
+
+        self._run_async(_do, on_ok=_done)
+
+    def _on_settings_edited(self, payload: dict[str, Any]) -> None:
+        if "theme" in payload:
+            new_theme = "light" if str(payload["theme"]).lower() == "light" else "dark"
+            if new_theme != self.settings.theme:
+                self.apply_theme(new_theme)
+        if "language" in payload:
+            lang = "en" if str(payload["language"]).lower() == "en" else "zh"
+            if lang != self.settings.language or lang != self.i18n.language:
+                self.settings.language = lang
+                self.i18n.set_language(lang)
+        if "minimize_to_tray" in payload:
+            self.settings.minimize_to_tray = bool(payload["minimize_to_tray"])
+        if "start_minimized" in payload:
+            self.settings.start_minimized = bool(payload["start_minimized"])
+        if "proxy_enabled" in payload:
+            self.settings.proxy_enabled = bool(payload["proxy_enabled"])
+        if "proxy_url" in payload:
+            self.settings.proxy_url = str(payload["proxy_url"])
+        if "preferred_rocm_python" in payload:
+            if not isinstance(self.settings.last_run_config, dict):
+                self.settings.last_run_config = {}
+            self.settings.last_run_config["preferred_rocm_python"] = str(payload["preferred_rocm_python"])
+        self._save_settings()
+
+    def open_setup_wizard(self) -> None:
+        dlg = FirstRunWizard(
+            self.i18n,
+            initial_model_roots=self.settings.model_roots,
+            initial_language=self.i18n.language,
+            initial_theme=self.settings.theme,
+            initial_minimize_to_tray=self.settings.minimize_to_tray,
+            parent=self,
+        )
+        if dlg.exec() == FirstRunWizard.DialogCode.Accepted:
+            self.settings.language = dlg.selected_language
+            self.settings.theme = dlg.selected_theme
+            self.settings.minimize_to_tray = dlg.selected_minimize_to_tray
+            self.settings.model_roots = list(dlg.selected_model_roots)
+            self.i18n.set_language(dlg.selected_language)
+            self.apply_theme(dlg.selected_theme)
+            self._save_settings()
+            self.view_models.set_roots(self.settings.model_roots)
+            self.view_settings.load_settings(self.settings)
+            if dlg.selected_bin_dir:
+                self.import_local_bin(dlg.selected_bin_dir)
+            self.rescan_models()
+
+    def toggle_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        self.tray_controller.refresh_texts()
+
+    def quit_application(self) -> None:
+        self._explicit_quit = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if (
+            not self._explicit_quit
+            and self.settings.minimize_to_tray
+            and self.tray_controller.tray.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            self.tray_controller.refresh_texts()
+            self.tray_controller.notify_minimized_once()
+            return
+
+        # Graceful shutdown of background workers, processes, signal bridges, and tray icon
+        self._save_run_timer.stop()
+        try:
+            self._persist_run_config_now()
+        except Exception:
+            pass
+        self.telemetry_poller.stop()
+        self.server_bridge.detach(self.server_mgr)
+        self.build_bridge.detach(self.build_runner)
+        try:
+            self.build_runner.cancel()
+        except Exception:
+            pass
+        try:
+            self.server_mgr.close()
+        except Exception:
+            pass
+        for task in list(self._tasks):
+            try:
+                task.blockSignals(True)
+            except Exception:
+                pass
+            if task.isRunning():
+                task.wait(2000)
+        self._tasks.clear()
+        self.tray_controller.hide()
+        event.accept()
+        if self._explicit_quit:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
