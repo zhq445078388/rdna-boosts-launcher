@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .builder.toolchain import detect_toolchain
 from .core.procman import LlamaServerManager
 from .core.settings import LauncherSettings, load_settings, save_settings
 from .derive.rdna_derive import derive_launch_plan
@@ -162,6 +163,20 @@ def run_selftest(paths: LauncherPaths) -> tuple[bool, dict[str, Any]]:
 def _print_info(paths: LauncherPaths) -> int:
     settings = load_settings(paths.settings_file)
     host = collect_host_info(probe_paths=[paths.data_dir, paths.repo_root])
+    try:
+        tc = detect_toolchain()
+        toolchain_summary: dict[str, Any] = {
+            "ready": tc.ready,
+            "rocm_python": tc.rocm_python,
+            "cmake": tc.cmake,
+            "ninja": tc.ninja,
+            "git": tc.git,
+            "mt_exe": tc.mt_exe,
+            "rc_exe": tc.rc_exe,
+            "missing_items": [item.name for item in tc.items if item.status == "missing"],
+        }
+    except Exception as exc:
+        toolchain_summary = {"ready": False, "error": str(exc)}
     payload = {
         "app": APP_NAME,
         "app_id": APP_ID,
@@ -169,8 +184,15 @@ def _print_info(paths: LauncherPaths) -> int:
         "paths": paths.to_dict(),
         "settings": settings.to_dict(),
         "host": host.to_dict(),
+        "toolchain": toolchain_summary,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _check_toolchain() -> int:
+    report = detect_toolchain()
+    print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     return 0
 
 
@@ -191,7 +213,7 @@ def _try_launch_gui(paths: LauncherPaths) -> int:
     except ImportError as exc:
         print(
             f"[{APP_NAME} v{APP_VERSION}] Native GUI module is not installed yet ({exc}). "
-            "Use --selftest, --info, or --stop-server in Phase 1 core mode."
+            "Use --selftest, --info, --check-toolchain, or --stop-server in core mode."
         )
         return 0
     return int(run_gui(paths) or 0)
@@ -205,6 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=str, default=None, help="Override mutable data directory.")
     parser.add_argument("--selftest", action="store_true", help="Run pure-CPU self-checks and exit.")
     parser.add_argument("--info", action="store_true", help="Print resolved paths, settings, and host info as JSON.")
+    parser.add_argument("--check-toolchain", action="store_true", help="Probe Windows ROCm/HIP build toolchain and print JSON.")
     parser.add_argument("--stop-server", action="store_true", help="Stop any stray llama-server.exe processes.")
     parser.add_argument("--cli", action="store_true", help="Force CLI mode without launching GUI.")
     parser.add_argument("--console", action="store_true", help="Keep console attached when invoked via start.bat.")
@@ -223,6 +246,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.info:
         return _print_info(paths)
+
+    if args.check_toolchain:
+        return _check_toolchain()
 
     if args.stop_server:
         return _stop_server()

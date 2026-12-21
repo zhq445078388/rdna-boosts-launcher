@@ -1,0 +1,68 @@
+"""Windows ROCm/HIP toolchain checks, patch pipeline, self-build runner, and snapshots."""
+
+from .compiler import (
+    DEFAULT_BUILD_TARGETS,
+    DEFAULT_FA_QUANTS,
+    SUPPORTED_GPU_ARCHS,
+    BuildOptions,
+    BuildRunResult,
+    RdnaBuildRunner,
+    generate_build_plan,
+    generate_cmake_build_cmd,
+    generate_cmake_configure_cmd,
+    package_build_output,
+    resolve_build_shape,
+)
+from .patches import (
+    DEFAULT_LLAMA_REPO_URL,
+    DEFAULT_RDNA_BOOSTS_REPO_URL,
+    PatchApplyError,
+    PatchError,
+    PatchVerificationError,
+    ReleaseManifest,
+    list_wip_patches,
+    load_release_manifest,
+    ordered_default_patches,
+    prepare_patched_worktree,
+    sync_repositories,
+    verify_patch_sha256,
+)
+from .snapshots import BuildSnapshot, BuildSnapshotManager
+from .toolchain import (
+    ToolchainReport,
+    ToolStatus,
+    build_clean_cmake_env,
+    detect_toolchain,
+)
+
+__all__ = [
+    "BuildOptions",
+    "BuildRunResult",
+    "BuildSnapshot",
+    "BuildSnapshotManager",
+    "DEFAULT_BUILD_TARGETS",
+    "DEFAULT_FA_QUANTS",
+    "DEFAULT_LLAMA_REPO_URL",
+    "DEFAULT_RDNA_BOOSTS_REPO_URL",
+    "PatchApplyError",
+    "PatchError",
+    "PatchVerificationError",
+    "RdnaBuildRunner",
+    "ReleaseManifest",
+    "SUPPORTED_GPU_ARCHS",
+    "ToolStatus",
+    "ToolchainReport",
+    "build_clean_cmake_env",
+    "detect_toolchain",
+    "generate_build_plan",
+    "generate_cmake_build_cmd",
+    "generate_cmake_configure_cmd",
+    "list_wip_patches",
+    "load_release_manifest",
+    "ordered_default_patches",
+    "package_build_output",
+    "prepare_patched_worktree",
+    "resolve_build_shape",
+    "sync_repositories",
+    "verify_patch_sha256",
+]

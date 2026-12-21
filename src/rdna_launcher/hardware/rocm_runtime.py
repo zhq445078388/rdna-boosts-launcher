@@ -127,30 +127,45 @@ def copy_rocm_runtime(
     dest_dir: str | Path,
     *,
     include_libraries: bool = True,
+    skip_existing: bool = False,
 ) -> dict[str, Any]:
-    """Copy (never hardlink) core ROCm DLLs and kernel libraries into `dest_dir`."""
+    """Copy (never hardlink) core ROCm DLLs and kernel libraries into `dest_dir`.
+
+    When `skip_existing=True`, any core DLL already present in `dest_dir` or any
+    non-empty mandatory library directory already present in `dest_dir` is left
+    untouched so lower-priority runtime dirs never overwrite higher-priority ones.
+    """
     src = Path(source_dir)
     dst = Path(dest_dir)
     dst.mkdir(parents=True, exist_ok=True)
     copied_files: list[str] = []
     copied_dirs: list[str] = []
+    skipped_files: list[str] = []
+    skipped_dirs: list[str] = []
     missing: list[str] = []
 
     for name in CORE_ROCM_DLLS:
+        target = dst / name
+        if skip_existing and target.is_file():
+            skipped_files.append(name)
+            continue
         sp = src / name
         if not sp.is_file():
             missing.append(name)
             continue
-        shutil.copy2(sp, dst / name)
+        shutil.copy2(sp, target)
         copied_files.append(name)
 
     if include_libraries:
         for rel in MANDATORY_LIBRARY_DIRS:
+            ddir = dst / Path(rel)
+            if skip_existing and ddir.is_dir() and any(item.is_file() for item in ddir.rglob("*")):
+                skipped_dirs.append(rel)
+                continue
             sdir = src / Path(rel)
             if not sdir.is_dir():
                 missing.append(rel)
                 continue
-            ddir = dst / Path(rel)
             ddir.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(sdir, ddir, dirs_exist_ok=True)
             copied_dirs.append(rel)
@@ -160,5 +175,7 @@ def copy_rocm_runtime(
         "dest": str(dst),
         "copied_files": copied_files,
         "copied_dirs": copied_dirs,
+        "skipped_files": skipped_files,
+        "skipped_dirs": skipped_dirs,
         "missing": missing,
     }
