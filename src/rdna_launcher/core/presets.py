@@ -66,7 +66,7 @@ def default_preset_config(
         "mmproj_path": "",
         "auto_mtp": False,
         "context_size": 32768,
-        "kv_quant": "q8_0",
+        "kv_quant": "k8v4",
         "flash_attn": True,
         "n_parallel": 1,
         "kv_unified": False,
@@ -145,8 +145,8 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["auto_mtp"] = bool(raw.get("auto_mtp", False))
 
     base["context_size"] = _safe_int(raw.get("context_size"), 32768, 512, 1048576)
-    kvq = str(raw.get("kv_quant") or "q8_0").strip().lower()
-    base["kv_quant"] = kvq if kvq in VALID_KV_QUANTS else "q8_0"
+    kvq = str(raw.get("kv_quant") or "k8v4").strip().lower()
+    base["kv_quant"] = kvq if kvq in VALID_KV_QUANTS else "k8v4"
     base["flash_attn"] = bool(raw.get("flash_attn", True))
     base["n_parallel"] = _safe_int(raw.get("n_parallel"), 1, 1, 32)
     base["kv_unified"] = bool(raw.get("kv_unified", False))
@@ -503,7 +503,7 @@ def generate_recommended_presets(
             selected_devices=chosen_devs,
             split_mode=split_mode,  # type: ignore[arg-type]
             context_size=ctx,
-            kv_quant="q8_0",
+            kv_quant="k8v4",
             flash_attn=True,
             n_parallel=1,
             use_mtp=bool(m.mtp_draft_path),
@@ -542,7 +542,7 @@ def generate_recommended_presets(
             "mmproj_path": str(m.mmproj_path) if m.mmproj_path else "",
             "auto_mtp": bool(m.mtp_draft_path),
             "context_size": ctx,
-            "kv_quant": "q8_0",
+            "kv_quant": "k8v4",
             "flash_attn": True,
             "n_parallel": 1,
             "host": host,

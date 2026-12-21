@@ -974,7 +974,7 @@ class PresetWizardDialog(QDialog):
         self.combo_kv = QComboBox()
         for q in _KV_QUANTS:
             self.combo_kv.addItem(q, q)
-        idx_default_kv = self.combo_kv.findData("k8v8")
+        idx_default_kv = self.combo_kv.findData("k8v4")
         if idx_default_kv >= 0:
             self.combo_kv.setCurrentIndex(idx_default_kv)
         self.combo_kv.setMinimumWidth(200)
@@ -1747,7 +1747,7 @@ class PresetWizardDialog(QDialog):
             selected_devices=sorted(d.index for d in active_devs),
             split_mode=self._selected_split_mode(),  # type: ignore[arg-type]
             context_size=int(self.spin_ctx.value()),
-            kv_quant=str(self.combo_kv.currentData() or "k8v8"),  # type: ignore[arg-type]
+            kv_quant=str(self.combo_kv.currentData() or "k8v4"),  # type: ignore[arg-type]
             flash_attn=True,
             n_parallel=n_slots,
             kv_unified=bool(self.chk_kv_unified.isChecked() and n_slots > 1),
@@ -1985,7 +1985,7 @@ class PresetWizardDialog(QDialog):
             "mmproj_path": mmproj_path,
             "auto_mtp": False,
             "context_size": int(self.spin_ctx.value()),
-            "kv_quant": str(self.combo_kv.currentData() or "k8v8"),
+            "kv_quant": str(self.combo_kv.currentData() or "k8v4"),
             "flash_attn": True,
             "n_parallel": int(self.spin_np.value()),
             "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),

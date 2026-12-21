@@ -392,7 +392,7 @@ class PresetEditorDialog(QDialog):
         self.combo_kv = QComboBox()
         for q in _KV_QUANTS:
             self.combo_kv.addItem(q, q)
-        idx_def_kv = self.combo_kv.findData("k8v8")
+        idx_def_kv = self.combo_kv.findData("k8v4")
         if idx_def_kv >= 0:
             self.combo_kv.setCurrentIndex(idx_def_kv)
         self.combo_kv.currentIndexChanged.connect(self.recompute_plan)
@@ -852,7 +852,7 @@ class PresetEditorDialog(QDialog):
                 else ""
             ),
             context_size=int(self.spin_ctx.value()),
-            kv_quant=str(self.combo_kv.currentData() or "k8v8"),  # type: ignore[arg-type]
+            kv_quant=str(self.combo_kv.currentData() or "k8v4"),  # type: ignore[arg-type]
             flash_attn=True,
             batch_size=int(self.spin_batch.value()),
             ubatch_size=int(self.spin_ubatch.value()),
@@ -897,7 +897,7 @@ class PresetEditorDialog(QDialog):
             "mmproj_path": effective_mmproj_path,
             "auto_mtp": bool(self.chk_auto_mtp.isChecked()),
             "context_size": int(self.spin_ctx.value()),
-            "kv_quant": str(self.combo_kv.currentData() or "k8v8"),
+            "kv_quant": str(self.combo_kv.currentData() or "k8v4"),
             "flash_attn": True,
             "n_parallel": int(self.spin_np.value()),
             "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),

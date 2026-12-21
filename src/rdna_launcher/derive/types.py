@@ -61,7 +61,7 @@ class LaunchConfig:
 
     # KV cache & attention
     context_size: int = 32768
-    kv_quant: KvQuant = "q8_0"
+    kv_quant: KvQuant = "k8v4"
     flash_attn: bool = True
     batch_size: int = 2048
     ubatch_size: int = 512
