@@ -429,12 +429,13 @@ class PresetEditorDialog(QDialog):
         self.chk_kv_unified.toggled.connect(self._on_ctx_or_np_changed)
         self.lbl_kv_unified_hint = QLabel("")
         self.lbl_kv_unified_hint.setObjectName("mutedLabel")
-        self.lbl_kv_unified_hint.setWordWrap(True)
-        kvu_col = QVBoxLayout()
-        kvu_col.setSpacing(2)
-        kvu_col.addWidget(self.chk_kv_unified)
-        kvu_col.addWidget(self.lbl_kv_unified_hint)
-        form_mtp.addRow("", kvu_col)
+        self.lbl_kv_unified_hint.setWordWrap(False)
+        kvu_row = QHBoxLayout()
+        kvu_row.setSpacing(10)
+        kvu_row.addWidget(self.chk_kv_unified)
+        kvu_row.addWidget(self.lbl_kv_unified_hint)
+        kvu_row.addStretch(1)
+        form_mtp.addRow("", kvu_row)
 
         self.chk_kv_pool = QCheckBox()
         self.chk_kv_pool.setChecked(False)
@@ -744,8 +745,9 @@ class PresetEditorDialog(QDialog):
         t = self._i18n.tr
         multi = int(self.spin_np.value()) > 1
         self.chk_kv_unified.setEnabled(multi)
+        shared = multi and self.chk_kv_unified.isChecked()
         self.lbl_kv_unified_hint.setText(
-            t("pwiz.step3.kv_unified_hint" if multi else "pwiz.step3.kv_unified_single_hint")
+            t("pwiz.step3.kv_unified_shared_inline" if shared else "pwiz.step3.kv_unified_dedicated_inline")
         )
         m = self.selected_model()
         nctx = int(m.info.context_length) if (m and m.info and m.info.context_length) else 0

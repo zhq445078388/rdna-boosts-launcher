@@ -1024,20 +1024,18 @@ class PresetWizardDialog(QDialog):
         slot_row.addStretch(1)
         sl.addLayout(slot_row)
 
+        kvu_row = QHBoxLayout()
+        kvu_row.setSpacing(12)
         self.chk_kv_unified = QCheckBox()
         self.chk_kv_unified.setChecked(False)
         self.chk_kv_unified.toggled.connect(lambda _: self._sync_kv_unified_ui())
-        sl.addWidget(self.chk_kv_unified)
-
         self.lbl_kv_unified_hint = QLabel()
         self.lbl_kv_unified_hint.setObjectName("mutedLabel")
-        self.lbl_kv_unified_hint.setWordWrap(True)
-        sl.addWidget(self.lbl_kv_unified_hint)
-
-        self.lbl_slot_hint = QLabel()
-        self.lbl_slot_hint.setObjectName("mutedLabel")
-        self.lbl_slot_hint.setWordWrap(True)
-        sl.addWidget(self.lbl_slot_hint)
+        self.lbl_kv_unified_hint.setWordWrap(False)
+        kvu_row.addWidget(self.chk_kv_unified)
+        kvu_row.addWidget(self.lbl_kv_unified_hint)
+        kvu_row.addStretch(1)
+        sl.addLayout(kvu_row)
         lay.addWidget(slot_card)
 
         # MTP / Vision card
@@ -1051,21 +1049,29 @@ class PresetWizardDialog(QDialog):
         self.lbl_feat_group.setObjectName("accentLabel")
         fl.addWidget(self.lbl_feat_group)
 
+        mtp_row = QHBoxLayout()
+        mtp_row.setSpacing(12)
         self.chk_mtp = QCheckBox()
         self.chk_mtp.toggled.connect(lambda _: self._refresh_step3_live_budget())
         self.lbl_mtp_hint = QLabel()
         self.lbl_mtp_hint.setObjectName("mutedLabel")
-        self.lbl_mtp_hint.setWordWrap(True)
-        fl.addWidget(self.chk_mtp)
-        fl.addWidget(self.lbl_mtp_hint)
+        self.lbl_mtp_hint.setWordWrap(False)
+        mtp_row.addWidget(self.chk_mtp)
+        mtp_row.addWidget(self.lbl_mtp_hint)
+        mtp_row.addStretch(1)
+        fl.addLayout(mtp_row)
 
+        mm_row = QHBoxLayout()
+        mm_row.setSpacing(12)
         self.chk_mmproj = QCheckBox()
         self.chk_mmproj.toggled.connect(lambda _: self._refresh_step3_live_budget())
         self.lbl_mmproj_hint = QLabel()
         self.lbl_mmproj_hint.setObjectName("mutedLabel")
-        self.lbl_mmproj_hint.setWordWrap(True)
-        fl.addWidget(self.chk_mmproj)
-        fl.addWidget(self.lbl_mmproj_hint)
+        self.lbl_mmproj_hint.setWordWrap(False)
+        mm_row.addWidget(self.chk_mmproj)
+        mm_row.addWidget(self.lbl_mmproj_hint)
+        mm_row.addStretch(1)
+        fl.addLayout(mm_row)
         lay.addWidget(feat_card)
 
         # Live VRAM / RAM Footprint Card (Step 3)
@@ -1922,10 +1928,10 @@ class PresetWizardDialog(QDialog):
         t = self._i18n.tr
         multi = int(self.spin_np.value()) > 1
         self.chk_kv_unified.setEnabled(multi)
-        if multi:
-            self.lbl_kv_unified_hint.setText(t("pwiz.step3.kv_unified_hint"))
-        else:
-            self.lbl_kv_unified_hint.setText(t("pwiz.step3.kv_unified_single_hint"))
+        shared = multi and self.chk_kv_unified.isChecked()
+        self.lbl_kv_unified_hint.setText(
+            t("pwiz.step3.kv_unified_shared_inline" if shared else "pwiz.step3.kv_unified_dedicated_inline")
+        )
         self._refresh_step3_live_budget()
 
     # ---- Config & Derivation ----
@@ -2250,7 +2256,6 @@ class PresetWizardDialog(QDialog):
         self.lbl_s3_kv_ram_cap.setText(t("pwiz.step3.live_kv_ram"))
         self.lbl_s3_tot_vram_cap.setText(t("pwiz.step3.live_total_vram"))
         self.lbl_s3_tot_ram_cap.setText(t("pwiz.step3.live_total_ram"))
-        self.lbl_slot_hint.setText(t("pwiz.step3.slot_hint"))
         self.lbl_feat_group.setText(t("pwiz.step3.feat_group"))
         self.chk_mtp.setText(t("pwiz.step3.mtp_label"))
         self.chk_mmproj.setText(t("pwiz.step3.mmproj_label"))

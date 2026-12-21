@@ -402,17 +402,17 @@ def format_preset_summary(
 
     tags: list[str] = []
     if cfg.get("kv_attendance_pool"):
-        tags.append("KV分页" if is_zh else "KV-Pool")
+        tags.append("KV内存分页" if is_zh else "KV Host Paging")
     if cfg.get("kv_unified") and np_val > 1:
-        tags.append("-kvu")
+        tags.append("KV槽位共享" if is_zh else "Shared KV Pool")
     if cfg["moe_offload_mode"] == "cmoe":
-        tags.append("-cmoe")
+        tags.append("MoE内存卸载" if is_zh else "MoE Offload")
     elif cfg["moe_offload_mode"] == "ncmoe" and int(cfg["n_cpu_moe"]) > 0:
-        tags.append(f"-ncmoe {cfg['n_cpu_moe']}")
+        tags.append(f"MoE卸载{cfg['n_cpu_moe']}层" if is_zh else f"MoE Offload {cfg['n_cpu_moe']}")
     if cfg.get("use_mtp"):
-        tags.append("MTP")
+        tags.append("启用MTP" if is_zh else "MTP Enabled")
     if cfg.get("use_mmproj"):
-        tags.append("mmproj")
+        tags.append("启用视觉" if is_zh else "Vision Enabled")
 
     return {
         "model_line": model_line,

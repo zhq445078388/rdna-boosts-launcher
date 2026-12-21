@@ -2504,6 +2504,18 @@ class TestNativeGui(unittest.TestCase):
             app.processEvents()
             self.assertTrue(wiz.chk_kv_pool.isChecked())
             self.assertIn("已自动勾选", wiz.lbl_kv_pool_hint.text())
+
+            # 5) Single-line inline MTP / Vision (no parentheses) & KV slot sharing inline status
+            self.assertNotIn("（", wiz.chk_mmproj.text())
+            self.assertNotIn("(", wiz.chk_mmproj.text())
+            self.assertFalse(wiz.lbl_mtp_hint.wordWrap())
+            self.assertFalse(wiz.lbl_mmproj_hint.wordWrap())
+            self.assertFalse(wiz.lbl_kv_unified_hint.wordWrap())
+            wiz._slot_buttons[4].click()
+            wiz.chk_kv_unified.setChecked(False)
+            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个槽位单独使用显存/内存")
+            wiz.chk_kv_unified.setChecked(True)
+            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个槽位共享一份显存/内存")
         finally:
             wiz.close()
 
