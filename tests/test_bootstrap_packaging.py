@@ -145,6 +145,19 @@ class TestBootstrapAndPackaging(unittest.TestCase):
                     hits.append(f"{path.relative_to(REPO_ROOT)}: {m.group(0)}")
         self.assertEqual(hits, [], f"Forbidden tokens found: {hits}")
 
+    def test_audit_oss_repo_passes(self) -> None:
+        script = REPO_ROOT / "scripts" / "audit_oss_repo.py"
+        self.assertTrue(script.is_file())
+        res = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+        )
+        self.assertEqual(res.returncode, 0, f"audit_oss_repo.py failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("[PASS]", res.stdout)
+        self.assertNotIn("[FAIL]", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

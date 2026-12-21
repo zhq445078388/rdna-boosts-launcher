@@ -1,0 +1,125 @@
+# RDNA-Boosts Launcher 中文文档
+
+[English README](../README.md) · [架构说明](ARCHITECTURE.md) · [Windows 编译指南](WINDOWS-BUILD.md) · [贡献指南](../CONTRIBUTING.md)
+
+面向自编译 **RDNA-Boosts**（`stew675/llama-cpp-rdna-boosts`，Windows ROCm/HIP `llama.cpp`）的原生 Windows 桌面启动器（`PySide6-Essentials` Qt 6 + 系统托盘，零 WebUI），底层采用纯 Python 3.11+ 标准库核心后端。
+
+## 核心特性
+
+- **自带嵌入式 Python 3.11.9 自动引导**：双击或运行 `start.bat` 会自动在 `<DataDir>\runtime\python\` 下创建隔离的嵌入式 Python 3.11.9 运行时并安装 `PySide6-Essentials`，无需提前安装系统 Python。
+- **绿色便携 ZIP 打包**：`scripts/build_portable_release.py` 可将启动器与（可选）已引导的运行时打成便携压缩包，并自动把 `python311._pth` 归一化为相对路径 `..\..\src`。
+- **原生 Windows 11 桌面体验**：Qt 6 原生界面，支持深/浅色 DWM 标题栏同步、中英文实时切换，以及完整的 `QSystemTrayIcon` 系统托盘（最小化到托盘、快速启停、显示/隐藏、退出）。
+- **内置 Windows ROCm/HIP 自编译中心**：
+  - 工具链体检：检测 Python ROCm SDK（`_rocm_sdk_core`、`_rocm_sdk_devel`、`_rocm_sdk_libraries*`）、CMake、Ninja、Git 以及 Windows Kits 的 `mt.exe` / `rc.exe`。
+  - 源码同步与补丁：校验 `release.json` 中的 SHA-256，严格使用 `git am` 按 `00xx` -> `03xx` 顺序打补丁。
+  - Shape A（单架构）/ Shape B（多架构）构建规划、版本化快照管理，以及本地已有 `bin/` 目录即插即用导入。
+  - 按优先级与 SHA-256 校验 ROCm 运行时 DLL，并强制检查与打包 `rocblas/library/` 与 `hipblaslt/library/`。
+- **原生支持 RDNA-Boosts 运行时参数**：
+  - 动态 MoE 专家缓存（`-cmoe`、不可换出主机内存 `-lme auto|mirror|<GiB>`、`MOE_EXPERT_HEATMAP` 模式开关 + `MOE_EXPERT_HEATMAP_DIR`、`MOE_EXPERT_SEED`）及经典 `-ncmoe`。
+  - MTP 投机解码（`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`）。
+  - 对角 KV 缓存量化（`-ctk` / `-ctv`）搭配 Flash Attention（`-fa on`）。
+  - 多卡切分模式（`-sm layer|tensor`）与按显存加权的张量切分建议。
+  - 零显存占用设备枚举（`--list-devices`）与低开销 `D3DKMTQueryStatistics` 监控（独立显存与 WDDM `Non Local Usage` 共享显存，无 PDH 锁竞争）。
+- **纯标准库核心**：除 `gui/` 外，所有后端模块（`core/`、`models/`、`hardware/`、`derive/`、`builder/`）仅依赖 Python 3.11+ 标准库。
+
+## 环境要求
+
+- **操作系统**：Windows 11（x64）
+- **显卡**：AMD RDNA 3 / RDNA 3.5 / RDNA 4（如 `gfx1100`、`gfx1151`、`gfx1201`，需与自编译目标架构匹配）
+- **运行环境**：通过 `start.bat` 启动时无需系统预装 Python
+- **自编译工具链（可选）**：Windows Kits（`mt.exe`、`rc.exe`）、CMake、Ninja、Git、Python ROCm SDK wheel，详见 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)
+
+## 快速开始
+
+### 启动桌面客户端
+
+```bat
+start.bat
+```
+
+需要保留控制台输出以排查启动问题时：
+
+```bat
+start.bat --console
+```
+
+### 停止受管或残留的 `llama-server.exe`
+
+```bat
+stop.bat
+```
+
+### 自定义数据目录
+
+嵌入式运行时、配置文件、构建工作区、快照与日志默认保存在 `.local-data/`。可通过命令行参数或环境变量覆盖：
+
+```bat
+start.bat --data-dir D:\my-rdna-data
+```
+
+```bat
+set RDNA_LAUNCHER_DATA_DIR=D:\my-rdna-data
+start.bat
+```
+
+### 命令行自检与工具（无 GUI、不分配显存）
+
+```bat
+set PYTHONPATH=src
+python -m rdna_launcher --selftest --data-dir .local-data
+python -m rdna_launcher --check-toolchain --data-dir .local-data
+python -m rdna_launcher --info --data-dir .local-data
+python -m rdna_launcher --stop-server
+```
+
+## 绿色便携包打包
+
+先用 `--dry-run` 预览打包清单，再生成正式 ZIP：
+
+```bat
+python scripts/build_portable_release.py --dry-run
+python scripts/build_portable_release.py --runtime-dir .local-data\runtime\python --output dist\rdna-boosts-launcher-portable.zip
+```
+
+打包脚本会自动改写 `python*._pth` 中的绝对路径为相对路径 `..\..\src`，并取消注释 `import site`。
+
+## 目录结构
+
+```text
+rdna-boosts-launcher/
+├── start.bat                    # Windows 启动入口（自动引导 + 拉起 GUI）
+├── stop.bat                     # 安全停止受管/残留的 llama-server.exe
+├── pyproject.toml               # 包元数据（标准库核心 + 可选 gui 依赖）
+├── requirements-gui.txt         # PySide6-Essentials 依赖声明
+├── LICENSE                      # MIT 许可证
+├── CONTRIBUTING.md              # 贡献指南与代码边界
+├── docs/
+│   ├── README.zh-CN.md          # 中文文档（本文件）
+│   ├── ARCHITECTURE.md          # 模块架构与数据流
+│   └── WINDOWS-BUILD.md         # Windows 11 ROCm/HIP 编译指南
+├── scripts/
+│   ├── bootstrap_runtime.ps1    # 嵌入式 Python 3.11.9 与 PySide6 引导脚本
+│   ├── build_portable_release.py# 绿色便携 ZIP 打包脚本
+│   └── audit_oss_repo.py        # 纯标准库隐私、规范与导入纯度审计脚本
+├── src/rdna_launcher/
+│   ├── main.py                  # CLI 入口与 GUI 启动分发
+│   ├── paths.py                 # 便携/自定义数据目录解析
+│   ├── version.py               # 应用名称、ID 与版本常量
+│   ├── core/                    # 设置、进程生命周期、日志诊断
+│   ├── models/                  # GGUF v3 解析、分片聚合、模型库扫描
+│   ├── hardware/                # 零显存设备枚举、D3DKMT 遥测、PE/ROCm 校验
+│   ├── derive/                  # 参数推导、显存预算、预设策略
+│   ├── builder/                 # 工具链探测、git-am 补丁、Shape A/B 构建、快照
+│   └── gui/                     # PySide6 Qt 6 页面、托盘、主题、中英 i18n、后台线程
+└── tests/                       # 单元测试（核心、构建、打包、审计、无头 GUI）
+```
+
+## 许可证
+
+MIT — 详见 [LICENSE](../LICENSE)。
+
+## 致谢
+
+- [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) — 上游推理引擎
+- [`stew675/llama-cpp-rdna-boosts`](https://github.com/stew675/llama-cpp-rdna-boosts) — RDNA-Boosts ROCm/HIP 优化与补丁系列
+- **AMD ROCm / TheRock** — Windows ROCm/HIP 编译工具链与运行时库
