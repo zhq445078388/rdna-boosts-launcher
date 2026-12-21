@@ -1,0 +1,118 @@
+"""Typed dataclasses for RDNA-Boosts parameter derivation (zero legacy backends)."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+PresetId = Literal["rdna_auto", "dual_gpu_moe", "single_gpu_spill", "full_vram_fast"]
+SplitMode = Literal["none", "layer", "tensor"]
+MoeOffloadMode = Literal["auto", "cmoe", "ncmoe", "none"]
+LmeMode = Literal["auto", "mirror", "manual", "off"]
+MoeExpertSeed = Literal["auto", "lazy", "eager", ""]
+MoeHeatmapMode = Literal["off", "on", "load"]
+KvQuant = Literal["f16", "q8_0", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3"]
+
+
+@dataclass
+class LaunchConfig:
+    """User/preset configuration for a single RDNA-Boosts llama-server launch."""
+
+    model_path: str
+    preset: PresetId = "rdna_auto"
+
+    # GPU selection & topology
+    selected_devices: list[int] = field(default_factory=list)
+    split_mode: SplitMode = "none"
+    tensor_split: list[float] | None = None
+
+    # MoE expert cache & host-resident pinned memory cap (-lme auto|mirror|<GiB>)
+    moe_offload_mode: MoeOffloadMode = "auto"
+    cmoe_enabled: bool = False
+    lme_mode: LmeMode = "auto"
+    # Integer GiB of non-swappable pinned host RAM spent on MoE experts not in VRAM.
+    lme_gib: int | float | None = None
+    # Deprecated legacy flag; never emitted alongside -lme (kept for schema compat).
+    host_experts_pool: bool = False
+    # Heatmap mode switch mapped to MOE_EXPERT_HEATMAP ("1" | "load" | "0").
+    moe_heatmap_mode: MoeHeatmapMode = "on"
+    # Optional custom heatmap sidecar directory mapped to MOE_EXPERT_HEATMAP_DIR.
+    moe_heatmap_dir: str = ""
+    moe_expert_seed: MoeExpertSeed = ""
+    n_cpu_moe: int | None = None
+
+    # MTP / Speculative decoding & multimodal
+    use_mtp: bool = False
+    mtp_adaptive: bool = True
+    mtp_draft_path: str = ""
+    use_mmproj: bool = False
+    mmproj_path: str = ""
+
+    # KV cache & attention
+    context_size: int = 32768
+    kv_quant: KvQuant = "q8_0"
+    flash_attn: bool = True
+    batch_size: int = 2048
+    ubatch_size: int = 512
+    n_parallel: int = 1
+
+    # Server endpoint & extra args
+    host: str = "127.0.0.1"
+    port: int = 8080
+    extra_args: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class FlagExplanation:
+    flag: str
+    value: str
+    reason_zh: str
+    reason_en: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class VramBudget:
+    total_vram_mib: int
+    per_card_reserve_mib: int
+    usable_vram_mib: int
+    model_weights_mib: int
+    kv_cache_mib: int
+    compute_scratch_mib: int
+    mtp_overhead_mib: int
+    mmproj_overhead_mib: int
+    estimated_total_mib: int
+    headroom_mib: int
+    host_ram_available_mib: int
+    estimated_host_spill_mib: int
+    fit_mode: Literal["full_vram", "moe_spill", "oom_risk"]
+    # Recommended integer GiB for `-lme <N>` (non-swappable pinned host RAM).
+    recommended_lme_gib: int | None = None
+    wddm_shared_risk: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DerivedPlan:
+    argv: list[str]
+    env: dict[str, str]
+    budget: VramBudget
+    notes: list[FlagExplanation]
+    warnings: list[str]
+    resolved_config: LaunchConfig
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "argv": list(self.argv),
+            "env": dict(self.env),
+            "budget": self.budget.to_dict(),
+            "notes": [n.to_dict() for n in self.notes],
+            "warnings": list(self.warnings),
+            "resolved_config": self.resolved_config.to_dict(),
+        }

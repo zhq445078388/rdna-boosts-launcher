@@ -1,0 +1,31 @@
+# Python bytecode & caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Local runtime & user data
+.local-data/
+.venv/
+venv/
+logs/
+*.log
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+
+# Models & heatmaps
+*.gguf
+*.moe-heatmap
+
+# Temporary files
+_tmp_*
+
+# Editors & OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
