@@ -609,12 +609,19 @@ class ModelLibraryView(QWidget):
         self.lbl_edition_summary.setText(f"{ed.summary_zh if is_zh else ed.summary_en}  [{ed.repo_id}]")
 
         # Populate quant table
+        has_mtp = bool(ed.mtp_attachments())
+        has_mm = bool(ed.mmproj_attachments())
+        comp_parts = [t("models.dl.comp.main")]
+        if has_mtp:
+            comp_parts.append("MTP")
+        if has_mm:
+            comp_parts.append(t("models.dl.comp.vision"))
+        files_text = " + ".join(comp_parts)
         self.quant_table.setRowCount(len(ed.quants))
         rec_row = 0
         for row, q in enumerate(ed.quants):
             if q.recommended:
                 rec_row = row
-            files_text = ", ".join(cf.filename for cf in q.files) if len(q.files) == 1 else f"{len(q.files)} shards ({q.files[0].filename} …)"
             size_text = _fmt_gib(q.total_bytes)
             rec_text = t("models.dl.rec_badge") if q.recommended else "-"
             for col, text in enumerate([q.quant, files_text, size_text, rec_text]):
@@ -1027,8 +1034,7 @@ class ModelLibraryView(QWidget):
             arch = info.architecture if info and info.architecture else "-"
             quant = info.quant_label if info and info.quant_label else "-"
             size_str = f"{m.total_size_bytes / (1024.0 ** 3):.2f}"
-            shard_label = self._i18n.tr("models.shards.ok" if m.complete else "models.shards.incomplete")
-            shard_str = f"{len(m.shards)}/{m.shard_count} {shard_label}"
+            status_str = self._i18n.tr("models.status.complete" if m.complete else "models.status.incomplete")
             moe_str = f"{info.expert_count}/{info.expert_used_count}" if (info and info.is_moe) else "-"
             attach = []
             if m.mtp_draft_path:
@@ -1038,7 +1044,7 @@ class ModelLibraryView(QWidget):
             attach_str = ", ".join(attach) if attach else "-"
             root_str = str(m.directory)
 
-            vals = [m.display_name, arch, quant, size_str, shard_str, moe_str, attach_str, root_str]
+            vals = [m.display_name, arch, quant, size_str, status_str, moe_str, attach_str, root_str]
             for col, val in enumerate(vals):
                 it = QTableWidgetItem(val)
                 if col == 4 and not m.complete:
@@ -1066,7 +1072,7 @@ class ModelLibraryView(QWidget):
             return
         self.btn_load.setEnabled(True)
         info = m.info
-        lines = [f"{m.display_name}  —  {m.primary_path}"]
+        lines = [f"{m.display_name}  —  {m.directory}"]
         meta = []
         if info:
             if info.architecture:
@@ -1192,7 +1198,7 @@ class ModelLibraryView(QWidget):
             t("models.col.arch"),
             t("models.col.quant"),
             t("models.col.size"),
-            t("models.col.shards"),
+            t("models.col.status"),
             t("models.col.moe"),
             t("models.col.attach"),
             t("models.col.root"),

@@ -39,9 +39,10 @@ from ..core.presets import (
     format_preset_summary,
     normalize_preset_config,
 )
-from ..derive.budget import estimate_vram_budget
+from ..derive.budget import estimate_vram_budget, evaluate_kv_attendance_pool
 from ..derive.rdna_derive import derive_launch_plan
-from ..derive.types import DerivedPlan, LaunchConfig
+from ..derive.resolve import recommended_split_mode
+from ..derive.types import DerivedPlan, LaunchConfig, VramBudget
 from ..hardware.devices import HipDevice
 from ..hardware.gpu_detect import DetectedAmdGpu, detect_amd_gpus
 from ..models.library import ModelEntry
@@ -74,6 +75,78 @@ def _fmt_ctx_short(ctx: int) -> str:
     if ctx >= 1024 and ctx % 1024 == 0:
         return f"{ctx // 1024}K"
     return str(ctx)
+
+
+def format_kv_live_readout(
+    budget: VramBudget,
+    *,
+    n_slots: int,
+    ctx_size: int,
+    is_zh: bool,
+    pool_hot_vram_mib: int = 0,
+) -> tuple[str, str, str]:
+    """Return ``(kv_vram_text, kv_ram_text, inline_tip_text)`` with transparent per-slot breakdown."""
+    slots = max(1, int(n_slots))
+    ctx_tag = _fmt_ctx_short(max(0, int(ctx_size)))
+    if budget.kv_pool_active:
+        kv_vram = (
+            f"{_fmt_mib(budget.kv_vram_mib)}（热页池）"
+            if is_zh
+            else f"{_fmt_mib(budget.kv_vram_mib)} (hot pool)"
+        )
+        if slots > 1:
+            if budget.kv_unified:
+                kv_ram = (
+                    f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽共享）"
+                    if is_zh
+                    else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} slots shared)"
+                )
+            else:
+                kv_ram = (
+                    f"{_fmt_mib(budget.kv_ram_mib)}（{slots} 槽独享）"
+                    if is_zh
+                    else f"{_fmt_mib(budget.kv_ram_mib)} ({slots} dedicated)"
+                )
+        else:
+            kv_ram = _fmt_mib(budget.kv_ram_mib)
+        return kv_vram, kv_ram, ""
+
+    kv_ram = _fmt_mib(budget.kv_ram_mib)
+    if slots > 1 and not budget.kv_unified:
+        per_slot_str = _fmt_mib(int(round(budget.kv_vram_mib / float(slots))))
+        kv_vram = (
+            f"{_fmt_mib(budget.kv_vram_mib)}（{slots} 槽独享 × {per_slot_str}）"
+            if is_zh
+            else f"{_fmt_mib(budget.kv_vram_mib)} ({slots} slots × {per_slot_str})"
+        )
+        tip = ""
+        if budget.kv_vram_mib >= 16384:
+            if budget.kv_pool_eligible and pool_hot_vram_mib > 0:
+                tip = (
+                    f"提示：当前 {slots} 槽各自独享完整上下文；勾选上方「复用一个槽位」可降至 {per_slot_str}，"
+                    f"开启「KV 内存分页」显存可降至 ~{int(pool_hot_vram_mib)} MiB"
+                    if is_zh
+                    else f"Tip: {slots} dedicated slots each reserve full context; check 'Share one KV pool' "
+                    f"to drop to {per_slot_str}, or enable 'KV Host Paging' to drop VRAM to ~{int(pool_hot_vram_mib)} MiB"
+                )
+            else:
+                tip = (
+                    f"提示：当前 {slots} 槽各自独享完整上下文；勾选上方「复用一个槽位」可降至 {per_slot_str}"
+                    if is_zh
+                    else f"Tip: {slots} dedicated slots each reserve full context; check 'Share one KV pool' "
+                    f"to drop to {per_slot_str}"
+                )
+        return kv_vram, kv_ram, tip
+
+    if slots > 1 and budget.kv_unified:
+        kv_vram = (
+            f"{_fmt_mib(budget.kv_vram_mib)}（{slots} 槽共享 {ctx_tag} 池）"
+            if is_zh
+            else f"{_fmt_mib(budget.kv_vram_mib)} ({slots} slots shared)"
+        )
+        return kv_vram, kv_ram, ""
+
+    return _fmt_mib(budget.kv_vram_mib), kv_ram, ""
 
 
 def _effective_family(m: ModelEntry) -> str:
@@ -164,14 +237,16 @@ class PresetWizardDialog(QDialog):
         self._allow_dxgi_fallback = bool(allow_dxgi_fallback)
         self._step = 0
         self._name_edited_by_user = False
+        self._user_picked_split_mode = False
         self._suppress_sync = False
 
         self._all_models: list[ModelEntry] = list(models or [])
         self._complete_models: list[ModelEntry] = [m for m in self._all_models if m.complete]
         self._selected_model: ModelEntry | None = None
         self._selected_family: str = ""
-        self._selected_quant: str = ""
         self._selected_edition: str = "official"
+        self._selected_quant: str = ""
+        # Hierarchy: family -> edition -> quant_key -> ModelEntry
         self._family_order: list[str] = []
         self._family_groups: dict[str, dict[str, dict[str, ModelEntry]]] = {}
         self._family_buttons: dict[str, QRadioButton] = {}
@@ -219,10 +294,11 @@ class PresetWizardDialog(QDialog):
         self.setModal(True)
 
         self._build_ui()
-        self._populate_model_hierarchy()
         self._rebuild_gpu_checkboxes()
+        self._populate_model_hierarchy()
         self._sync_model_dependent_defaults(force_name=True)
         self._sync_parallel_mode_ui()
+        self._apply_default_split_mode()
         self._sync_ctx_buttons()
         self._sync_slot_buttons()
         self._sync_kv_unified_ui()
@@ -270,16 +346,23 @@ class PresetWizardDialog(QDialog):
         else:
             entry = target
         fam = _effective_family(entry)
-        quant = _effective_quant(entry)
         edition = _effective_edition(entry)
+        quant = _effective_quant(entry)
         if fam not in self._family_groups:
             return False
         self._selected_family = fam
-        self._selected_quant = quant
         self._selected_edition = edition
+        qmap = self._family_groups.get(fam, {}).get(edition, {})
+        matched_q = ""
+        target_path = str(entry.primary_path)
+        for qk, candidate in qmap.items():
+            if candidate is entry or (entry.model_id and candidate.model_id == entry.model_id) or str(candidate.primary_path) == target_path:
+                matched_q = qk
+                break
+        self._selected_quant = matched_q or quant
         self._sync_family_card_styles()
-        self._rebuild_quant_buttons()
         self._sync_edition_radios()
+        self._rebuild_quant_buttons()
         self._apply_selected_hierarchy_model()
         return True
 
@@ -437,24 +520,7 @@ class PresetWizardDialog(QDialog):
         fl.addWidget(self.family_list_widget)
         content_lay.addWidget(fam_card)
 
-        # Level 2: Quant Level
-        quant_card = QFrame()
-        quant_card.setProperty("subcard", "true")
-        ql = QVBoxLayout(quant_card)
-        ql.setContentsMargins(14, 10, 14, 10)
-        ql.setSpacing(6)
-        self.lbl_quant_group = QLabel()
-        self.lbl_quant_group.setObjectName("accentLabel")
-        ql.addWidget(self.lbl_quant_group)
-        self.quant_grid_widget = QWidget()
-        self.quant_grid_layout = QGridLayout(self.quant_grid_widget)
-        self.quant_grid_layout.setContentsMargins(0, 0, 0, 0)
-        self.quant_grid_layout.setHorizontalSpacing(8)
-        self.quant_grid_layout.setVerticalSpacing(8)
-        ql.addWidget(self.quant_grid_widget)
-        content_lay.addWidget(quant_card)
-
-        # Level 3: Edition (Official / Uncensored)
+        # Level 2: Edition (Official / Uncensored)
         ed_card = QFrame()
         ed_card.setProperty("subcard", "true")
         el = QVBoxLayout(ed_card)
@@ -496,6 +562,23 @@ class PresetWizardDialog(QDialog):
         ed_row.addWidget(self.card_edition_uncensored, 1)
         el.addLayout(ed_row)
         content_lay.addWidget(ed_card)
+
+        # Level 3: Quant Level (only quants installed under selected family + edition)
+        quant_card = QFrame()
+        quant_card.setProperty("subcard", "true")
+        ql = QVBoxLayout(quant_card)
+        ql.setContentsMargins(14, 10, 14, 10)
+        ql.setSpacing(6)
+        self.lbl_quant_group = QLabel()
+        self.lbl_quant_group.setObjectName("accentLabel")
+        ql.addWidget(self.lbl_quant_group)
+        self.quant_grid_widget = QWidget()
+        self.quant_grid_layout = QGridLayout(self.quant_grid_widget)
+        self.quant_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.quant_grid_layout.setHorizontalSpacing(8)
+        self.quant_grid_layout.setVerticalSpacing(8)
+        ql.addWidget(self.quant_grid_widget)
+        content_lay.addWidget(quant_card)
 
         # Selected Model Summary Card
         self.card_selected_model = QFrame()
@@ -637,8 +720,8 @@ class PresetWizardDialog(QDialog):
         self.radio_sm_tensor.setChecked(True)
         self.parallel_group.addButton(self.radio_sm_tensor, 1)
         self.parallel_group.addButton(self.radio_sm_layer, 2)
-        self.radio_sm_tensor.toggled.connect(self._update_parallel_card_styles)
-        self.radio_sm_layer.toggled.connect(self._update_parallel_card_styles)
+        self.radio_sm_tensor.toggled.connect(self._on_split_mode_toggled)
+        self.radio_sm_layer.toggled.connect(self._on_split_mode_toggled)
 
         self.card_sm_tensor = _RadioOptionCard(self.radio_sm_tensor)
         tl = QVBoxLayout(self.card_sm_tensor)
@@ -763,13 +846,8 @@ class PresetWizardDialog(QDialog):
             self.combo_kv.setCurrentIndex(idx_default_kv)
         self.combo_kv.setMinimumWidth(200)
         self.combo_kv.currentIndexChanged.connect(lambda _: self._refresh_step3_live_budget())
-        self.chk_fa = QCheckBox()
-        self.chk_fa.setChecked(True)
-        self.chk_fa.toggled.connect(lambda _: self._refresh_step3_live_budget())
         kv_row.addWidget(self.lbl_kv_quant)
         kv_row.addWidget(self.combo_kv)
-        kv_row.addSpacing(12)
-        kv_row.addWidget(self.chk_fa)
         kv_row.addStretch(1)
         cl.addLayout(kv_row)
 
@@ -879,9 +957,11 @@ class PresetWizardDialog(QDialog):
         self.lbl_s3_kv_vram_cap = QLabel()
         self.lbl_s3_kv_vram_cap.setObjectName("mutedLabel")
         self.lbl_s3_kv_vram_val = QLabel("—")
+        self.lbl_s3_kv_vram_val.setWordWrap(True)
         self.lbl_s3_kv_ram_cap = QLabel()
         self.lbl_s3_kv_ram_cap.setObjectName("mutedLabel")
         self.lbl_s3_kv_ram_val = QLabel("—")
+        self.lbl_s3_kv_ram_val.setWordWrap(True)
         self.lbl_s3_tot_vram_cap = QLabel()
         self.lbl_s3_tot_vram_cap.setObjectName("mutedLabel")
         self.lbl_s3_tot_vram_val = QLabel("—")
@@ -898,6 +978,12 @@ class PresetWizardDialog(QDialog):
             lv_grid.addWidget(val, 1, col)
             lv_grid.setColumnStretch(col, 1)
         lvl.addLayout(lv_grid)
+
+        self.lbl_s3_kv_tip = QLabel("")
+        self.lbl_s3_kv_tip.setObjectName("warningLabel")
+        self.lbl_s3_kv_tip.setWordWrap(True)
+        self.lbl_s3_kv_tip.setVisible(False)
+        lvl.addWidget(self.lbl_s3_kv_tip)
 
         self.lbl_s3_ple_note = QLabel("")
         self.lbl_s3_ple_note.setObjectName("mutedLabel")
@@ -1089,21 +1175,21 @@ class PresetWizardDialog(QDialog):
 
         for m in complete:
             fam = _effective_family(m)
-            quant = _effective_quant(m)
             edition = _effective_edition(m)
+            quant = _effective_quant(m)
             if fam not in self._family_groups:
                 self._family_groups[fam] = {}
                 self._family_order.append(fam)
-            qmap = self._family_groups[fam]
-            if edition in qmap.get(quant, {}):
-                stem_suffix = Path(str(m.primary_path)).stem
-                cand_q = f"{quant} · {stem_suffix}"
+            emap = self._family_groups[fam]
+            qmap = emap.setdefault(edition, {})
+            if quant in qmap:
                 counter = 2
-                while edition in qmap.get(cand_q, {}):
-                    cand_q = f"{quant} · {stem_suffix} #{counter}"
+                cand_q = f"{quant} (#{counter})"
+                while cand_q in qmap:
                     counter += 1
+                    cand_q = f"{quant} (#{counter})"
                 quant = cand_q
-            qmap.setdefault(quant, {})[edition] = m
+            qmap[quant] = m
 
         has_any = bool(complete)
         self.step1_content_box.setVisible(has_any)
@@ -1123,6 +1209,7 @@ class PresetWizardDialog(QDialog):
 
         if not has_any:
             self._selected_family = ""
+            self._selected_edition = "official"
             self._selected_quant = ""
             self._selected_model = None
             self._update_next_enabled()
@@ -1149,15 +1236,15 @@ class PresetWizardDialog(QDialog):
             self._selected_family = self._family_order[0]
         self._update_family_meta_labels()
         self._sync_family_card_styles()
-        self._rebuild_quant_buttons()
         self._sync_edition_radios()
+        self._rebuild_quant_buttons()
         self._apply_selected_hierarchy_model()
 
     def _update_family_meta_labels(self) -> None:
         t = self._i18n.tr
         for fam in self._family_order:
-            qmap = self._family_groups.get(fam, {})
-            entries = [m for emap in qmap.values() for m in emap.values()]
+            emap = self._family_groups.get(fam, {})
+            entries = [m for qmap in emap.values() for m in qmap.values()]
             if not entries:
                 continue
             sample = entries[0]
@@ -1190,57 +1277,18 @@ class PresetWizardDialog(QDialog):
         if fam == self._selected_family:
             return
         self._selected_family = fam
-        qmap = self._family_groups.get(fam, {})
-        if self._selected_quant not in qmap:
-            self._selected_quant = next(iter(qmap.keys()), "")
         self._sync_family_card_styles()
+        self._sync_edition_radios()
         self._rebuild_quant_buttons()
-        self._sync_edition_radios()
-        self._apply_selected_hierarchy_model()
-
-    def _rebuild_quant_buttons(self) -> None:
-        while self.quant_grid_layout.count():
-            item = self.quant_grid_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        self._quant_buttons.clear()
-
-        qmap = self._family_groups.get(self._selected_family, {})
-        quants = list(qmap.keys())
-        if not quants:
-            self._selected_quant = ""
-            return
-        if self._selected_quant not in qmap:
-            self._selected_quant = quants[0]
-
-        for idx, q in enumerate(quants):
-            emap = qmap[q]
-            sample = emap.get("official") or emap.get("uncensored") or next(iter(emap.values()))
-            gw_gib = _gpu_weight_bytes(sample) / (1024.0 ** 3)
-            btn = QPushButton(f"{q} ({gw_gib:.1f} GiB)")
-            btn.setProperty("variant", "segment")
-            btn.setProperty("active", "true" if q == self._selected_quant else "false")
-            btn.setMinimumWidth(120)
-            btn.clicked.connect(lambda _=False, qv=q: self._on_quant_clicked(qv))
-            self._quant_buttons[q] = btn
-            self.quant_grid_layout.addWidget(btn, idx // 3, idx % 3)
-
-    def _on_quant_clicked(self, quant: str) -> None:
-        if quant == self._selected_quant:
-            return
-        self._selected_quant = quant
-        for q, btn in self._quant_buttons.items():
-            btn.setProperty("active", "true" if q == self._selected_quant else "false")
-            _repolish(btn)
-        self._sync_edition_radios()
         self._apply_selected_hierarchy_model()
 
     def _sync_edition_radios(self) -> None:
         t = self._i18n.tr
-        emap = self._family_groups.get(self._selected_family, {}).get(self._selected_quant, {})
-        has_off = "official" in emap
-        has_unc = "uncensored" in emap
+        emap = self._family_groups.get(self._selected_family, {})
+        off_quants = emap.get("official", {})
+        unc_quants = emap.get("uncensored", {})
+        has_off = bool(off_quants)
+        has_unc = bool(unc_quants)
 
         if self._selected_edition == "official" and not has_off and has_unc:
             self._selected_edition = "uncensored"
@@ -1257,8 +1305,16 @@ class PresetWizardDialog(QDialog):
             self.card_edition_official.setEnabled(has_off)
             self.radio_edition_uncensored.setEnabled(has_unc)
             self.card_edition_uncensored.setEnabled(has_unc)
-            self.lbl_edition_official_hint.setText("" if has_off else t("pwiz.step1.edition_missing"))
-            self.lbl_edition_uncensored_hint.setText("" if has_unc else t("pwiz.step1.edition_missing"))
+            self.lbl_edition_official_hint.setText(
+                t("pwiz.step1.edition_quant_count", n=len(off_quants))
+                if has_off
+                else t("pwiz.step1.edition_missing")
+            )
+            self.lbl_edition_uncensored_hint.setText(
+                t("pwiz.step1.edition_quant_count", n=len(unc_quants))
+                if has_unc
+                else t("pwiz.step1.edition_missing")
+            )
 
             off_checked = has_off and self._selected_edition == "official"
             unc_checked = has_unc and self._selected_edition == "uncensored"
@@ -1276,16 +1332,57 @@ class PresetWizardDialog(QDialog):
     def _on_edition_toggled(self, edition: str, checked: bool) -> None:
         if self._suppress_sync or not checked:
             return
+        if edition == self._selected_edition:
+            return
         self._selected_edition = edition
         self._sync_edition_radios()
+        self._rebuild_quant_buttons()
+        self._apply_selected_hierarchy_model()
+
+    def _rebuild_quant_buttons(self) -> None:
+        while self.quant_grid_layout.count():
+            item = self.quant_grid_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._quant_buttons.clear()
+
+        qmap = self._family_groups.get(self._selected_family, {}).get(self._selected_edition, {})
+        quants = list(qmap.keys())
+        if not quants:
+            self._selected_quant = ""
+            return
+        if self._selected_quant not in qmap:
+            self._selected_quant = quants[0]
+
+        for idx, q in enumerate(quants):
+            sample = qmap[q]
+            gw_gib = _gpu_weight_bytes(sample) / (1024.0 ** 3)
+            btn = QPushButton(f"{q} ({gw_gib:.1f} GiB)")
+            btn.setProperty("variant", "segment")
+            btn.setProperty("active", "true" if q == self._selected_quant else "false")
+            btn.setMinimumWidth(120)
+            btn.clicked.connect(lambda _=False, qv=q: self._on_quant_clicked(qv))
+            self._quant_buttons[q] = btn
+            self.quant_grid_layout.addWidget(btn, idx // 3, idx % 3)
+
+    def _on_quant_clicked(self, quant: str) -> None:
+        if quant == self._selected_quant:
+            return
+        self._selected_quant = quant
+        for q, btn in self._quant_buttons.items():
+            btn.setProperty("active", "true" if q == self._selected_quant else "false")
+            _repolish(btn)
         self._apply_selected_hierarchy_model()
 
     def _apply_selected_hierarchy_model(self) -> None:
-        emap = self._family_groups.get(self._selected_family, {}).get(self._selected_quant, {})
-        m = emap.get(self._selected_edition) or (next(iter(emap.values())) if emap else None)
+        qmap = self._family_groups.get(self._selected_family, {}).get(self._selected_edition, {})
+        m = qmap.get(self._selected_quant) or (next(iter(qmap.values())) if qmap else None)
         self._selected_model = m
         self._update_selected_model_card()
         self._sync_model_dependent_defaults(force_name=False)
+        if not self._user_picked_split_mode:
+            self._apply_default_split_mode()
         self._sync_ctx_buttons()
         self._refresh_moe_notice()
         self._update_next_enabled()
@@ -1299,7 +1396,14 @@ class PresetWizardDialog(QDialog):
             self.lbl_selected_model_badges.setText("—")
             self.lbl_selected_model_ple.setVisible(False)
             return
-        self.lbl_selected_model_file.setText(Path(str(m.primary_path)).name)
+        fam = _effective_family(m)
+        ed_key = "pwiz.step1.edition_uncensored" if _effective_edition(m) == "uncensored" else "pwiz.step1.edition_official"
+        ed_label = t(ed_key)
+        quant = _effective_quant(m)
+        title_parts = [fam, ed_label]
+        if quant and quant != "DEFAULT":
+            title_parts.append(quant)
+        self.lbl_selected_model_file.setText(" · ".join(title_parts))
         is_moe = bool((m.info and m.info.is_moe) or ("moe" in m.tags))
         gw_gib = _gpu_weight_bytes(m) / (1024.0 ** 3)
         parts = [
@@ -1411,6 +1515,35 @@ class PresetWizardDialog(QDialog):
         self._refresh_moe_notice()
         self._update_next_enabled()
 
+    def _apply_default_split_mode(self) -> None:
+        if not hasattr(self, "radio_sm_tensor"):
+            return
+        chosen = set(self.selected_device_indices())
+        active_devs = [d for d in self._hip_devices if d.index in chosen]
+        if len(active_devs) < 2:
+            return
+        m = self._selected_model
+        mode, _, _ = recommended_split_mode(active_devs, m.info if m else None)
+        prev = self._suppress_sync
+        self._suppress_sync = True
+        try:
+            if mode == "layer":
+                self.radio_sm_layer.setChecked(True)
+            else:
+                self.radio_sm_tensor.setChecked(True)
+        finally:
+            self._suppress_sync = prev
+        self._update_parallel_card_styles()
+
+    def _on_split_mode_toggled(self, checked: bool) -> None:
+        if not checked:
+            return
+        if not self._suppress_sync:
+            self._user_picked_split_mode = True
+        self._update_parallel_card_styles()
+        if not self._suppress_sync:
+            self._refresh_step3_live_budget()
+
     def _sync_parallel_mode_ui(self) -> None:
         chosen = self.selected_device_indices()
         has_gpu = len(chosen) >= 1
@@ -1419,10 +1552,23 @@ class PresetWizardDialog(QDialog):
         self.card_single_gpu.setVisible(not multi and has_gpu)
         self.card_sm_tensor.setVisible(multi)
         self.card_sm_layer.setVisible(multi)
-        if not multi:
-            self.radio_sm_none.setChecked(True)
-        elif not self.radio_sm_tensor.isChecked() and not self.radio_sm_layer.isChecked():
-            self.radio_sm_tensor.setChecked(True)
+        prev = self._suppress_sync
+        self._suppress_sync = True
+        try:
+            if not multi:
+                self.radio_sm_none.setChecked(True)
+            elif not self._user_picked_split_mode or (
+                not self.radio_sm_tensor.isChecked() and not self.radio_sm_layer.isChecked()
+            ):
+                active_devs = [d for d in self._hip_devices if d.index in set(chosen)]
+                m = self._selected_model
+                mode, _, _ = recommended_split_mode(active_devs, m.info if m else None)
+                if mode == "layer":
+                    self.radio_sm_layer.setChecked(True)
+                else:
+                    self.radio_sm_tensor.setChecked(True)
+        finally:
+            self._suppress_sync = prev
         self._update_parallel_card_styles()
 
     def _update_parallel_card_styles(self) -> None:
@@ -1447,7 +1593,7 @@ class PresetWizardDialog(QDialog):
             split_mode=self._selected_split_mode(),  # type: ignore[arg-type]
             context_size=int(self.spin_ctx.value()),
             kv_quant=str(self.combo_kv.currentData() or "k8v8"),  # type: ignore[arg-type]
-            flash_attn=bool(self.chk_fa.isChecked()),
+            flash_attn=True,
             n_parallel=n_slots,
             kv_unified=bool(self.chk_kv_unified.isChecked() and n_slots > 1),
             kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
@@ -1502,8 +1648,20 @@ class PresetWizardDialog(QDialog):
         self.badge_s3_fit.setProperty("pill", tone)
         _repolish(self.badge_s3_fit)
 
-        self.lbl_s3_kv_vram_val.setText(_fmt_mib(budget.kv_vram_mib))
-        self.lbl_s3_kv_ram_val.setText(_fmt_mib(budget.kv_ram_mib))
+        pool_hot_vram_mib = 0
+        if budget.kv_pool_eligible and not budget.kv_pool_active:
+            _, pool_hot_vram_mib, _, _ = evaluate_kv_attendance_pool(cfg, active_devs, m.info)
+        kv_vram_txt, kv_ram_txt, kv_tip = format_kv_live_readout(
+            budget,
+            n_slots=cfg.n_parallel,
+            ctx_size=cfg.context_size,
+            is_zh=is_zh,
+            pool_hot_vram_mib=pool_hot_vram_mib,
+        )
+        self.lbl_s3_kv_vram_val.setText(kv_vram_txt)
+        self.lbl_s3_kv_ram_val.setText(kv_ram_txt)
+        self.lbl_s3_kv_tip.setText(kv_tip)
+        self.lbl_s3_kv_tip.setVisible(bool(kv_tip))
         tot_v = max(0, budget.usable_vram_mib)
         self.lbl_s3_tot_vram_val.setText(
             f"{budget.estimated_total_mib / 1024.0:.1f} / {tot_v / 1024.0:.1f} GiB" if tot_v > 0 else _fmt_mib(budget.estimated_total_mib)
@@ -1646,7 +1804,7 @@ class PresetWizardDialog(QDialog):
             "auto_mtp": False,
             "context_size": int(self.spin_ctx.value()),
             "kv_quant": str(self.combo_kv.currentData() or "k8v8"),
-            "flash_attn": bool(self.chk_fa.isChecked()),
+            "flash_attn": True,
             "n_parallel": int(self.spin_np.value()),
             "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
             "kv_attendance_pool": bool(self.chk_kv_pool.isChecked() and self.chk_kv_pool.isEnabled()),
@@ -1909,7 +2067,6 @@ class PresetWizardDialog(QDialog):
         }
         for idx, q in enumerate(_KV_QUANTS):
             self.combo_kv.setItemText(idx, kv_labels.get(q, q))
-        self.chk_fa.setText(t("pwiz.step3.fa_label"))
         self.lbl_slot_group.setText(t("pwiz.step3.slot_group"))
         for n, btn in self._slot_buttons.items():
             key = "pwiz.step3.slot_btn_1" if n == 1 else "pwiz.step3.slot_btn"

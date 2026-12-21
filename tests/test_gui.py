@@ -1578,9 +1578,9 @@ class TestNativeGui(unittest.TestCase):
                 # Check '复用一个槽位' -> emits -kvu & -c 1048576
                 wiz.set_step(2)
                 wiz.chk_kv_unified.setChecked(True)
-                # Switch to layer split on Step 2 -> KV host paging checkbox becomes enabled
+                # Multi-GPU MoE defaults to layer split -> KV host paging checkbox is enabled by default
                 wiz.set_step(1)
-                wiz.radio_sm_layer.setChecked(True)
+                self.assertTrue(wiz.radio_sm_layer.isChecked())
                 wiz.set_step(2)
                 self.assertTrue(wiz.chk_kv_pool.isEnabled())
                 self.assertFalse(wiz.chk_kv_pool.isChecked())
@@ -1793,6 +1793,259 @@ class TestNativeGui(unittest.TestCase):
             self.assertEqual(s3_denom, s4_denom)
         finally:
             wiz.close()
+
+    def test_ux_polish_hierarchy_no_shards_fa_kv_breakdown_and_moe_default(self) -> None:
+        from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit, QSpinBox
+
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.gui.theme import DARK_PALETTE, get_stylesheet
+        from rdna_launcher.gui.view_models import ModelLibraryView
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        def _q4_info(path: Path, quant: str) -> GgufInfo:
+            return GgufInfo(
+                path=path,
+                architecture="qwen4exp",
+                quant_label=quant,
+                block_count=40,
+                full_attention_interval=4,
+                kv_layer_count=10,
+                context_length=1048576,
+                embedding_length=2048,
+                head_count=16,
+                head_count_kv=2,
+                key_length=256,
+                value_length=256,
+                is_moe=True,
+                compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+                indexer_top_k=2048,
+                dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+                expert_bytes=int(16.88 * 1024 ** 3),
+                ple_bytes=int(10.73 * 1024 ** 3),
+                total_size_bytes=int(30.63 * 1024 ** 3),
+            )
+
+        def _dense_info(path: Path, quant: str, size_gib: float) -> GgufInfo:
+            return GgufInfo(
+                path=path,
+                architecture="qwen35",
+                quant_label=quant,
+                block_count=65,
+                full_attention_interval=4,
+                kv_layer_count=16,
+                context_length=262144,
+                embedding_length=5120,
+                head_count=24,
+                head_count_kv=4,
+                key_length=256,
+                value_length=256,
+                total_size_bytes=int(size_gib * 1024 ** 3),
+            )
+
+        q4_dir = Path("/models/Qwen4-35B-A3B")
+        q4_p1 = q4_dir / "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+        q4_entry = ModelEntry(
+            model_id="q4-off-q4km",
+            display_name="Qwen4-35B-A3B",
+            family_name="Qwen4-35B-A3B",
+            edition="official",
+            quant_label="Q4_K_M",
+            primary_path=q4_p1,
+            directory=q4_dir,
+            shards=[
+                q4_p1,
+                q4_dir / "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                q4_dir / "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+            ],
+            shard_count=3,
+            complete=True,
+            missing_indices=[],
+            total_size_bytes=int(30.63 * 1024 ** 3),
+            info=_q4_info(q4_p1, "Q4_K_M"),
+        )
+
+        def _mk_27b(edition: str, quant: str, size_gib: float) -> ModelEntry:
+            p = Path(f"/models/27b-{edition}/Qwen3.8-27B-{quant}.gguf")
+            return ModelEntry(
+                model_id=f"27b-{edition}-{quant}",
+                display_name="Qwen3.8-27B",
+                family_name="Qwen3.8-27B",
+                edition=edition,
+                quant_label=quant,
+                primary_path=p,
+                directory=p.parent,
+                shards=[p],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=int(size_gib * 1024 ** 3),
+                info=_dense_info(p, quant, size_gib),
+            )
+
+        models = [
+            q4_entry,
+            _mk_27b("official", "Q4_K_M", 15.65),
+            _mk_27b("official", "Q6_K", 21.10),
+            _mk_27b("official", "Q8_0", 27.04),
+            _mk_27b("uncensored", "Q8_0", 27.04),
+        ]
+        devs = [
+            HipDevice("ROCm0", 0, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+            HipDevice("ROCm1", 1, "AMD Radeon AI PRO R9700", "gfx1201", 32768, 32768),
+        ]
+        app = QApplication.instance() or QApplication([])
+        app.setStyleSheet(get_stylesheet(DARK_PALETTE))
+
+        for lang in ("zh", "en"):
+            i18n = I18n(lang)
+            # 1) Model Library table: Status column (no Shards / 3/3) and Download Contents (no .gguf)
+            vm = ModelLibraryView(i18n, models_dir=Path("/models"))
+            try:
+                vm.set_models(models)
+                headers = [vm.table.horizontalHeaderItem(c).text() for c in range(vm.table.columnCount())]
+                expected_status_hdr = "状态" if lang == "zh" else "Status"
+                self.assertEqual(headers[4], expected_status_hdr)
+                self.assertNotIn("分片", headers[4])
+                self.assertNotIn("Shard", headers[4])
+                cell_status = vm.table.item(0, 4).text()
+                self.assertEqual(cell_status, "完整" if lang == "zh" else "Complete")
+                self.assertNotIn("/", cell_status)
+
+                dl_headers = [vm.quant_table.horizontalHeaderItem(c).text() for c in range(vm.quant_table.columnCount())]
+                self.assertNotIn("分片", dl_headers[1])
+                self.assertNotIn("Shard", dl_headers[1])
+                for r in range(vm.quant_table.rowCount()):
+                    txt = vm.quant_table.item(r, 1).text()
+                    self.assertNotIn(".gguf", txt)
+                    self.assertNotIn("shards", txt.lower())
+            finally:
+                vm.close()
+
+            # 2) PresetWizardDialog: Family -> Edition -> Quant, no shard name, no chk_fa, MoE default -sm layer, KV breakdown
+            wiz = PresetWizardDialog(
+                i18n,
+                models=models,
+                devices=devs,
+                host_ram_available_mib=128 * 1024,
+                allow_dxgi_fallback=False,
+            )
+            try:
+                self.assertFalse(hasattr(wiz, "chk_fa"))
+                summary_title = wiz.lbl_selected_model_file.text()
+                ed_lbl = "官方版" if lang == "zh" else "Official"
+                self.assertEqual(summary_title, f"Qwen4-35B-A3B · {ed_lbl} · Q4_K_M")
+                self.assertNotIn(".gguf", summary_title)
+                self.assertNotIn("00001", summary_title)
+
+                # MoE defaults to -sm layer on 2 GPUs
+                self.assertTrue(wiz.radio_sm_layer.isChecked())
+                self.assertEqual(wiz._selected_split_mode(), "layer")
+
+                # Switch to dense 27B: Official has 3 quants, Uncensored has 1 quant (Q8_0); defaults to -sm tensor
+                wiz._family_buttons["Qwen3.8-27B"].setChecked(True)
+                self.assertTrue(wiz.radio_sm_tensor.isChecked())
+                self.assertTrue(wiz.radio_edition_official.isEnabled())
+                self.assertTrue(wiz.radio_edition_uncensored.isEnabled())
+                self.assertEqual(list(wiz._quant_buttons.keys()), ["Q4_K_M", "Q6_K", "Q8_0"])
+                wiz.radio_edition_uncensored.setChecked(True)
+                self.assertEqual(list(wiz._quant_buttons.keys()), ["Q8_0"])
+
+                # Switch back to MoE 35B -> defaults back to -sm layer
+                wiz._family_buttons["Qwen4-35B-A3B"].setChecked(True)
+                self.assertTrue(wiz.radio_sm_layer.isChecked())
+
+                # Step 3: 35B · 1M · 8 slots · k8v4 breakdown & savings tip
+                wiz.set_step(2)
+                self.assertTrue(wiz.chk_kv_pool.isEnabled())
+                wiz._ctx_buttons[1048576].click()
+                wiz._slot_buttons[8].click()
+                wiz.combo_kv.setCurrentIndex(wiz.combo_kv.findData("k8v4"))
+                wiz.chk_kv_unified.setChecked(False)
+                wiz.chk_kv_pool.setChecked(False)
+                vram_ded = wiz.lbl_s3_kv_vram_val.text()
+                self.assertIn("8.12 GiB", vram_ded)
+                self.assertIn("8 槽独享" if lang == "zh" else "8 slots", vram_ded)
+                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
+                self.assertIn("MiB", wiz.lbl_s3_kv_tip.text())
+
+                # Share one KV pool -> drops to 8.12 GiB, tip hidden
+                wiz.chk_kv_unified.setChecked(True)
+                vram_uni = wiz.lbl_s3_kv_vram_val.text()
+                self.assertTrue(vram_uni.startswith("8.12 GiB"))
+                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+
+                # Uncheck unified, enable KV host paging -> VRAM < 250 MiB, RAM shows full 8 dedicated
+                wiz.chk_kv_unified.setChecked(False)
+                wiz.chk_kv_pool.setChecked(True)
+                vram_pool = wiz.lbl_s3_kv_vram_val.text()
+                self.assertIn("MiB", vram_pool)
+                pool_mib = int(vram_pool.split("MiB")[0].strip())
+                self.assertLess(pool_mib, 250)
+                self.assertIn("8 槽独享" if lang == "zh" else "8 dedicated", wiz.lbl_s3_kv_ram_val.text())
+                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+
+                # Step 4 always emits -fa on
+                self.assertTrue(wiz.export_config()["flash_attn"])
+                wiz.set_step(3)
+                self.assertIn("-fa on", wiz.txt_cmd.toPlainText())
+
+                # Offscreen geometry check at default & min sizes across Steps 1-4
+                wiz.show()
+                for w, h in ((900, 740), (820, 620)):
+                    wiz.resize(w, h)
+                    for step in range(4):
+                        wiz.set_step(step)
+                        app.processEvents()
+                        crushed = []
+                        for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                            min_h = 20 if cls is QCheckBox else 22
+                            for ctrl in wiz.findChildren(cls):
+                                if ctrl.isVisible() and ctrl.height() < min_h:
+                                    crushed.append((step, w, h, cls.__name__, ctrl.height()))
+                        self.assertEqual(crushed, [], f"Crushed wizard controls ({lang}): {crushed}")
+            finally:
+                wiz.close()
+
+            # 3) PresetEditorDialog: Family · Edition · Quant dropdown, no chk_fa, KV breakdown, geometry
+            ed = PresetEditorDialog(i18n, models=models, devices=devs, host_ram_available_mib=128 * 1024)
+            try:
+                self.assertFalse(hasattr(ed, "chk_fa"))
+                ed_off = "官方版" if lang == "zh" else "Official"
+                ed_unc = "去审核版" if lang == "zh" else "Uncensored"
+                self.assertTrue(ed.combo_model.itemText(0).startswith(f"Qwen4-35B-A3B · {ed_off} · Q4_K_M"))
+                self.assertTrue(ed.combo_model.itemText(4).startswith(f"Qwen3.8-27B · {ed_unc} · Q8_0"))
+                ed.apply_config({
+                    "model_path": str(q4_p1),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "context_size": 1048576,
+                    "kv_quant": "k8v4",
+                    "n_parallel": 8,
+                    "kv_unified": False,
+                    "kv_attendance_pool": False,
+                })
+                assert ed.current_plan is not None
+                self.assertIn("-fa", ed.current_plan.argv)
+                self.assertEqual(ed.current_plan.argv[ed.current_plan.argv.index("-fa") + 1], "on")
+                self.assertIn("8 槽独享" if lang == "zh" else "8 slots", ed.lbl_kv_live_vram_val.text())
+                self.assertTrue(ed.lbl_kv_live_tip.isVisibleTo(ed))
+                ed.show()
+                for w, h in ((1180, 760), (960, 640)):
+                    ed.resize(w, h)
+                    app.processEvents()
+                    crushed = []
+                    for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                        for ctrl in ed.findChildren(cls):
+                            if ctrl.isVisible() and ctrl.height() < 22:
+                                crushed.append((w, h, cls.__name__, ctrl.height()))
+                    self.assertEqual(crushed, [], f"Crushed editor controls ({lang}): {crushed}")
+            finally:
+                ed.close()
 
 
 if __name__ == "__main__":

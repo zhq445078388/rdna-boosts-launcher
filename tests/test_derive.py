@@ -523,6 +523,22 @@ class TestDeriveEngine(unittest.TestCase):
         self.assertTrue(p_wddm.budget.wddm_shared_risk)
         self.assertTrue(any("MoE spill" in w and "KV RAM" in w for w in p_wddm.warnings))
 
+    def test_flash_attn_always_emitted_even_when_false(self) -> None:
+        p = derive_launch_plan(
+            LaunchConfig(
+                model_path="dense.gguf",
+                context_size=32768,
+                kv_quant="fp16",
+                flash_attn=False,
+                kv_attendance_pool=False,
+            ),
+            [_r9700(0)],
+            None,
+        )
+        self.assertIn("-fa", p.argv)
+        self.assertEqual(p.argv[p.argv.index("-fa") + 1], "on")
+        self.assertTrue(any(n.flag == "-fa" and n.value == "on" for n in p.notes))
+
 
 if __name__ == "__main__":
     unittest.main()

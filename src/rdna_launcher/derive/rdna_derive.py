@@ -185,14 +185,14 @@ def derive_launch_plan(
         f"KV cache quantization ({kv_desc}).",
     )
 
-    if resolved.flash_attn or budget.kv_pool_active or ctk not in ("f16", "bf16") or ctv not in ("f16", "bf16"):
-        argv += ["-fa", "on"]
-        _note(
-            "-fa",
-            "on",
-            "开启 Flash Attention 以降低长上下文显存并支持量化 KV。",
-            "Enable Flash Attention for lower VRAM overhead and quantized KV support.",
-        )
+    # Flash Attention is always enabled on RDNA-Boosts.
+    argv += ["-fa", "on"]
+    _note(
+        "-fa",
+        "on",
+        "RDNA-Boosts 始终启用 Flash Attention（降低长上下文显存并支持量化 KV）。",
+        "Flash Attention is always enabled on RDNA-Boosts.",
+    )
 
     # MoE offload strategy — explicit moe_offload_mode takes strict precedence over legacy cmoe_enabled
     use_cmoe = False
