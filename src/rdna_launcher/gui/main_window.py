@@ -1,16 +1,20 @@
 """Main desktop window shell with sidebar navigation, top bar, tray, and orchestration."""
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
+import sys
 import threading
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -131,6 +135,10 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 720)
 
         self._build_ui()
+        self._modal_backdrop = QWidget(self)
+        self._modal_backdrop.setObjectName("modalBackdrop")
+        self._modal_backdrop.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._modal_backdrop.hide()
         self._build_tray()
         self._connect_signals()
 
@@ -707,6 +715,8 @@ class MainWindow(QMainWindow):
             self.start_server(plan, preset_id=pid or None)
 
     def start_server(self, plan: DerivedPlan, *, preset_id: str | None = None) -> bool:
+        if self._explicit_quit:
+            return False
         self._persist_run_config_now()
         active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
         if active is None:
@@ -736,6 +746,8 @@ class MainWindow(QMainWindow):
             self.server_mgr.stop(timeout=8.0)
 
         def _after_stop(_res: object = None) -> None:
+            if self._explicit_quit:
+                return
             if not self.start_server(plan, preset_id=target_preset_id):
                 self.view_run.set_active_preset_id("")
 
@@ -1053,6 +1065,30 @@ class MainWindow(QMainWindow):
         except Exception:
             return 0
 
+    def exec_modal_dialog(self, dlg: QDialog) -> int:
+        """Execute a modal dialog over a dimmed backdrop for clear visual separation."""
+        use_backdrop = self.isVisible()
+        if use_backdrop and self._modal_backdrop is not None:
+            self._modal_backdrop.setGeometry(self.rect())
+            self._modal_backdrop.show()
+            self._modal_backdrop.raise_()
+        try:
+            if self.isVisible():
+                center = self.frameGeometry().center()
+                dlg.move(
+                    max(0, center.x() - dlg.width() // 2),
+                    max(0, center.y() - dlg.height() // 2),
+                )
+            return int(dlg.exec())
+        finally:
+            if self._modal_backdrop is not None:
+                self._modal_backdrop.hide()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if getattr(self, "_modal_backdrop", None) is not None and self._modal_backdrop.isVisible():
+            self._modal_backdrop.setGeometry(self.rect())
+
     def open_setup_wizard(self) -> None:
         existing_models = self._count_existing_models_sync()
         dlg = FirstRunWizard(
@@ -1067,7 +1103,7 @@ class MainWindow(QMainWindow):
         )
         self._open_wizard = dlg
         try:
-            accepted = dlg.exec() == FirstRunWizard.DialogCode.Accepted
+            accepted = self.exec_modal_dialog(dlg) == FirstRunWizard.DialogCode.Accepted
         finally:
             self._open_wizard = None
         if accepted:
@@ -1096,13 +1132,40 @@ class MainWindow(QMainWindow):
                 self.start_model_download(dlg.selected_download_spec)
             self.rescan_models()
 
+    def bring_to_front(self) -> None:
+        """Restore window from tray/minimized state and bring it to the foreground."""
+        was_minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized)
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        )
+        self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                user32 = ctypes.windll.user32
+                hwnd = ctypes.c_void_p(int(self.winId()))
+                if was_minimized:
+                    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                    user32.ShowWindow.restype = ctypes.c_int
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+                user32.SetForegroundWindow.restype = ctypes.c_int
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        if self._open_wizard is not None:
+            self._open_wizard.raise_()
+            self._open_wizard.activateWindow()
+        self.tray_controller.refresh_texts()
+
     def toggle_visibility(self) -> None:
         if self.isVisible() and not self.isMinimized():
             self.hide()
         else:
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+            self.bring_to_front()
+            return
         self.tray_controller.refresh_texts()
 
     def quit_application(self) -> None:

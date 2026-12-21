@@ -32,6 +32,11 @@ DARK_PALETTE = {
     "console_bg": "#0D1117",
     "console_text": "#E2E8F0",
     "selection": "#2A394D",
+    "dialog_bg": "#1C2330",
+    "dialog_header": "#232C3D",
+    "dialog_footer": "#171D28",
+    "dialog_border": "#4A5972",
+    "backdrop": "rgba(5, 8, 14, 175)",
 }
 
 LIGHT_PALETTE = {
@@ -60,6 +65,11 @@ LIGHT_PALETTE = {
     "console_bg": "#F8FAFC",
     "console_text": "#1E293B",
     "selection": "#DBEAFE",
+    "dialog_bg": "#FFFFFF",
+    "dialog_header": "#EFF3F9",
+    "dialog_footer": "#F5F7FB",
+    "dialog_border": "#94A3B8",
+    "backdrop": "rgba(15, 23, 42, 100)",
 }
 
 
@@ -73,6 +83,27 @@ QWidget {{
 
 QMainWindow, QDialog, QWidget#centralRoot {{
     background-color: {p["window"]};
+}}
+
+/* Elevated modal dialogs & dimmed backdrop for unmistakable visual separation */
+QDialog#setupWizardDialog, QDialog#presetEditorDialog {{
+    background-color: {p["dialog_bg"]};
+    border: 1px solid {p["dialog_border"]};
+}}
+
+QFrame#wizardHeader {{
+    background-color: {p["dialog_header"]};
+    border-top: 3px solid {p["accent"]};
+    border-bottom: 1px solid {p["dialog_border"]};
+}}
+
+QFrame#wizardFooter {{
+    background-color: {p["dialog_footer"]};
+    border-top: 1px solid {p["border_strong"]};
+}}
+
+QWidget#modalBackdrop {{
+    background-color: {p["backdrop"]};
 }}
 
 QScrollArea {{

@@ -91,6 +91,7 @@ class PresetEditorDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("presetEditorDialog")
         self._i18n = i18n
         self._is_new = preset is None
         self._preset_id = preset.id if preset is not None else f"p-{uuid.uuid4().hex[:8]}"

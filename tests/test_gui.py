@@ -937,6 +937,95 @@ class TestNativeGui(unittest.TestCase):
             finally:
                 win.quit_application()
 
+    def test_single_instance_wakes_existing_window_and_modal_backdrop(self) -> None:
+        import subprocess
+        import time
+
+        from PySide6.QtCore import QTimer
+
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.single_instance import SingleInstanceGuard
+        from rdna_launcher.gui.wizard import FirstRunWizard
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            win, _ = self._make_window(data_dir)
+            guard = SingleInstanceGuard(data_dir)
+            other_guard = SingleInstanceGuard(data_dir / "other")
+            woke: list[bool] = []
+            try:
+                self.assertTrue(guard.try_acquire_or_wake())
+                self.assertTrue(guard.is_primary)
+                # Different data_dir acquires independently
+                self.assertTrue(other_guard.try_acquire_or_wake())
+
+                guard.wake_requested.connect(lambda: (woke.append(True), win.bring_to_front()))
+                # Simulate main window hidden in system tray
+                win.hide()
+                self.assertFalse(win.isVisible())
+
+                # Launch a real second process trying to open the same data_dir
+                probe_code = (
+                    "import sys; from pathlib import Path; "
+                    "from PySide6.QtWidgets import QApplication; "
+                    "from rdna_launcher.gui.single_instance import SingleInstanceGuard; "
+                    "app = QApplication([]); "
+                    "g = SingleInstanceGuard(Path(sys.argv[1])); "
+                    "sys.exit(0 if not g.try_acquire_or_wake(timeout_ms=1500) else 2)"
+                )
+                env = os.environ.copy()
+                env["QT_QPA_PLATFORM"] = "offscreen"
+                env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", probe_code, str(data_dir)],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                deadline = time.monotonic() + 8.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.02)
+                for _ in range(10):
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                rc = proc.wait(timeout=5.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                self.assertEqual(rc, 0)
+                self.assertEqual(woke, [True])
+                self.assertTrue(win.isVisible())
+
+                # Verify elevated modal dialog styling & backdrop overlay lifecycle
+                wiz = FirstRunWizard(I18n("zh"), existing_model_count=3, probe_toolchain=False, parent=win)
+                self.assertEqual(wiz.objectName(), "setupWizardDialog")
+                self.assertEqual(wiz.header_frame.objectName(), "wizardHeader")
+                self.assertEqual(wiz.footer_frame.objectName(), "wizardFooter")
+                self.assertTrue(bool(wiz.lbl_modal_badge.text().strip()))
+                backdrop_seen: list[bool] = []
+
+                close_timer = QTimer(wiz)
+                close_timer.setInterval(50)
+
+                def _check_and_close() -> None:
+                    if not wiz.isVisible():
+                        return
+                    backdrop_seen.append(win._modal_backdrop.isVisible())
+                    close_timer.stop()
+                    wiz.reject()
+
+                close_timer.timeout.connect(_check_and_close)
+                close_timer.start()
+                win.exec_modal_dialog(wiz)
+                self.assertEqual(backdrop_seen, [True])
+                self.assertFalse(win._modal_backdrop.isVisible())
+            finally:
+                guard.release()
+                other_guard.release()
+                win.quit_application()
+
 
 if __name__ == "__main__":
     unittest.main()

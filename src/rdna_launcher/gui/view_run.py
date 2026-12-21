@@ -664,9 +664,15 @@ class RunConsoleView(QWidget):
         dlg.refresh_devices_requested.connect(self.refresh_devices_requested.emit)
         return dlg
 
+    def _exec_dialog(self, dlg: PresetEditorDialog) -> int:
+        host = self.window()
+        if hasattr(host, "exec_modal_dialog"):
+            return int(host.exec_modal_dialog(dlg))
+        return int(dlg.exec())
+
     def open_new_preset_dialog(self) -> LauncherPreset | None:
         dlg = self.create_editor_dialog(None)
-        if dlg.exec() == PresetEditorDialog.DialogCode.Accepted and dlg.result_preset is not None:
+        if self._exec_dialog(dlg) == PresetEditorDialog.DialogCode.Accepted and dlg.result_preset is not None:
             new_p = dlg.result_preset
             self._presets.append(new_p)
             self._selected_preset_id = new_p.id
@@ -683,7 +689,7 @@ class RunConsoleView(QWidget):
         if preset is None:
             return None
         dlg = self.create_editor_dialog(preset)
-        if dlg.exec() == PresetEditorDialog.DialogCode.Accepted:
+        if self._exec_dialog(dlg) == PresetEditorDialog.DialogCode.Accepted:
             if dlg.deleted:
                 self._presets = [p for p in self._presets if p.id != preset.id]
                 if self._selected_preset_id == preset.id:

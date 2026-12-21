@@ -11,6 +11,7 @@ from ..paths import LauncherPaths, resolve_paths
 from ..version import APP_ID, APP_NAME, APP_VERSION
 from .icon import create_app_icon
 from .main_window import MainWindow
+from .single_instance import SingleInstanceGuard
 from .theme import get_stylesheet
 
 
@@ -35,7 +36,14 @@ def run_gui(paths: LauncherPaths | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(get_stylesheet(settings.theme))
 
+    guard = SingleInstanceGuard(resolved.data_dir, parent=app)
+    if not guard.try_acquire_or_wake():
+        # An existing instance is already running and has been signaled to come to front.
+        return 0
+
     window = MainWindow(resolved, settings, enable_background_services=True)
+    guard.wake_requested.connect(window.bring_to_front)
+    app.aboutToQuit.connect(guard.release)
     window.tray_controller.show()
 
     should_wizard = not settings.active_build_id and not settings.model_roots
@@ -47,5 +55,8 @@ def run_gui(paths: LauncherPaths | None = None) -> int:
             window.open_setup_wizard()
 
     if owns_app:
-        return int(app.exec())
+        try:
+            return int(app.exec())
+        finally:
+            guard.release()
     return 0

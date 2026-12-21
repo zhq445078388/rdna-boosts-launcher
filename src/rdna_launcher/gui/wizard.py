@@ -104,6 +104,7 @@ class FirstRunWizard(QDialog):
         self._val_timer.setInterval(250)
         self._val_timer.timeout.connect(self._run_bin_validation_async)
 
+        self.setObjectName("setupWizardDialog")
         self.setWindowIcon(create_app_icon("idle"))
         self.resize(840, 620)
         self.setMinimumSize(780, 560)
@@ -122,12 +123,15 @@ class FirstRunWizard(QDialog):
             QTimer.singleShot(100, self._run_gpu_detect_async)
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 18)
-        root.setSpacing(14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Header
-        hdr = QHBoxLayout()
+        # Elevated modal header banner (accent top border + contrasting header bar + dialog badge)
+        self.header_frame = QFrame()
+        self.header_frame.setObjectName("wizardHeader")
+        hdr = QHBoxLayout(self.header_frame)
+        hdr.setContentsMargins(24, 16, 24, 16)
         hdr.setSpacing(14)
         icon_lbl = QLabel()
         icon_lbl.setPixmap(create_app_icon("running").pixmap(42, 42))
@@ -141,7 +145,17 @@ class FirstRunWizard(QDialog):
         title_box.addWidget(self.lbl_title)
         title_box.addWidget(self.lbl_subtitle)
         hdr.addLayout(title_box, 1)
-        root.addLayout(hdr)
+        self.lbl_modal_badge = QLabel()
+        self.lbl_modal_badge.setProperty("pill", "accent")
+        hdr.addWidget(self.lbl_modal_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addWidget(self.header_frame)
+
+        # Main dialog content wrapper
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(24, 16, 24, 16)
+        root.setSpacing(12)
+        outer.addWidget(content, 1)
 
         # Step indicator pills
         self.step_pills_row = QHBoxLayout()
@@ -486,8 +500,12 @@ class FirstRunWizard(QDialog):
         l3.addStretch(1)
         self.stack.addWidget(p3)
 
-        # Footer navigation
-        nav = QHBoxLayout()
+        # Elevated footer navigation bar
+        self.footer_frame = QFrame()
+        self.footer_frame.setObjectName("wizardFooter")
+        nav = QHBoxLayout(self.footer_frame)
+        nav.setContentsMargins(24, 12, 24, 12)
+        nav.setSpacing(10)
         self.btn_cancel = QPushButton()
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_back = QPushButton()
@@ -499,7 +517,7 @@ class FirstRunWizard(QDialog):
         nav.addStretch(1)
         nav.addWidget(self.btn_back)
         nav.addWidget(self.btn_next)
-        root.addLayout(nav)
+        outer.addWidget(self.footer_frame)
 
     def _on_toggle_import_panel(self, checked: bool) -> None:
         self.box_import.setVisible(bool(checked))
@@ -728,6 +746,7 @@ class FirstRunWizard(QDialog):
         self.setWindowTitle(t("wizard.title"))
         self.lbl_title.setText(t("wizard.title"))
         self.lbl_subtitle.setText(t("wizard.subtitle"))
+        self.lbl_modal_badge.setText(t("wizard.modal_badge"))
 
         self.step_pills[0].setText(t("wizard.pill.step1"))
         self.step_pills[1].setText(t("wizard.pill.step2"))
