@@ -1,6 +1,7 @@
-"""Page 3 — Self-Build Center: toolchain health, patch/build pipeline, snapshots & import."""
+"""Page 3 — Self-Build Center: zero-jargon 1-click auto-build + collapsible Advanced panel."""
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -54,8 +56,75 @@ def _card(title: str = "") -> tuple[QFrame, QVBoxLayout, QLabel]:
     return frame, lay, lbl
 
 
+def _short_gpu_name(raw_name: str) -> str:
+    """Shorten verbose adapter names slightly for friendly single-line display."""
+    name = str(raw_name or "").strip()
+    if name.startswith("AMD Radeon AI PRO "):
+        return name.replace("AMD Radeon AI PRO ", "Radeon AI PRO ", 1)
+    if name.startswith("AMD Radeon "):
+        return name.replace("AMD Radeon ", "Radeon ", 1)
+    return name or "AMD GPU"
+
+
+def format_gpu_summary(rec: ArchRecommendation) -> str:
+    """Return a friendly GPU summary without gfx* / PCI jargon."""
+    gpus = [g for g in rec.detected_gpus if g.gfx_arch] or list(rec.detected_gpus)
+    if not gpus:
+        return ""
+    counts = Counter(_short_gpu_name(g.name) for g in gpus)
+    parts = [f"{cnt}× {name}" if cnt > 1 else name for name, cnt in counts.items()]
+    return " + ".join(parts)
+
+
+_FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
+    "_rocm_sdk_core": "ROCm 运行库",
+    "_rocm_sdk_devel": "ROCm 编译工具",
+    "clang++": "ROCm 编译器",
+    "clang": "ROCm 编译器",
+    "cmake": "CMake 构建工具",
+    "ninja": "Ninja 构建工具",
+    "git": "Git 源码工具",
+    "mt.exe": "Windows SDK",
+    "rc.exe": "Windows SDK",
+    "vswhere": "Visual Studio 生成工具",
+    "vcvars64": "Visual Studio 生成工具",
+}
+
+_FRIENDLY_TOOL_NAMES_EN: dict[str, str] = {
+    "_rocm_sdk_core": "ROCm Runtime",
+    "_rocm_sdk_devel": "ROCm Build Tools",
+    "clang++": "ROCm Compiler",
+    "clang": "ROCm Compiler",
+    "cmake": "CMake",
+    "ninja": "Ninja",
+    "git": "Git",
+    "mt.exe": "Windows SDK",
+    "rc.exe": "Windows SDK",
+    "vswhere": "Visual Studio Build Tools",
+    "vcvars64": "Visual Studio Build Tools",
+}
+
+
+def format_missing_toolchain_items(report: ToolchainReport, *, is_zh: bool) -> list[tuple[str, str]]:
+    """Deduplicate missing toolchain items into (friendly_name, 1-line fix) pairs."""
+    name_map = _FRIENDLY_TOOL_NAMES_ZH if is_zh else _FRIENDLY_TOOL_NAMES_EN
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for item in report.items:
+        if item.status != "missing":
+            continue
+        key = item.name.strip().lower()
+        friendly = name_map.get(key, item.name)
+        if friendly in seen:
+            continue
+        seen.add(friendly)
+        fix = (item.fix_zh if is_zh else item.fix_en) or (item.detail_zh if is_zh else item.detail_en) or ""
+        out.append((friendly, fix.strip()))
+    return out
+
+
 class BuildCenterView(QWidget):
-    """Toolchain inspection, RDNA-Boosts self-build options, and snapshot manager."""
+    """Layer 1: 1-Click Auto-Build Hero · Layer 2: Installed Versions · Layer 3: Collapsed Advanced."""
 
     recheck_toolchain_requested = Signal()
     redetect_gpu_requested = Signal()
@@ -75,6 +144,7 @@ class BuildCenterView(QWidget):
         self._toolchain: ToolchainReport | None = None
         self._gpu_recommendation: ArchRecommendation | None = None
         self._building = False
+        self._build_state = "idle"
         self._local_patches: list[str] = []
 
         self._build_ui()
@@ -95,24 +165,173 @@ class BuildCenterView(QWidget):
         scroll.setWidget(root)
         outer.addWidget(scroll, 1)
 
-        # Card 1 (PRIMARY DEFAULT): Source, Patches & Self-Build Options
-        c_opt, l_opt, self.lbl_c_opt = _card()
-        c_opt.setProperty("banner", "true")
-        opt_hdr = QHBoxLayout()
-        opt_hdr.addWidget(self.lbl_c_opt)
+        # =====================================================================
+        # LAYER 1 (Hero Card — Visible by Default): One-Click Auto-Build
+        # =====================================================================
+        c_hero, l_hero, self.lbl_c_opt = _card()
+        c_hero.setProperty("banner", "true")
+
+        hero_hdr = QHBoxLayout()
+        hero_hdr.setSpacing(8)
+        hero_hdr.addWidget(self.lbl_c_opt)
         self.badge_primary_build = QLabel()
         self.badge_primary_build.setProperty("pill", "accent")
-        opt_hdr.addWidget(self.badge_primary_build)
-        opt_hdr.addStretch(1)
-        l_opt.removeWidget(self.lbl_c_opt)
-        l_opt.insertLayout(0, opt_hdr)
+        hero_hdr.addWidget(self.badge_primary_build)
+        hero_hdr.addStretch(1)
+        self.btn_redetect_gpu = QPushButton()
+        self.btn_redetect_gpu.setProperty("variant", "secondary")
+        self.btn_redetect_gpu.clicked.connect(self._on_redetect_all)
+        hero_hdr.addWidget(self.btn_redetect_gpu)
+        l_hero.removeWidget(self.lbl_c_opt)
+        l_hero.insertLayout(0, hero_hdr)
 
         self.lbl_primary_hint = QLabel()
         self.lbl_primary_hint.setObjectName("mutedLabel")
         self.lbl_primary_hint.setWordWrap(True)
-        l_opt.addWidget(self.lbl_primary_hint)
+        l_hero.addWidget(self.lbl_primary_hint)
+
+        # 2-line plain-language auto-status summary card
+        self.card_hero_status = QFrame()
+        self.card_hero_status.setProperty("subcard", "true")
+        hs_lay = QVBoxLayout(self.card_hero_status)
+        hs_lay.setContentsMargins(14, 10, 14, 10)
+        hs_lay.setSpacing(6)
+
+        gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(10)
+        self.lbl_hero_gpu_key = QLabel()
+        self.lbl_hero_gpu_key.setObjectName("accentLabel")
+        self.lbl_hero_gpu_key.setMinimumWidth(84)
+        self.lbl_hero_gpu = QLabel()
+        self.lbl_hero_gpu.setWordWrap(True)
+        gpu_row.addWidget(self.lbl_hero_gpu_key)
+        gpu_row.addWidget(self.lbl_hero_gpu, 1)
+        hs_lay.addLayout(gpu_row)
+
+        env_row = QHBoxLayout()
+        env_row.setSpacing(10)
+        self.lbl_hero_env_key = QLabel()
+        self.lbl_hero_env_key.setObjectName("accentLabel")
+        self.lbl_hero_env_key.setMinimumWidth(84)
+        self.lbl_hero_env = QLabel()
+        self.lbl_hero_env.setWordWrap(True)
+        env_row.addWidget(self.lbl_hero_env_key)
+        env_row.addWidget(self.lbl_hero_env, 1)
+        hs_lay.addLayout(env_row)
+
+        # Plain-language missing-tools callout (hidden when environment is ready)
+        self.callout_missing_env = QLabel()
+        self.callout_missing_env.setObjectName("warningLabel")
+        self.callout_missing_env.setWordWrap(True)
+        self.callout_missing_env.setVisible(False)
+        hs_lay.addWidget(self.callout_missing_env)
+
+        l_hero.addWidget(self.card_hero_status)
+
+        # Single primary hero button + progress bar + 4-stage status label
+        act_row = QHBoxLayout()
+        act_row.setSpacing(12)
+        self.btn_start_build = QPushButton()
+        self.btn_start_build.setProperty("variant", "primary")
+        self.btn_start_build.setMinimumHeight(38)
+        self.btn_start_build.clicked.connect(self._on_hero_button_clicked)
+        act_row.addWidget(self.btn_start_build)
+
+        prog_col = QVBoxLayout()
+        prog_col.setSpacing(4)
+        self.lbl_build_step = QLabel()
+        self.lbl_build_step.setObjectName("mutedLabel")
+        self.lbl_build_step.setWordWrap(True)
+        self.bar_build = QProgressBar()
+        self.bar_build.setRange(0, 100)
+        self.bar_build.setValue(0)
+        self.bar_build.setFixedHeight(10)
+        self.bar_build.setTextVisible(False)
+        prog_col.addWidget(self.lbl_build_step)
+        prog_col.addWidget(self.bar_build)
+        act_row.addLayout(prog_col, 1)
+        l_hero.addLayout(act_row)
+
+        # Compact log drawer toggle (collapsed when idle; auto-expands on build/error)
+        log_hdr = QHBoxLayout()
+        self.btn_toggle_log = QPushButton()
+        self.btn_toggle_log.setProperty("variant", "secondary")
+        self.btn_toggle_log.setCheckable(True)
+        self.btn_toggle_log.setChecked(False)
+        self.btn_toggle_log.toggled.connect(self._on_toggle_log)
+        log_hdr.addWidget(self.btn_toggle_log)
+        log_hdr.addStretch(1)
+        l_hero.addLayout(log_hdr)
+
+        self.txt_build_log = QPlainTextEdit()
+        self.txt_build_log.setReadOnly(True)
+        self.txt_build_log.setFixedHeight(130)
+        self.txt_build_log.setMaximumBlockCount(4000)
+        self.txt_build_log.setVisible(False)
+        l_hero.addWidget(self.txt_build_log)
+
+        lay.addWidget(c_hero)
+
+        # =====================================================================
+        # LAYER 2 (Clean Card — Visible by Default): Installed Engine Versions
+        # =====================================================================
+        c_snap, l_snap, self.lbl_c_snap = _card()
+        snap_hdr = QHBoxLayout()
+        snap_hdr.setSpacing(8)
+        snap_hdr.addWidget(self.lbl_c_snap)
+        snap_hdr.addStretch(1)
+        self.btn_inspect = QPushButton()
+        self.btn_inspect.setProperty("variant", "secondary")
+        self.btn_inspect.clicked.connect(self._inspect_selected)
+        self.btn_import_bin = QPushButton()
+        self.btn_import_bin.setProperty("variant", "secondary")
+        self.btn_import_bin.clicked.connect(self._import_bin)
+        snap_hdr.addWidget(self.btn_inspect)
+        snap_hdr.addWidget(self.btn_import_bin)
+        l_snap.removeWidget(self.lbl_c_snap)
+        l_snap.insertLayout(0, snap_hdr)
+
+        self.lbl_snap_empty = QLabel()
+        self.lbl_snap_empty.setObjectName("mutedLabel")
+        self.lbl_snap_empty.setWordWrap(True)
+        l_snap.addWidget(self.lbl_snap_empty)
+
+        self.snap_table = QTableWidget(0, 3)
+        self.snap_table.setAlternatingRowColors(True)
+        self.snap_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.snap_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.snap_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.snap_table.verticalHeader().setVisible(False)
+        sh = self.snap_table.horizontalHeader()
+        sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        sh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        sh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.snap_table.setFixedHeight(160)
+        l_snap.addWidget(self.snap_table)
+        lay.addWidget(c_snap)
+
+        # =====================================================================
+        # LAYER 3 (Collapsed by Default!): Advanced Build Options
+        # =====================================================================
+        self.btn_toggle_advanced = QPushButton()
+        self.btn_toggle_advanced.setProperty("variant", "secondary")
+        self.btn_toggle_advanced.setCheckable(True)
+        self.btn_toggle_advanced.setChecked(False)
+        self.btn_toggle_advanced.setStyleSheet("text-align: left; padding: 8px 14px;")
+        self.btn_toggle_advanced.toggled.connect(self._on_toggle_advanced)
+        lay.addWidget(self.btn_toggle_advanced)
+
+        self.advanced_panel = QWidget()
+        adv_lay = QVBoxLayout(self.advanced_panel)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(12)
+        self.advanced_panel.setVisible(False)
+
+        # Advanced Card A: Expert Build Parameters (GPU Arches, Shape A/B, CMake flags, Sync & Patches)
+        c_adv_opt, l_adv_opt, self.lbl_adv_opt = _card()
 
         sync_row = QHBoxLayout()
+        sync_row.setSpacing(10)
         self.btn_sync = QPushButton()
         self.btn_sync.setProperty("variant", "secondary")
         self.btn_sync.clicked.connect(self.sync_repos_requested.emit)
@@ -121,33 +340,29 @@ class BuildCenterView(QWidget):
         self.lbl_manifest.setWordWrap(True)
         sync_row.addWidget(self.btn_sync)
         sync_row.addWidget(self.lbl_manifest, 1)
-        l_opt.addLayout(sync_row)
+        l_adv_opt.addLayout(sync_row)
 
-        # Auto-detected AMD GPU recommendation banner (zero-VRAM DXGI)
+        # Technical GPU detection details (with gfx* arch badge & reason)
         self.card_gpu_detect = QFrame()
         self.card_gpu_detect.setProperty("subcard", "true")
         gdl = QVBoxLayout(self.card_gpu_detect)
-        gdl.setContentsMargins(12, 10, 12, 10)
-        gdl.setSpacing(6)
+        gdl.setContentsMargins(12, 8, 12, 8)
+        gdl.setSpacing(4)
         gd_hdr = QHBoxLayout()
         gd_hdr.setSpacing(8)
         self.lbl_gpu_detect_title = QLabel()
         self.lbl_gpu_detect_title.setObjectName("accentLabel")
         self.badge_gpu_detect = QLabel()
         self.badge_gpu_detect.setProperty("pill", "info")
-        self.btn_redetect_gpu = QPushButton()
-        self.btn_redetect_gpu.setProperty("variant", "secondary")
-        self.btn_redetect_gpu.clicked.connect(self.redetect_gpu_requested.emit)
         gd_hdr.addWidget(self.lbl_gpu_detect_title)
         gd_hdr.addWidget(self.badge_gpu_detect)
         gd_hdr.addStretch(1)
-        gd_hdr.addWidget(self.btn_redetect_gpu)
         gdl.addLayout(gd_hdr)
         self.lbl_gpu_detect_reason = QLabel()
         self.lbl_gpu_detect_reason.setObjectName("mutedLabel")
         self.lbl_gpu_detect_reason.setWordWrap(True)
         gdl.addWidget(self.lbl_gpu_detect_reason)
-        l_opt.addWidget(self.card_gpu_detect)
+        l_adv_opt.addWidget(self.card_gpu_detect)
 
         arch_row1 = QHBoxLayout()
         arch_row1.setSpacing(10)
@@ -161,7 +376,7 @@ class BuildCenterView(QWidget):
             self.arch_checks[arch] = chk
             arch_row1.addWidget(chk)
         arch_row1.addStretch(1)
-        l_opt.addLayout(arch_row1)
+        l_adv_opt.addLayout(arch_row1)
 
         arch_row2 = QHBoxLayout()
         arch_row2.setSpacing(10)
@@ -175,9 +390,12 @@ class BuildCenterView(QWidget):
         arch_row2.addWidget(self.edit_custom_arch)
         arch_row2.addStretch(1)
         arch_row2.addWidget(self.badge_shape)
-        l_opt.addLayout(arch_row2)
+        l_adv_opt.addLayout(arch_row2)
 
-        flags_row = QHBoxLayout()
+        flags_grid = QGridLayout()
+        flags_grid.setContentsMargins(0, 0, 0, 0)
+        flags_grid.setHorizontalSpacing(14)
+        flags_grid.setVerticalSpacing(6)
         self.chk_graphs = QCheckBox()
         self.chk_graphs.setChecked(True)
         self.chk_mfma = QCheckBox()
@@ -188,10 +406,14 @@ class BuildCenterView(QWidget):
         self.chk_rccl.setChecked(False)
         self.chk_inc = QCheckBox()
         self.chk_inc.setChecked(True)
-        for chk in (self.chk_graphs, self.chk_mfma, self.chk_novmm, self.chk_rccl, self.chk_inc):
-            flags_row.addWidget(chk)
-        flags_row.addStretch(1)
-        l_opt.addLayout(flags_row)
+        # 2-row grid (3 + 2) prevents horizontal overflow at 1100x720 in zh/en
+        flags_grid.addWidget(self.chk_graphs, 0, 0)
+        flags_grid.addWidget(self.chk_mfma, 0, 1)
+        flags_grid.addWidget(self.chk_novmm, 0, 2)
+        flags_grid.addWidget(self.chk_rccl, 1, 0)
+        flags_grid.addWidget(self.chk_inc, 1, 1)
+        flags_grid.setColumnStretch(3, 1)
+        l_adv_opt.addLayout(flags_grid)
 
         patch_hdr = QHBoxLayout()
         self.lbl_patches = QLabel()
@@ -203,39 +425,14 @@ class BuildCenterView(QWidget):
         patch_hdr.addWidget(self.lbl_patches, 1)
         patch_hdr.addWidget(self.btn_add_patch)
         patch_hdr.addWidget(self.btn_remove_patch)
-        l_opt.addLayout(patch_hdr)
+        l_adv_opt.addLayout(patch_hdr)
 
         self.patch_list = QListWidget()
-        self.patch_list.setFixedHeight(64)
-        l_opt.addWidget(self.patch_list)
+        self.patch_list.setFixedHeight(74)
+        l_adv_opt.addWidget(self.patch_list)
+        adv_lay.addWidget(c_adv_opt)
 
-        build_act = QHBoxLayout()
-        self.btn_start_build = QPushButton()
-        self.btn_start_build.setProperty("variant", "primary")
-        self.btn_start_build.clicked.connect(self._on_start_build)
-        self.btn_cancel_build = QPushButton()
-        self.btn_cancel_build.setProperty("variant", "danger")
-        self.btn_cancel_build.setEnabled(False)
-        self.btn_cancel_build.clicked.connect(self.cancel_build_requested.emit)
-        self.bar_build = QProgressBar()
-        self.bar_build.setRange(0, 100)
-        self.bar_build.setValue(0)
-        self.lbl_build_step = QLabel("")
-        self.lbl_build_step.setObjectName("mutedLabel")
-        build_act.addWidget(self.btn_start_build)
-        build_act.addWidget(self.btn_cancel_build)
-        build_act.addWidget(self.bar_build, 1)
-        build_act.addWidget(self.lbl_build_step)
-        l_opt.addLayout(build_act)
-
-        self.txt_build_log = QPlainTextEdit()
-        self.txt_build_log.setReadOnly(True)
-        self.txt_build_log.setFixedHeight(120)
-        self.txt_build_log.setMaximumBlockCount(4000)
-        l_opt.addWidget(self.txt_build_log)
-        lay.addWidget(c_opt)
-
-        # Card 2: Toolchain Health
+        # Advanced Card B: Full Toolchain Health Path Table (7+ rows)
         c_tc, l_tc, self.lbl_c_tc = _card()
         tc_hdr = QHBoxLayout()
         tc_hdr.addWidget(self.lbl_c_tc)
@@ -260,53 +457,34 @@ class BuildCenterView(QWidget):
         th.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         th.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         th.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.tc_table.setFixedHeight(185)
+        self.tc_table.setFixedHeight(210)
         l_tc.addWidget(self.tc_table)
-        lay.addWidget(c_tc)
+        adv_lay.addWidget(c_tc)
 
-        # Card 3: Build Snapshots
-        c_snap, l_snap, self.lbl_c_snap = _card()
-        snap_btns = QHBoxLayout()
-        self.btn_activate = QPushButton()
-        self.btn_activate.clicked.connect(self._activate_selected)
-        self.btn_inspect = QPushButton()
-        self.btn_inspect.clicked.connect(self._inspect_selected)
-        self.btn_remove_snap = QPushButton()
-        self.btn_remove_snap.setProperty("variant", "danger")
-        self.btn_remove_snap.clicked.connect(self._remove_selected)
-        snap_btns.addWidget(self.btn_activate)
-        snap_btns.addWidget(self.btn_inspect)
-        snap_btns.addWidget(self.btn_remove_snap)
-        snap_btns.addStretch(1)
-        l_snap.addLayout(snap_btns)
+        lay.addWidget(self.advanced_panel)
+        lay.addStretch(1)
 
-        self.snap_table = QTableWidget(0, 6)
-        self.snap_table.setAlternatingRowColors(True)
-        self.snap_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.snap_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.snap_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.snap_table.verticalHeader().setVisible(False)
-        sh = self.snap_table.horizontalHeader()
-        sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in (1, 2, 3, 4, 5):
-            sh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        self.snap_table.setFixedHeight(150)
-        l_snap.addWidget(self.snap_table)
-        lay.addWidget(c_snap)
+    def _on_redetect_all(self) -> None:
+        self.redetect_gpu_requested.emit()
+        self.recheck_toolchain_requested.emit()
 
-        # Card 4 (SECONDARY): Import Local bin/
-        c_imp, l_imp, self.lbl_c_imp = _card()
-        imp_row = QHBoxLayout()
-        self.lbl_imp_hint = QLabel()
-        self.lbl_imp_hint.setObjectName("mutedLabel")
-        self.lbl_imp_hint.setWordWrap(True)
-        self.btn_import_bin = QPushButton()
-        self.btn_import_bin.setProperty("variant", "secondary")
-        self.btn_import_bin.clicked.connect(self._import_bin)
-        imp_row.addWidget(self.lbl_imp_hint, 1)
-        imp_row.addWidget(self.btn_import_bin)
-        l_imp.addLayout(imp_row)
-        lay.addWidget(c_imp)
+    def _on_toggle_advanced(self, checked: bool) -> None:
+        self.advanced_panel.setVisible(bool(checked))
+        self.btn_toggle_advanced.setText(
+            self._i18n.tr("builder.advanced.hide" if checked else "builder.advanced.show")
+        )
+
+    def _on_toggle_log(self, checked: bool) -> None:
+        self.txt_build_log.setVisible(bool(checked))
+        self.btn_toggle_log.setText(
+            self._i18n.tr("builder.log.hide" if checked else "builder.log.show")
+        )
+
+    def _on_hero_button_clicked(self) -> None:
+        if self._building:
+            self.cancel_build_requested.emit()
+        else:
+            self._on_start_build()
 
     def set_selected_archs(self, archs: list[str]) -> None:
         wanted = {a.strip() for a in archs if a.strip()}
@@ -344,21 +522,33 @@ class BuildCenterView(QWidget):
         t = self._i18n.tr
         rec = self._gpu_recommendation
         if rec is None:
+            self.lbl_hero_gpu.setText(t("builder.hero.gpu_checking"))
+            self.lbl_hero_gpu.setObjectName("mutedLabel")
             self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
             self.badge_gpu_detect.setProperty("pill", "info")
             self.lbl_gpu_detect_reason.setText(t("gpu.detect.checking"))
+            _repolish(self.lbl_hero_gpu)
             _repolish(self.badge_gpu_detect)
             return
+
+        summary = format_gpu_summary(rec)
         arches_txt = ", ".join(rec.recommended_arches)
-        if not rec.detected_gpus or rec.unmapped_gpus and len(rec.unmapped_gpus) == len(rec.detected_gpus):
+        if not rec.detected_gpus or (rec.unmapped_gpus and len(rec.unmapped_gpus) == len(rec.detected_gpus)):
+            self.lbl_hero_gpu.setText(t("builder.hero.gpu_none"))
+            self.lbl_hero_gpu.setObjectName("warningLabel")
             self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
             self.badge_gpu_detect.setProperty("pill", "warn")
         elif rec.is_mixed_arch:
+            self.lbl_hero_gpu.setText(t("builder.hero.gpu_mixed", summary=summary))
+            self.lbl_hero_gpu.setObjectName("okLabel")
             self.badge_gpu_detect.setText(t("gpu.detect.badge_mixed", arches=arches_txt))
             self.badge_gpu_detect.setProperty("pill", "accent")
         else:
+            self.lbl_hero_gpu.setText(t("builder.hero.gpu_single", summary=summary))
+            self.lbl_hero_gpu.setObjectName("okLabel")
             self.badge_gpu_detect.setText(t("gpu.detect.badge_single", arches=arches_txt))
             self.badge_gpu_detect.setProperty("pill", "ok")
+        _repolish(self.lbl_hero_gpu)
         _repolish(self.badge_gpu_detect)
         self.lbl_gpu_detect_reason.setText(rec.reason_zh if self._i18n.language == "zh" else rec.reason_en)
 
@@ -381,11 +571,36 @@ class BuildCenterView(QWidget):
         self._render_toolchain()
 
     def _render_toolchain(self) -> None:
+        t = self._i18n.tr
         if self._toolchain is None:
+            self.lbl_hero_env.setText(t("builder.hero.env_checking"))
+            self.lbl_hero_env.setObjectName("mutedLabel")
+            self.callout_missing_env.setVisible(False)
+            _repolish(self.lbl_hero_env)
             return
+
         report = self._toolchain
         is_zh = self._i18n.language == "zh"
-        t = self._i18n.tr
+
+        # Plain-language Hero status
+        if report.ready:
+            self.lbl_hero_env.setText(t("builder.hero.env_ready"))
+            self.lbl_hero_env.setObjectName("okLabel")
+            self.callout_missing_env.setVisible(False)
+        else:
+            missing_pairs = format_missing_toolchain_items(report, is_zh=is_zh)
+            names = ("、" if is_zh else ", ").join(name for name, _ in missing_pairs) or "-"
+            self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
+            self.lbl_hero_env.setObjectName("warningLabel")
+            lines = [f"• {name}：{fix}" if is_zh and fix else (f"• {name}: {fix}" if fix else f"• {name}") for name, fix in missing_pairs]
+            if lines:
+                self.callout_missing_env.setText("\n".join(lines))
+                self.callout_missing_env.setVisible(True)
+            else:
+                self.callout_missing_env.setVisible(False)
+        _repolish(self.lbl_hero_env)
+
+        # Detailed 7+ row table inside collapsed Advanced panel
         self.badge_tc.setText(t("common.ready") if report.ready else t("common.missing"))
         self.badge_tc.setProperty("pill", "ok" if report.ready else "warn")
         _repolish(self.badge_tc)
@@ -477,7 +692,8 @@ class BuildCenterView(QWidget):
         else:
             it.setCheckState(Qt.CheckState.Unchecked)
 
-    def _checked_extra_patches(self) -> list[str]:
+    def checked_extra_patches(self) -> list[str]:
+        """Return file paths of all checked wip/ and local .patch entries."""
         out: list[str] = []
         for i in range(self.patch_list.count()):
             it = self.patch_list.item(i)
@@ -485,6 +701,9 @@ class BuildCenterView(QWidget):
                 raw_path = it.data(Qt.ItemDataRole.UserRole)
                 out.append(str(raw_path) if raw_path else it.text())
         return out
+
+    def _checked_extra_patches(self) -> list[str]:
+        return self.checked_extra_patches()
 
     def build_options(self) -> BuildOptions:
         return BuildOptions(
@@ -499,17 +718,51 @@ class BuildCenterView(QWidget):
     def _on_start_build(self) -> None:
         self.start_build_requested.emit(self.build_options(), self._checked_extra_patches())
 
+    def _refresh_hero_button(self) -> None:
+        t = self._i18n.tr
+        if self._building:
+            self.btn_start_build.setText(t("builder.cancel"))
+            self.btn_start_build.setProperty("variant", "danger")
+        else:
+            self.btn_start_build.setText(t("builder.start"))
+            self.btn_start_build.setProperty("variant", "primary")
+        self.btn_start_build.setEnabled(True)
+        _repolish(self.btn_start_build)
+
     def set_build_state(self, state: str) -> None:
-        running = state == "running"
+        self._build_state = state
         busy = state in {"running", "preparing"}
         self._building = busy
-        self.btn_start_build.setEnabled(not busy)
-        self.btn_cancel_build.setEnabled(running)
+        self._refresh_hero_button()
+        t = self._i18n.tr
+        if busy:
+            self.btn_toggle_log.setChecked(True)
+        elif state == "failed":
+            self.btn_toggle_log.setChecked(True)
+            self.lbl_build_step.setText(t("builder.stage.failed"))
+        elif state == "cancelled":
+            self.lbl_build_step.setText(t("builder.stage.cancelled"))
+        elif state == "succeeded":
+            self.bar_build.setValue(100)
+            self.lbl_build_step.setText(t("builder.stage.done"))
+        else:
+            self.lbl_build_step.setText(t("builder.stage.idle"))
+
+    def set_build_stage(self, stage: int, pct: float, detail: str = "") -> None:
+        """Show clean 4-stage progress (1=Sync, 2=Patch, 3=Compile, 4=Package & Activate)."""
+        val = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
+        self.bar_build.setValue(max(0, min(100, int(round(val)))))
+        key = f"builder.stage.{stage}"
+        base = self._i18n.tr(key)
+        self.lbl_build_step.setText(f"{base}  {detail}".strip() if detail else base)
 
     def set_build_progress(self, step_idx: int, total_steps: int, pct: float, label: str) -> None:
         val = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
         self.bar_build.setValue(max(0, min(100, int(round(val)))))
-        self.lbl_build_step.setText(f"[{step_idx}/{total_steps}] {label}")
+        if total_steps == 4:
+            self.lbl_build_step.setText(label or self._i18n.tr(f"builder.stage.{max(1, min(4, step_idx))}"))
+        else:
+            self.lbl_build_step.setText(f"{self._i18n.tr('builder.stage.3')} ({step_idx}/{total_steps})")
 
     def append_build_log(self, line: str) -> None:
         self.txt_build_log.appendPlainText(line.rstrip("\r\n"))
@@ -521,25 +774,53 @@ class BuildCenterView(QWidget):
 
     def _render_snapshots(self) -> None:
         t = self._i18n.tr
+        has_rows = bool(self._snapshots)
+        self.lbl_snap_empty.setVisible(not has_rows)
+        self.snap_table.setVisible(has_rows)
+        self.btn_inspect.setEnabled(has_rows)
         self.snap_table.setRowCount(len(self._snapshots))
         for row, s in enumerate(self._snapshots):
-            src = t("builder.snap.src.self" if s.source == "self_build" else "builder.snap.src.imported")
-            arch = ", ".join(s.gpu_targets) if s.gpu_targets else "-"
-            rel = s.release_tag or "-"
-            rt = t("common.ready") if s.runtime_ok else t("common.warn")
-            act = t("common.active") if s.id == self._active_build_id else "-"
-            for col, val in enumerate([s.label or s.id, src, arch, rel, rt, act]):
-                it = QTableWidgetItem(val)
-                if col == 4:
-                    it.setForeground(QColor("#22C55E" if s.runtime_ok else "#F59E0B"))
-                elif col == 5 and s.id == self._active_build_id:
-                    it.setForeground(QColor("#38BDF8"))
-                self.snap_table.setItem(row, col, it)
+            is_active = s.id == self._active_build_id
+            name_item = QTableWidgetItem(s.label or s.id)
+            name_item.setToolTip(str(s.bin_dir))
+            self.snap_table.setItem(row, 0, name_item)
+
+            if is_active:
+                status_txt = t("builder.snap.status_active")
+                status_color = "#22C55E"
+            elif s.runtime_ok:
+                status_txt = t("builder.snap.status_switchable")
+                status_color = "#94A3B8"
+            else:
+                status_txt = t("builder.snap.status_warn")
+                status_color = "#F59E0B"
+            st_item = QTableWidgetItem(status_txt)
+            st_item.setForeground(QColor(status_color))
+            self.snap_table.setItem(row, 1, st_item)
+
+            actions_w = QWidget()
+            al = QHBoxLayout(actions_w)
+            al.setContentsMargins(6, 2, 6, 2)
+            al.setSpacing(6)
+            btn_act = QPushButton(t("builder.snap.activate"))
+            btn_act.setProperty("variant", "secondary")
+            btn_act.setEnabled(not is_active)
+            btn_act.clicked.connect(lambda _=False, sid=s.id: self.activate_snapshot_requested.emit(sid))
+            btn_del = QPushButton(t("builder.snap.remove"))
+            btn_del.setProperty("variant", "danger")
+            btn_del.clicked.connect(lambda _=False, snap=s: self._remove_snapshot(snap))
+            al.addWidget(btn_act)
+            al.addWidget(btn_del)
+            self.snap_table.setCellWidget(row, 2, actions_w)
+            self.snap_table.setRowHeight(row, 38)
+
+        if has_rows and not self.snap_table.selectionModel().selectedRows():
+            self.snap_table.selectRow(0)
 
     def _selected_snapshot(self) -> BuildSnapshot | None:
         rows = self.snap_table.selectionModel().selectedRows()
         if not rows:
-            return None
+            return self._snapshots[0] if self._snapshots else None
         idx = rows[0].row()
         if 0 <= idx < len(self._snapshots):
             return self._snapshots[idx]
@@ -592,10 +873,7 @@ class BuildCenterView(QWidget):
         vl.addWidget(btns)
         dlg.exec()
 
-    def _remove_selected(self) -> None:
-        s = self._selected_snapshot()
-        if s is None:
-            return
+    def _remove_snapshot(self, s: BuildSnapshot) -> None:
         key = "builder.snap.delete_confirm_imported" if s.source == "imported" else "builder.snap.delete_confirm_self"
         reply = QMessageBox.question(
             self,
@@ -607,21 +885,50 @@ class BuildCenterView(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             self.delete_snapshot_requested.emit(s.id, s.source == "self_build")
 
+    def _remove_selected(self) -> None:
+        s = self._selected_snapshot()
+        if s is not None:
+            self._remove_snapshot(s)
+
     def retranslate(self) -> None:
         t = self._i18n.tr
-        self.lbl_c_tc.setText(t("builder.card.toolchain"))
-        self.btn_recheck.setText(t("builder.tc.recheck"))
-        self.tc_table.setHorizontalHeaderLabels([
-            t("builder.tc.col.tool"),
-            t("builder.tc.col.status"),
-            t("builder.tc.col.version"),
-            t("builder.tc.col.hint"),
-        ])
         self.lbl_c_opt.setText(t("builder.card.options"))
         self.badge_primary_build.setText(t("builder.primary_badge"))
         self.lbl_primary_hint.setText(t("builder.primary_hint"))
+        self.lbl_hero_gpu_key.setText(t("builder.hero.gpu_label"))
+        self.lbl_hero_env_key.setText(t("builder.hero.env_label"))
+        self.btn_redetect_gpu.setText(t("builder.hero.redetect"))
+        self._refresh_hero_button()
+        if self._build_state == "idle":
+            self.lbl_build_step.setText(t("builder.stage.idle"))
+        elif self._build_state == "succeeded":
+            self.lbl_build_step.setText(t("builder.stage.done"))
+        elif self._build_state == "cancelled":
+            self.lbl_build_step.setText(t("builder.stage.cancelled"))
+        elif self._build_state == "failed":
+            self.lbl_build_step.setText(t("builder.stage.failed"))
+
+        self.btn_toggle_log.setText(
+            t("builder.log.hide" if self.btn_toggle_log.isChecked() else "builder.log.show")
+        )
+        self.btn_toggle_advanced.setText(
+            t("builder.advanced.hide" if self.btn_toggle_advanced.isChecked() else "builder.advanced.show")
+        )
+
+        # Layer 2
+        self.lbl_c_snap.setText(t("builder.card.snapshots"))
+        self.lbl_snap_empty.setText(t("builder.snap.empty"))
+        self.btn_inspect.setText(t("builder.snap.inspect"))
+        self.btn_import_bin.setText(t("builder.snap.import"))
+        self.snap_table.setHorizontalHeaderLabels([
+            t("builder.snap.col.label"),
+            t("builder.snap.col.active"),
+            t("builder.snap.col.actions"),
+        ])
+
+        # Layer 3 (Advanced)
+        self.lbl_adv_opt.setText(t("builder.arch.label"))
         self.lbl_gpu_detect_title.setText(t("gpu.detect.title"))
-        self.btn_redetect_gpu.setText(t("gpu.detect.rescan"))
         self._render_gpu_recommendation()
         self.btn_sync.setText(t("builder.sync_btn"))
         if self._manifest is None:
@@ -637,22 +944,14 @@ class BuildCenterView(QWidget):
         self.lbl_patches.setText(t("builder.patches.label"))
         self.btn_add_patch.setText(t("builder.patches.add"))
         self.btn_remove_patch.setText(t("builder.patches.remove"))
-        self.btn_start_build.setText(t("builder.start"))
-        self.btn_cancel_build.setText(t("builder.cancel"))
-        self.lbl_c_snap.setText(t("builder.card.snapshots"))
-        self.lbl_c_imp.setText(t("builder.card.import_secondary"))
-        self.lbl_imp_hint.setText(t("builder.import_secondary_hint"))
-        self.btn_import_bin.setText(t("builder.snap.import"))
-        self.btn_activate.setText(t("builder.snap.activate"))
-        self.btn_inspect.setText(t("builder.snap.inspect"))
-        self.btn_remove_snap.setText(t("builder.snap.remove"))
-        self.snap_table.setHorizontalHeaderLabels([
-            t("builder.snap.col.label"),
-            t("builder.snap.col.source"),
-            t("builder.snap.col.arch"),
-            t("builder.snap.col.release"),
-            t("builder.snap.col.runtime"),
-            t("builder.snap.col.active"),
+
+        self.lbl_c_tc.setText(t("builder.card.toolchain"))
+        self.btn_recheck.setText(t("builder.tc.recheck"))
+        self.tc_table.setHorizontalHeaderLabels([
+            t("builder.tc.col.tool"),
+            t("builder.tc.col.status"),
+            t("builder.tc.col.version"),
+            t("builder.tc.col.hint"),
         ])
         self._update_shape_badge()
         self._render_toolchain()

@@ -1,4 +1,4 @@
-"""3-step First-Run Setup Wizard: Self-Build Default + Model Download Default + Preferences."""
+"""3-step First-Run Setup Wizard: Zero-Jargon Auto-Build + Smart Model Detection + Preferences."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,8 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..builder.compiler import SUPPORTED_GPU_ARCHS
-from ..builder.toolchain import detect_toolchain
+from ..builder.toolchain import ToolchainReport, detect_toolchain
 from ..hardware.gpu_detect import ArchRecommendation, detect_amd_gpus, recommend_build_targets
 from ..hardware.rocm_runtime import validate_bin_dir
 from ..models.catalog import (
@@ -39,6 +38,7 @@ from ..models.catalog import (
 from .i18n import I18n
 from .icon import create_app_icon
 from .theme import apply_win11_titlebar_theme
+from .view_builder import format_gpu_summary, format_missing_toolchain_items
 from .view_models import ExternalStructureGuide, build_download_spec
 from .workers import GenericAsyncTask
 
@@ -56,7 +56,7 @@ def _fmt_gib(num_bytes: int) -> str:
 
 
 class FirstRunWizard(QDialog):
-    """3-step setup dialog prioritizing Self-Build and Direct Model Download."""
+    """3-step setup dialog with zero-jargon Step 1 and existing-model detection in Step 2."""
 
     def __init__(
         self,
@@ -67,6 +67,7 @@ class FirstRunWizard(QDialog):
         initial_theme: str = "dark",
         initial_minimize_to_tray: bool = True,
         initial_mirror: str = DEFAULT_HF_MIRROR,
+        existing_model_count: int = 0,
         probe_toolchain: bool = True,
         parent: QWidget | None = None,
     ) -> None:
@@ -77,10 +78,12 @@ class FirstRunWizard(QDialog):
         self._edition_kind: Literal["official", "uncensored"] = "official"
         self._current_edition: ModelEdition | None = None
         self._probe_toolchain = probe_toolchain
+        self._existing_model_count = max(0, int(existing_model_count))
 
         # Exported selections
         self.selected_engine_mode: Literal["self_build", "import"] = "self_build"
         self.selected_gpu_archs: list[str] = ["gfx1201"]
+        self.selected_auto_start_build: bool = False
         self.selected_bin_dir: str = ""
         self.selected_model_mode: Literal["download", "external"] = "download"
         self.selected_download_spec: dict[str, Any] | None = None
@@ -92,17 +95,18 @@ class FirstRunWizard(QDialog):
 
         self._val_seq = 0
         self._bg_tasks: list[GenericAsyncTask] = []
-        self._tc_summary_state: tuple[str, int, int, int] = ("checking", 0, 0, 0)
+        self._tc_report: ToolchainReport | None = None
+        self._tc_probed = False
+        self._user_toggled_start_now = False
         self._gpu_recommendation: ArchRecommendation | None = None
-        self._extra_detected_arches: list[str] = []
         self._val_timer = QTimer(self)
         self._val_timer.setSingleShot(True)
         self._val_timer.setInterval(250)
         self._val_timer.timeout.connect(self._run_bin_validation_async)
 
         self.setWindowIcon(create_app_icon("idle"))
-        self.resize(840, 660)
-        self.setMinimumSize(780, 600)
+        self.resize(840, 620)
+        self.setMinimumSize(780, 560)
         self.setModal(True)
 
         self._build_ui()
@@ -160,10 +164,10 @@ class FirstRunWizard(QDialog):
         body_lay.addWidget(self.stack)
         root.addWidget(self.body_card, 1)
 
-        # ---- Step 1: Engine Setup (Default = Self-Build) ----
+        # ---- Step 1: Engine Setup (Zero-Jargon One-Click Auto-Build) ----
         p1 = QWidget()
         l1 = QVBoxLayout(p1)
-        l1.setSpacing(12)
+        l1.setSpacing(14)
         self.s1_title = QLabel()
         self.s1_title.setObjectName("cardTitle")
         self.s1_desc = QLabel()
@@ -174,64 +178,67 @@ class FirstRunWizard(QDialog):
 
         self.engine_group = QButtonGroup(self)
 
-        # Option 1 (PRIMARY DEFAULT): Self-Build
+        # Primary default hero option: One-Click Auto-Build (NO gfx* checkboxes or jargon!)
         self.box_self_build = QFrame()
         self.box_self_build.setProperty("banner", "true")
         sbl = QVBoxLayout(self.box_self_build)
-        sbl.setContentsMargins(14, 12, 14, 12)
-        sbl.setSpacing(8)
+        sbl.setContentsMargins(16, 14, 16, 14)
+        sbl.setSpacing(12)
+
         self.radio_self_build = QRadioButton()
         self.radio_self_build.setChecked(True)
         self.engine_group.addButton(self.radio_self_build, 0)
         self.radio_self_build.toggled.connect(self._update_engine_mode_ui)
         sbl.addWidget(self.radio_self_build)
 
+        # Clean 2-row plain-language status card
+        self.card_auto_status = QFrame()
+        self.card_auto_status.setProperty("subcard", "true")
+        asl = QVBoxLayout(self.card_auto_status)
+        asl.setContentsMargins(14, 12, 14, 12)
+        asl.setSpacing(10)
+
+        gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(10)
+        self.lbl_gpu_key = QLabel()
+        self.lbl_gpu_key.setObjectName("accentLabel")
+        self.lbl_gpu_key.setMinimumWidth(78)
+        self.lbl_gpu_summary = QLabel()
+        self.lbl_gpu_summary.setWordWrap(True)
+        gpu_row.addWidget(self.lbl_gpu_key)
+        gpu_row.addWidget(self.lbl_gpu_summary, 1)
+        asl.addLayout(gpu_row)
+
+        env_row = QHBoxLayout()
+        env_row.setSpacing(10)
+        self.lbl_env_key = QLabel()
+        self.lbl_env_key.setObjectName("accentLabel")
+        self.lbl_env_key.setMinimumWidth(78)
         self.lbl_tc_status = QLabel()
-        self.lbl_tc_status.setObjectName("mutedLabel")
         self.lbl_tc_status.setWordWrap(True)
-        sbl.addWidget(self.lbl_tc_status)
+        env_row.addWidget(self.lbl_env_key)
+        env_row.addWidget(self.lbl_tc_status, 1)
+        asl.addLayout(env_row)
 
-        self.card_gpu_detect = QFrame()
-        self.card_gpu_detect.setProperty("subcard", "true")
-        gdl = QVBoxLayout(self.card_gpu_detect)
-        gdl.setContentsMargins(10, 8, 10, 8)
-        gdl.setSpacing(4)
-        gd_hdr = QHBoxLayout()
-        gd_hdr.setSpacing(8)
-        self.lbl_gpu_detect_title = QLabel()
-        self.lbl_gpu_detect_title.setObjectName("accentLabel")
-        self.badge_gpu_detect = QLabel()
-        self.badge_gpu_detect.setProperty("pill", "info")
-        gd_hdr.addWidget(self.lbl_gpu_detect_title)
-        gd_hdr.addWidget(self.badge_gpu_detect)
-        gd_hdr.addStretch(1)
-        gdl.addLayout(gd_hdr)
-        self.lbl_gpu_detect_reason = QLabel()
-        self.lbl_gpu_detect_reason.setObjectName("mutedLabel")
-        self.lbl_gpu_detect_reason.setWordWrap(True)
-        gdl.addWidget(self.lbl_gpu_detect_reason)
-        sbl.addWidget(self.card_gpu_detect)
+        sbl.addWidget(self.card_auto_status)
 
-        arch_row = QHBoxLayout()
-        arch_row.setSpacing(10)
-        self.lbl_s1_arch = QLabel()
-        arch_row.addWidget(self.lbl_s1_arch)
-        self.arch_checks: dict[str, QCheckBox] = {}
-        for arch in SUPPORTED_GPU_ARCHS:
-            chk = QCheckBox(arch)
-            chk.setChecked(arch == "gfx1201")
-            self.arch_checks[arch] = chk
-            arch_row.addWidget(chk)
-        arch_row.addStretch(1)
-        sbl.addLayout(arch_row)
-
-        self.lbl_build_hint = QLabel()
-        self.lbl_build_hint.setObjectName("mutedLabel")
-        self.lbl_build_hint.setWordWrap(True)
-        sbl.addWidget(self.lbl_build_hint)
+        self.chk_auto_start_build = QCheckBox()
+        self.chk_auto_start_build.setChecked(False)
+        sbl.addWidget(self.chk_auto_start_build)
         l1.addWidget(self.box_self_build)
 
-        # Option 2 (SECONDARY): Import local bin/
+        # Quiet secondary toggle at bottom: hidden unless user clicks it!
+        imp_toggle_row = QHBoxLayout()
+        self.btn_toggle_import = QPushButton()
+        self.btn_toggle_import.setProperty("variant", "secondary")
+        self.btn_toggle_import.setCheckable(True)
+        self.btn_toggle_import.setChecked(False)
+        self.btn_toggle_import.toggled.connect(self._on_toggle_import_panel)
+        imp_toggle_row.addWidget(self.btn_toggle_import)
+        imp_toggle_row.addStretch(1)
+        l1.addLayout(imp_toggle_row)
+
+        # Collapsible optional local import box (hidden by default!)
         self.box_import = QFrame()
         self.box_import.setProperty("subcard", "true")
         iml = QVBoxLayout(self.box_import)
@@ -259,11 +266,13 @@ class FirstRunWizard(QDialog):
         self.bin_status.setWordWrap(True)
         ip_lay.addWidget(self.bin_status)
         iml.addWidget(self.import_panel)
+        self.box_import.setVisible(False)
         l1.addWidget(self.box_import)
+
         l1.addStretch(1)
         self.stack.addWidget(p1)
 
-        # ---- Step 2: Model Setup (Default = Download + Secondary External w/ Guide) ----
+        # ---- Step 2: Model Setup (Smart Existing Model Notice + Download Picker) ----
         p2 = QWidget()
         l2 = QVBoxLayout(p2)
         l2.setSpacing(10)
@@ -275,9 +284,21 @@ class FirstRunWizard(QDialog):
         l2.addWidget(self.s2_title)
         l2.addWidget(self.s2_desc)
 
+        # Green banner shown automatically when existing local models are detected
+        self.banner_existing_models = QFrame()
+        self.banner_existing_models.setProperty("subcard", "true")
+        bem_lay = QHBoxLayout(self.banner_existing_models)
+        bem_lay.setContentsMargins(14, 10, 14, 10)
+        self.lbl_existing_models = QLabel()
+        self.lbl_existing_models.setObjectName("okLabel")
+        self.lbl_existing_models.setWordWrap(True)
+        bem_lay.addWidget(self.lbl_existing_models, 1)
+        self.banner_existing_models.setVisible(self._existing_model_count > 0)
+        l2.addWidget(self.banner_existing_models)
+
         self.model_group = QButtonGroup(self)
 
-        # Option 1 (PRIMARY DEFAULT): Download a Model
+        # Option 1: Download a Model
         self.box_dl = QFrame()
         self.box_dl.setProperty("banner", "true")
         dll = QVBoxLayout(self.box_dl)
@@ -360,7 +381,9 @@ class FirstRunWizard(QDialog):
         self.lbl_dl_total = QLabel()
         self.lbl_dl_total.setProperty("pill", "info")
         self.chk_start_now = QCheckBox()
-        self.chk_start_now.setChecked(True)
+        # Avoid queueing a redundant download when models already exist locally!
+        self.chk_start_now.setChecked(self._existing_model_count == 0)
+        self.chk_start_now.clicked.connect(lambda _: setattr(self, "_user_toggled_start_now", True))
         r_tot.addWidget(self.lbl_dl_total)
         r_tot.addStretch(1)
         r_tot.addWidget(self.chk_start_now)
@@ -369,7 +392,7 @@ class FirstRunWizard(QDialog):
         dll.addWidget(self.dl_panel)
         l2.addWidget(self.box_dl)
 
-        # Option 2 (SECONDARY): Attach External Model Folder + Structure Guide
+        # Option 2 (Secondary): Attach External Model Folder + Structure Guide
         self.box_ext = QFrame()
         self.box_ext.setProperty("subcard", "true")
         exl = QVBoxLayout(self.box_ext)
@@ -385,7 +408,7 @@ class FirstRunWizard(QDialog):
         ext_left = QVBoxLayout()
         ext_left.setSpacing(6)
         self.roots_list = QListWidget()
-        self.roots_list.setFixedHeight(104)
+        self.roots_list.setFixedHeight(96)
         for r in self.selected_model_roots:
             self.roots_list.addItem(r)
         ext_left.addWidget(self.roots_list)
@@ -464,6 +487,17 @@ class FirstRunWizard(QDialog):
         nav.addWidget(self.btn_next)
         root.addLayout(nav)
 
+    def _on_toggle_import_panel(self, checked: bool) -> None:
+        self.box_import.setVisible(bool(checked))
+        self.btn_toggle_import.setText(
+            self._i18n.tr("wizard.step1.import_toggle_hide" if checked else "wizard.step1.import_toggle_show")
+        )
+        if checked:
+            self.radio_import.setChecked(True)
+        else:
+            self.radio_self_build.setChecked(True)
+        self._update_engine_mode_ui()
+
     def _populate_families(self) -> None:
         self.combo_family.blockSignals(True)
         self.combo_family.clear()
@@ -523,7 +557,6 @@ class FirstRunWizard(QDialog):
             self.combo_quant.addItem(f"{q.quant} ({_fmt_gib(q.total_bytes)})", q)
         self.combo_quant.setCurrentIndex(rec_idx)
 
-        t = self._i18n.tr
         mtps = ed.mtp_attachments()
         mms = ed.mmproj_attachments()
 
@@ -596,14 +629,25 @@ class FirstRunWizard(QDialog):
         self.lbl_dl_total.setVisible(True)
         self.lbl_dl_total.setText(self._i18n.tr("models.dl.total_size", size=_fmt_gib(total)))
 
+    def set_existing_model_count(self, count: int) -> None:
+        """Update existing local model count dynamically (e.g. when async scan finishes)."""
+        self._existing_model_count = max(0, int(count))
+        if not self._user_toggled_start_now:
+            self.chk_start_now.setChecked(self._existing_model_count == 0)
+        t = self._i18n.tr
+        if self._existing_model_count > 0:
+            self.lbl_existing_models.setText(
+                t("wizard.step2.existing_notice", count=self._existing_model_count)
+            )
+            self.radio_download.setText(t("wizard.step2.radio_download_optional"))
+        else:
+            self.radio_download.setText(t("wizard.step2.radio_download"))
+        self.banner_existing_models.setVisible(self._existing_model_count > 0)
+
     def apply_gpu_recommendation(self, rec: ArchRecommendation, *, preselect: bool = True) -> None:
         self._gpu_recommendation = rec
         if preselect and rec.recommended_arches:
-            wanted = set(rec.recommended_arches)
-            for arch, chk in self.arch_checks.items():
-                chk.setChecked(arch in wanted)
-            # Preserve any detected arch outside SUPPORTED_GPU_ARCHS (e.g. gfx1150)
-            self._extra_detected_arches = [a for a in rec.recommended_arches if a not in self.arch_checks]
+            # Automatically preserve every recommended arch (including gfx1150 / mixed-arch)
             self.selected_gpu_archs = list(rec.recommended_arches)
         self._render_gpu_recommendation()
 
@@ -611,36 +655,44 @@ class FirstRunWizard(QDialog):
         t = self._i18n.tr
         rec = self._gpu_recommendation
         if rec is None:
-            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
-            self.badge_gpu_detect.setProperty("pill", "info")
-            self.lbl_gpu_detect_reason.setText(t("gpu.detect.checking"))
-            _repolish(self.badge_gpu_detect)
+            self.lbl_gpu_summary.setObjectName("mutedLabel")
+            self.lbl_gpu_summary.setText(t("wizard.step1.gpu_checking"))
+            _repolish(self.lbl_gpu_summary)
             return
-        arches_txt = ", ".join(rec.recommended_arches)
+        summary = format_gpu_summary(rec)
         if not rec.detected_gpus or (rec.unmapped_gpus and len(rec.unmapped_gpus) == len(rec.detected_gpus)):
-            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
-            self.badge_gpu_detect.setProperty("pill", "warn")
+            self.lbl_gpu_summary.setObjectName("warningLabel")
+            self.lbl_gpu_summary.setText(t("wizard.step1.gpu_none"))
         elif rec.is_mixed_arch:
-            self.badge_gpu_detect.setText(t("gpu.detect.badge_mixed", arches=arches_txt))
-            self.badge_gpu_detect.setProperty("pill", "accent")
+            self.lbl_gpu_summary.setObjectName("okLabel")
+            self.lbl_gpu_summary.setText(t("wizard.step1.gpu_mixed", summary=summary))
         else:
-            self.badge_gpu_detect.setText(t("gpu.detect.badge_single", arches=arches_txt))
-            self.badge_gpu_detect.setProperty("pill", "ok")
-        _repolish(self.badge_gpu_detect)
-        self.lbl_gpu_detect_reason.setText(rec.reason_zh if self._i18n.language == "zh" else rec.reason_en)
+            self.lbl_gpu_summary.setObjectName("okLabel")
+            self.lbl_gpu_summary.setText(t("wizard.step1.gpu_single", summary=summary))
+        _repolish(self.lbl_gpu_summary)
+
+    def apply_toolchain_report(self, report: ToolchainReport) -> None:
+        self._tc_report = report
+        self._tc_probed = True
+        self._apply_tc_summary()
 
     def _apply_tc_summary(self) -> None:
         t = self._i18n.tr
-        state, ok_n, total_n, missing_n = self._tc_summary_state
-        if state == "checking":
+        if not self._tc_probed or self._tc_report is None:
             self.lbl_tc_status.setObjectName("mutedLabel")
             self.lbl_tc_status.setText(t("wizard.step1.tc_checking"))
-        elif state == "ready":
+        elif self._tc_report.ready:
             self.lbl_tc_status.setObjectName("okLabel")
-            self.lbl_tc_status.setText(t("wizard.step1.tc_ready", ok=ok_n, total=total_n))
+            self.lbl_tc_status.setText(t("wizard.step1.tc_ready"))
         else:
+            is_zh = self._i18n.language == "zh"
+            missing = format_missing_toolchain_items(self._tc_report, is_zh=is_zh)
+            short_names = [name for name, _ in missing[:2]]
+            items_txt = (" / " if is_zh else ", ").join(short_names) or "-"
+            if len(missing) > 2:
+                items_txt += f" +{len(missing) - 2}"
             self.lbl_tc_status.setObjectName("warningLabel")
-            self.lbl_tc_status.setText(t("wizard.step1.tc_missing", ok=ok_n, total=total_n, missing=missing_n))
+            self.lbl_tc_status.setText(t("wizard.step1.tc_missing", items=items_txt))
         _repolish(self.lbl_tc_status)
 
     def _apply_texts(self) -> None:
@@ -656,18 +708,28 @@ class FirstRunWizard(QDialog):
         self.s1_title.setText(t("wizard.step1.title"))
         self.s1_desc.setText(t("wizard.step1.desc"))
         self.radio_self_build.setText(t("wizard.step1.radio_build"))
-        self.lbl_gpu_detect_title.setText(t("gpu.detect.title"))
+        self.lbl_gpu_key.setText(t("wizard.step1.gpu_label"))
+        self.lbl_env_key.setText(t("wizard.step1.env_label"))
+        self.chk_auto_start_build.setText(t("wizard.step1.auto_start_build"))
+        self.btn_toggle_import.setText(
+            t("wizard.step1.import_toggle_hide" if self.btn_toggle_import.isChecked() else "wizard.step1.import_toggle_show")
+        )
         self._render_gpu_recommendation()
-        self.lbl_s1_arch.setText(t("wizard.step1.arch_label"))
-        self.lbl_build_hint.setText(t("wizard.step1.build_hint"))
+        self._apply_tc_summary()
         self.radio_import.setText(t("wizard.step1.radio_import"))
         self.bin_edit.setPlaceholderText(t("wizard.step1.bin_ph"))
         self.btn_browse_bin.setText(t("common.browse"))
-        self._apply_tc_summary()
 
         self.s2_title.setText(t("wizard.step2.title"))
         self.s2_desc.setText(t("wizard.step2.desc"))
-        self.radio_download.setText(t("wizard.step2.radio_download"))
+        if self._existing_model_count > 0:
+            self.lbl_existing_models.setText(
+                t("wizard.step2.existing_notice", count=self._existing_model_count)
+            )
+            self.radio_download.setText(t("wizard.step2.radio_download_optional"))
+        else:
+            self.radio_download.setText(t("wizard.step2.radio_download"))
+        self.banner_existing_models.setVisible(self._existing_model_count > 0)
         self.lbl_dl_family.setText(t("models.dl.family"))
         self.btn_ed_official.setText(t("models.dl.edition.official"))
         self.btn_ed_uncensored.setText(t("models.dl.edition.uncensored"))
@@ -703,10 +765,9 @@ class FirstRunWizard(QDialog):
     def _update_engine_mode_ui(self) -> None:
         is_build = self.radio_self_build.isChecked()
         self.selected_engine_mode = "self_build" if is_build else "import"
-        for chk in self.arch_checks.values():
-            chk.setEnabled(is_build)
+        self.chk_auto_start_build.setEnabled(is_build)
         self.import_panel.setEnabled(not is_build)
-        self.import_panel.setVisible(not is_build)
+        self.import_panel.setVisible(not is_build and self.btn_toggle_import.isChecked())
         self.box_self_build.setProperty("banner", "true" if is_build else "false")
         self.box_self_build.setProperty("subcard", "false" if is_build else "true")
         self.box_import.setProperty("banner", "true" if not is_build else "false")
@@ -750,12 +811,8 @@ class FirstRunWizard(QDialog):
         self._bg_tasks.append(task)
 
         def _done(report: object) -> None:
-            items = getattr(report, "items", [])
-            ok_n = sum(1 for i in items if i.status == "ok")
-            missing_n = sum(1 for i in items if i.status == "missing")
-            ready = bool(getattr(report, "ready", False))
-            self._tc_summary_state = ("ready" if ready else "missing", ok_n, len(items), missing_n)
-            self._apply_tc_summary()
+            if isinstance(report, ToolchainReport):
+                self.apply_toolchain_report(report)
 
         def _cleanup() -> None:
             if task in self._bg_tasks:
@@ -769,6 +826,7 @@ class FirstRunWizard(QDialog):
     def _browse_bin(self) -> None:
         path = QFileDialog.getExistingDirectory(self, self._i18n.tr("builder.snap.import"))
         if path:
+            self.btn_toggle_import.setChecked(True)
             self.radio_import.setChecked(True)
             self.bin_edit.setText(path)
 
@@ -877,11 +935,9 @@ class FirstRunWizard(QDialog):
             self._update_step_ui()
             return
         self.selected_engine_mode = "self_build" if self.radio_self_build.isChecked() else "import"
-        archs = [a for a, chk in self.arch_checks.items() if chk.isChecked()]
-        for extra in self._extra_detected_arches:
-            if extra not in archs:
-                archs.append(extra)
-        self.selected_gpu_archs = archs or ["gfx1201"]
+        self.selected_auto_start_build = bool(self.selected_engine_mode == "self_build" and self.chk_auto_start_build.isChecked())
+        if not self.selected_gpu_archs:
+            self.selected_gpu_archs = ["gfx1201"]
         self.selected_bin_dir = "" if self.selected_engine_mode == "self_build" else self.bin_edit.text().strip()
         self.selected_model_mode = "download" if self.radio_download.isChecked() else "external"
         self.selected_mirror = str(self.combo_mirror.currentData() or DEFAULT_HF_MIRROR)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
@@ -97,7 +98,11 @@ class MainWindow(QMainWindow):
         self._server_state = "stopped"
         self._building = False
         self._build_preparing = False
+        self._build_packaging = False
+        self._open_wizard: FirstRunWizard | None = None
         self._tasks: list[GenericAsyncTask] = []
+        self._cached_models: list[Any] = []
+        self._build_cancel_event = threading.Event()
         self._save_run_timer = QTimer(self)
         self._save_run_timer.setSingleShot(True)
         self._save_run_timer.setInterval(400)
@@ -315,7 +320,7 @@ class MainWindow(QMainWindow):
 
         self.build_bridge.log_line.connect(self.view_builder.append_build_log)
         self.build_bridge.state_changed.connect(self._on_build_state_changed)
-        self.build_bridge.progress.connect(self.view_builder.set_build_progress)
+        self.build_bridge.progress.connect(self._on_build_runner_progress)
         self.download_bridge.job_updated.connect(self._on_download_job_updated)
 
         self.view_run.start_requested.connect(self._on_view_start_requested)
@@ -340,7 +345,7 @@ class MainWindow(QMainWindow):
         self.view_builder.redetect_gpu_requested.connect(self.detect_gpu_targets_async)
         self.view_builder.sync_repos_requested.connect(self.sync_upstream_repos)
         self.view_builder.start_build_requested.connect(self.start_self_build)
-        self.view_builder.cancel_build_requested.connect(self.build_runner.cancel)
+        self.view_builder.cancel_build_requested.connect(self.cancel_self_build)
         self.view_builder.import_bin_requested.connect(self.import_local_bin)
         self.view_builder.activate_snapshot_requested.connect(self.activate_snapshot)
         self.view_builder.delete_snapshot_requested.connect(self.delete_snapshot)
@@ -497,9 +502,27 @@ class MainWindow(QMainWindow):
         self.telemetry_poller.set_target_pid(st.pid if state == "running" else None)
 
     def _on_build_state_changed(self, state: str) -> None:
+        if state == "succeeded" and self._build_packaging:
+            # Keep UI busy at Stage 4 until packaging, registration & activation finish!
+            self._building = True
+            self.view_builder.set_build_stage(4, 92.0)
+            self._update_server_badge()
+            return
         self._building = state == "running"
+        if state in {"failed", "cancelled"} and self._build_packaging:
+            self._build_packaging = False
         self.view_builder.set_build_state(state)
         self._update_server_badge()
+
+    def _on_build_runner_progress(self, step_idx: int, total_steps: int, pct: float, label: str) -> None:
+        if total_steps == 4 and label.startswith("[stage]"):
+            self.view_builder.set_build_stage(step_idx, pct, label[len("[stage]"):].strip())
+            return
+        # Map CMake runner progress (0..1 or 0..100) into overall Stage 3 range (40..90%)
+        raw = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
+        overall = 40.0 + max(0.0, min(100.0, raw)) * 0.50
+        detail = f"({step_idx}/{total_steps})" if total_steps > 0 else ""
+        self.view_builder.set_build_stage(3, overall, detail)
 
     def _on_telemetry(self, snap: TelemetrySnapshot) -> None:
         self.view_diagnostics.update_telemetry(snap)
@@ -592,6 +615,11 @@ class MainWindow(QMainWindow):
         def _done(entries: object) -> None:
             if not isinstance(entries, list):
                 return
+            self._cached_models = list(entries)
+            if self._open_wizard is not None:
+                self._open_wizard.set_existing_model_count(
+                    sum(1 for m in self._cached_models if getattr(m, "complete", False))
+                )
             self.view_models.set_models(entries)
             self.view_run.set_models(entries)
             if not self.view_run.presets and any(m.complete for m in entries):
@@ -736,28 +764,55 @@ class MainWindow(QMainWindow):
             on_err=lambda err: self.view_builder.append_build_log(f"[sync] ERROR: {err}"),
         )
 
+    def cancel_self_build(self) -> None:
+        self._build_cancel_event.set()
+        self.build_runner.cancel()
+        if self._build_preparing:
+            self.view_builder.append_build_log("[build] Cancellation requested during preparation...")
+
     def start_self_build(self, options: BuildOptions, extra_patches: list[str]) -> None:
-        if self._building or self._build_preparing:
+        if self._building or self._build_preparing or self._build_packaging:
             return
         self._build_preparing = True
+        self._build_packaging = False
+        self._build_cancel_event = threading.Event()
+        cancel_ev = self._build_cancel_event
         self.view_builder.set_build_state("preparing")
+        self.view_builder.set_build_stage(1, 5.0)
 
         preferred = ""
         if isinstance(self.settings.last_run_config, dict):
             preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
+        proxy = self.settings.effective_proxy()
         llama_repo = self.paths.repos_dir / "llama.cpp"
         rdna_repo = self.paths.repos_dir / "llama-cpp-rdna-boosts"
         worktree = self.paths.builds_dir / "_worktree"
         build_root = self.paths.builds_dir / "_cmake"
 
-        self.view_builder.append_build_log("[build] Probing toolchain and preparing patched worktree...")
+        self.view_builder.append_build_log("[build] Starting 1-click pipeline: Sync → Patch → Compile → Package & Activate...")
 
         def _prepare_and_start() -> dict[str, Any]:
             tc = detect_toolchain(preferred_rocm_python=preferred or None)
             if not tc.ready:
-                raise RuntimeError("Toolchain incomplete. Install missing components shown above.")
-            if not llama_repo.is_dir() or not rdna_repo.is_dir():
-                raise RuntimeError("Upstream repos not synced yet. Click 'Sync Upstream Repos' first.")
+                raise RuntimeError("Build environment is incomplete. Check missing components on the build card or expand Advanced Options.")
+            if cancel_ev.is_set():
+                return {"cancelled": True}
+
+            # Stage 1/4: Sync upstream source repos automatically
+            self.build_bridge.progress.emit(1, 4, 10.0, "[stage]")
+            self.build_bridge.log_line.emit("[build] Step 1/4: Syncing upstream repositories...")
+            sync_repositories(
+                self.paths.repos_dir,
+                proxy_url=proxy,
+                log_cb=self.build_bridge.log_line.emit,
+                cancel_event=cancel_ev,
+            )
+            if cancel_ev.is_set():
+                return {"cancelled": True}
+
+            # Stage 2/4: Apply official release.json blocks + optional extra patches
+            self.build_bridge.progress.emit(2, 4, 30.0, "[stage]")
+            self.build_bridge.log_line.emit("[build] Step 2/4: Preparing patched worktree...")
             manifest = load_release_manifest(rdna_repo)
             prep = prepare_patched_worktree(
                 llama_repo,
@@ -766,7 +821,11 @@ class MainWindow(QMainWindow):
                 mode="blocks",
                 extra_patches=[Path(p) for p in extra_patches if p],
                 log_cb=self.build_bridge.log_line.emit,
+                cancel_event=cancel_ev,
             )
+            if cancel_ev.is_set():
+                return {"cancelled": True}
+
             plan = generate_build_plan(worktree, build_root, tc, options)
             env = build_clean_cmake_env(tc)
             log_path = self.paths.logs_dir / "build.log"
@@ -775,6 +834,7 @@ class MainWindow(QMainWindow):
             snapshot_id = f"build-{safe_rel}-{stamp}"
             dest_bin = self.paths.builds_dir / snapshot_id / "bin"
             return {
+                "cancelled": False,
                 "tc": tc,
                 "manifest": manifest,
                 "prep": prep,
@@ -787,29 +847,47 @@ class MainWindow(QMainWindow):
 
         def _on_prepare_err(err: str) -> None:
             self._build_preparing = False
+            if cancel_ev.is_set():
+                self.view_builder.set_build_state("cancelled")
+                self.view_builder.append_build_log("[build] Cancelled.")
+                return
             self.view_builder.set_build_state("failed")
             self.view_builder.append_build_log(f"[build] ERROR: {err}")
 
         def _on_ready(ctx: dict[str, Any]) -> None:
+            if ctx.get("cancelled") or cancel_ev.is_set():
+                self._build_preparing = False
+                self.view_builder.set_build_state("cancelled")
+                self.view_builder.append_build_log("[build] Cancelled.")
+                return
+
+            self._refresh_manifest_and_patches()
             plan = ctx["plan"]
             steps = plan["steps"]
             snapshot_id = ctx["snapshot_id"]
             dest_bin = ctx["dest_bin"]
+            self.view_builder.set_build_stage(3, 40.0)
+            self._build_packaging = True
             try:
                 self.build_runner.start_async(steps, env=ctx["env"], log_path=ctx["log_path"], cwd=worktree)
             except Exception as exc:
+                self._build_packaging = False
                 _on_prepare_err(str(exc))
                 return
             self._build_preparing = False
             self.view_builder.append_build_log(
-                f"[build] Started {len(steps)} CMake step(s) ({plan['shape']}) -> {snapshot_id}."
+                f"[build] Step 3/4: Started {len(steps)} CMake step(s) ({plan['shape']}) -> {snapshot_id}."
             )
 
             def _watch_finish() -> Any:
                 self.build_runner.wait()
                 res = self.build_runner.last_result
+                if cancel_ev.is_set() or (res is not None and res.state == "cancelled"):
+                    return "cancelled"
                 if not res or res.state != "succeeded":
                     return None
+                self.build_bridge.progress.emit(4, 4, 92.0, "[stage]")
+                self.build_bridge.log_line.emit("[build] Step 4/4: Packaging and activating build...")
                 package_build_output(
                     plan["primary_bin_dir"],
                     dest_bin,
@@ -818,6 +896,8 @@ class MainWindow(QMainWindow):
                     arch_bin_dirs=plan.get("arch_bin_dirs"),
                     collective_bin_dir=plan.get("collective_bin_dir"),
                 )
+                if cancel_ev.is_set():
+                    return "cancelled"
                 return self.snapshots_mgr.register_self_build(
                     dest_bin,
                     snapshot_id=snapshot_id,
@@ -831,15 +911,29 @@ class MainWindow(QMainWindow):
                 )
 
             def _on_finish_ok(snap: Any) -> None:
+                self._build_packaging = False
+                self._building = False
+                if snap == "cancelled" or cancel_ev.is_set():
+                    self.view_builder.set_build_state("cancelled")
+                    self._update_server_badge()
+                    self.view_builder.append_build_log("[build] Cancelled before packaging/activation.")
+                    return
                 if snap is None:
+                    self._update_server_badge()
                     return
                 self.snapshots_mgr.set_active(snap.id, self.settings)
                 self._sync_snapshots_ui()
                 self._refresh_runtime_validation()
                 self.refresh_hip_devices()
+                self.view_builder.set_build_state("succeeded")
+                self._update_server_badge()
                 self.view_builder.append_build_log(f"[build] Packaged & activated snapshot: {snap.id}")
 
             def _on_finish_err(err: str) -> None:
+                self._build_packaging = False
+                self._building = False
+                self.view_builder.set_build_state("failed")
+                self._update_server_badge()
                 self.view_builder.append_build_log(f"[build] Packaging/register ERROR: {err}")
                 self._sync_snapshots_ui()
 
@@ -948,7 +1042,19 @@ class MainWindow(QMainWindow):
             self.settings.last_run_config["preferred_rocm_python"] = str(payload["preferred_rocm_python"])
         self._save_settings()
 
+    def _count_existing_models_sync(self) -> int:
+        if self._cached_models:
+            return sum(1 for m in self._cached_models if getattr(m, "complete", False))
+        roots = dedupe_model_roots([self.paths.models_dir, *self.settings.model_roots])
+        try:
+            entries = self.scanner.scan(roots)
+            self._cached_models = list(entries)
+            return sum(1 for m in entries if getattr(m, "complete", False))
+        except Exception:
+            return 0
+
     def open_setup_wizard(self) -> None:
+        existing_models = self._count_existing_models_sync()
         dlg = FirstRunWizard(
             self.i18n,
             initial_model_roots=self.settings.model_roots,
@@ -956,9 +1062,15 @@ class MainWindow(QMainWindow):
             initial_theme=self.settings.theme,
             initial_minimize_to_tray=self.settings.minimize_to_tray,
             initial_mirror=self.settings.download_mirror,
+            existing_model_count=existing_models,
             parent=self,
         )
-        if dlg.exec() == FirstRunWizard.DialogCode.Accepted:
+        self._open_wizard = dlg
+        try:
+            accepted = dlg.exec() == FirstRunWizard.DialogCode.Accepted
+        finally:
+            self._open_wizard = None
+        if accepted:
             self.settings.language = dlg.selected_language
             self.settings.theme = dlg.selected_theme
             self.settings.minimize_to_tray = dlg.selected_minimize_to_tray
@@ -975,6 +1087,11 @@ class MainWindow(QMainWindow):
             else:
                 self.view_builder.set_selected_archs(dlg.selected_gpu_archs)
                 self.set_page(2)
+                if dlg.selected_auto_start_build:
+                    self.start_self_build(
+                        self.view_builder.build_options(),
+                        self.view_builder.checked_extra_patches(),
+                    )
             if dlg.selected_download_spec is not None:
                 self.start_model_download(dlg.selected_download_spec)
             self.rescan_models()

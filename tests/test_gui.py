@@ -212,13 +212,24 @@ class TestNativeGui(unittest.TestCase):
         wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
         try:
             self.assertEqual(wiz.stack.currentIndex(), 0)
-            # Step 1 MUST default to Self-Build (not import bin/)
+            # Step 1 MUST default to zero-jargon One-Click Auto-Build (NO gfx* checkboxes, import hidden)
             self.assertTrue(wiz.radio_self_build.isChecked())
             self.assertFalse(wiz.radio_import.isChecked())
             self.assertEqual(wiz.selected_engine_mode, "self_build")
+            self.assertFalse(wiz.chk_auto_start_build.isChecked())
+            self.assertFalse(hasattr(wiz, "arch_checks"))
+            self.assertTrue(wiz.box_import.isHidden())
             self.assertFalse(wiz.import_panel.isVisible())
 
-            # Step 1 auto-detect recommendation pre-checks mixed-arch GPUs (R9700 + RX 7800 XT)
+            # Quiet toggle reveals optional local import box; toggling off restores self-build
+            wiz.btn_toggle_import.setChecked(True)
+            self.assertFalse(wiz.box_import.isHidden())
+            self.assertTrue(wiz.radio_import.isChecked())
+            wiz.btn_toggle_import.setChecked(False)
+            self.assertTrue(wiz.box_import.isHidden())
+            self.assertTrue(wiz.radio_self_build.isChecked())
+
+            # Step 1 auto-detect populates selected_gpu_archs silently while showing plain-language summary
             from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
 
             rec = recommend_build_targets(
@@ -229,15 +240,17 @@ class TestNativeGui(unittest.TestCase):
                 platform="win32",
             )
             wiz.apply_gpu_recommendation(rec, preselect=True)
-            self.assertTrue(wiz.arch_checks["gfx1201"].isChecked())
-            self.assertTrue(wiz.arch_checks["gfx1101"].isChecked())
-            self.assertFalse(wiz.arch_checks["gfx1100"].isChecked())
-            self.assertIn("gfx1201", wiz.lbl_gpu_detect_reason.text())
-            self.assertIn("gfx1101", wiz.lbl_gpu_detect_reason.text())
+            self.assertEqual(wiz.selected_gpu_archs, ["gfx1201", "gfx1101"])
+            self.assertIn("R9700", wiz.lbl_gpu_summary.text())
+            self.assertIn("7800 XT", wiz.lbl_gpu_summary.text())
+            self.assertNotIn("gfx1201", wiz.lbl_gpu_summary.text())
+            self.assertNotIn("gfx1101", wiz.lbl_gpu_summary.text())
 
             wiz._next_step()
             self.assertEqual(wiz.stack.currentIndex(), 1)
-            # Step 2 MUST default to Download Model with Official vs Uncensored toggle + mandatory MTP/mmproj
+            # Step 2 (no existing models) defaults to Download Model with Official vs Uncensored toggle + mandatory MTP/mmproj
+            self.assertTrue(wiz.banner_existing_models.isHidden())
+            self.assertTrue(wiz.chk_start_now.isChecked())
             self.assertTrue(wiz.radio_download.isChecked())
             self.assertFalse(wiz.radio_external.isChecked())
             self.assertIn("Qwen4-35B-A3B", wiz.combo_family.currentText())
@@ -325,10 +338,22 @@ class TestNativeGui(unittest.TestCase):
                     self.assertIn("Qwen4-35B-A3B-Official", vm.ext_guide.txt_tree.toPlainText())
                     self.assertIn(str(paths.models_dir), vm.lbl_ext_default_note.text())
 
-                    # Build Center prioritizes Self-Build banner over secondary import button
+                    # Build Center prioritizes 1-click Hero card with Advanced panel collapsed by default
                     vb = win.view_builder
                     self.assertTrue(vb.badge_primary_build.text())
-                    self.assertTrue(vb.lbl_c_imp.text())
+                    self.assertTrue(vb.btn_import_bin.text())
+                    self.assertFalse(vb.btn_toggle_advanced.isChecked())
+                    self.assertTrue(vb.advanced_panel.isHidden())
+                    self.assertTrue(vb.txt_build_log.isHidden())
+                    # Expanding Advanced reveals all expert controls (gfx*, CMake flags, patches, toolchain table)
+                    vb.btn_toggle_advanced.setChecked(True)
+                    self.assertFalse(vb.advanced_panel.isHidden())
+                    self.assertIn("gfx1201", vb.arch_checks)
+                    self.assertTrue(vb.chk_novmm.isChecked())
+                    self.assertIsNotNone(vb.tc_table)
+                    self.assertIsNotNone(vb.patch_list)
+                    vb.btn_toggle_advanced.setChecked(False)
+                    self.assertTrue(vb.advanced_panel.isHidden())
 
                     # Mandatory bundled MTP & mmproj: NO skip checkbox, dropdown when multiple MTPs exist
                     self.assertFalse(hasattr(vm, "chk_mtp"))
@@ -553,22 +578,31 @@ class TestNativeGui(unittest.TestCase):
                         win.i18n.set_language(lang)
                         for page_idx in range(5):
                             win.set_page(page_idx)
+                            if page_idx == 2:
+                                modes = (False, True)
+                            else:
+                                modes = (None,)
                             tab_indices = (0, 1) if page_idx == 1 else (None,)
-                            for ti in tab_indices:
-                                if ti is not None:
-                                    win.view_models.tabs.setCurrentIndex(ti)
-                                for _ in range(3):
-                                    self.app.processEvents()
-                                for sp in win.stack.widget(page_idx).findChildren(QSplitter):
-                                    for i in range(sp.count()):
-                                        child = sp.widget(i)
-                                        right_edge = child.geometry().x() + child.geometry().width()
-                                        self.assertLessEqual(
-                                            right_edge,
-                                            sp.width() + 1,
-                                            f"Clipped child in QSplitter on page {page_idx} ({w}x{h}, {lang}): "
-                                            f"{child.geometry()} vs splitter {sp.width()}x{sp.height()}",
-                                        )
+                            for adv_mode in modes:
+                                if adv_mode is not None:
+                                    win.view_builder.btn_toggle_advanced.setChecked(adv_mode)
+                                for ti in tab_indices:
+                                    if ti is not None:
+                                        win.view_models.tabs.setCurrentIndex(ti)
+                                    for _ in range(3):
+                                        self.app.processEvents()
+                                    for sp in win.stack.widget(page_idx).findChildren(QSplitter):
+                                        for i in range(sp.count()):
+                                            child = sp.widget(i)
+                                            right_edge = child.geometry().x() + child.geometry().width()
+                                            self.assertLessEqual(
+                                                right_edge,
+                                                sp.width() + 1,
+                                                f"Clipped child in QSplitter on page {page_idx} ({w}x{h}, {lang}): "
+                                                f"{child.geometry()} vs splitter {sp.width()}x{sp.height()}",
+                                            )
+                            if page_idx == 2:
+                                win.view_builder.btn_toggle_advanced.setChecked(False)
                 self.assertLessEqual(win.mini_bar_ded.height(), 12)
                 self.assertLessEqual(win.mini_bar_shared.height(), 12)
             finally:
@@ -733,6 +767,171 @@ class TestNativeGui(unittest.TestCase):
             self.assertTrue(ev.isAccepted())
             self.assertFalse(task.isRunning())
             self.assertEqual(win._tasks, [])
+
+    def test_wizard_existing_models_and_builder_simple_defaults(self) -> None:
+        from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.wizard import FirstRunWizard
+        from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
+
+        # Wizard Step 2 detects already-present local models and does NOT queue redundant download
+        wiz = FirstRunWizard(I18n("zh"), existing_model_count=4, probe_toolchain=False)
+        try:
+            wiz._next_step()
+            self.assertFalse(wiz.banner_existing_models.isHidden())
+            self.assertIn("4", wiz.lbl_existing_models.text())
+            self.assertFalse(wiz.chk_start_now.isChecked())
+            self.assertIsNone(wiz._collect_download_spec())
+        finally:
+            wiz.close()
+
+        # Build Center plain-language status, missing callout, hero Cancel toggle & log auto-expand
+        with tempfile.TemporaryDirectory() as td:
+            win, _ = self._make_window(Path(td))
+            try:
+                vb = win.view_builder
+                rec = recommend_build_targets(
+                    [
+                        DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", 0x1002, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4"),
+                        DetectedAmdGpu(1, "AMD Radeon AI PRO R9700", 0x1002, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4"),
+                    ],
+                    platform="win32",
+                )
+                vb.apply_gpu_recommendation(rec, preselect=True)
+                self.assertIn("2×", vb.lbl_hero_gpu.text())
+                self.assertIn("R9700", vb.lbl_hero_gpu.text())
+                self.assertNotIn("gfx1201", vb.lbl_hero_gpu.text())
+
+                tc_ready = ToolchainReport(ready=True, items=[ToolStatus("cmake", "ok", "cmake.exe", "3.30")])
+                vb.set_toolchain(tc_ready)
+                self.assertTrue(vb.callout_missing_env.isHidden())
+                self.assertIn("就绪", vb.lbl_hero_env.text())
+
+                tc_miss = ToolchainReport(
+                    ready=False,
+                    items=[
+                        ToolStatus("cmake", "ok", "cmake.exe", "3.30"),
+                        ToolStatus("mt.exe", "missing", None, None, fix_zh="安装 Windows 11 SDK"),
+                        ToolStatus("rc.exe", "missing", None, None, fix_zh="安装 Windows 11 SDK"),
+                    ],
+                )
+                vb.set_toolchain(tc_miss)
+                self.assertFalse(vb.callout_missing_env.isHidden())
+                self.assertIn("Windows SDK", vb.lbl_hero_env.text())
+                # Deduplicated missing item appears once in callout
+                self.assertEqual(vb.callout_missing_env.text().count("Windows SDK"), 1)
+
+                # Hero button switches to Cancel & log drawer auto-expands during build / failure
+                self.assertTrue(vb.txt_build_log.isHidden())
+                vb.set_build_state("running")
+                self.assertEqual(vb.btn_start_build.property("variant"), "danger")
+                self.assertFalse(vb.txt_build_log.isHidden())
+                vb.set_build_stage(2, 30.0)
+                self.assertIn("2/4", vb.lbl_build_step.text())
+                vb.set_build_state("idle")
+                self.assertEqual(vb.btn_start_build.property("variant"), "primary")
+            finally:
+                win.quit_application()
+
+    def test_round2_review_regressions(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtGui import QFont, QFontDatabase
+        from PySide6.QtWidgets import QScrollArea
+        from rdna_launcher.gui.i18n import I18n, STRINGS
+        from rdna_launcher.gui.wizard import FirstRunWizard
+        from rdna_launcher.models.library import ModelEntry
+
+        # Nit #1: ZH mixed-GPU wording uses 混合多卡 (not 混合双卡)
+        self.assertIn("混合多卡", STRINGS["zh"]["wizard.step1.gpu_mixed"])
+
+        # P1-1: Stage 3 "succeeded" while _build_packaging=True stays busy at Stage 4
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, paths = self._make_window(tmp)
+            try:
+                vb = win.view_builder
+                vb.set_build_state("running")
+                win._build_packaging = True
+                win._on_build_state_changed("succeeded")
+                self.assertTrue(win._building)
+                self.assertEqual(vb.btn_start_build.property("variant"), "danger")
+                self.assertIn("4/4", vb.lbl_build_step.text())
+                self.assertEqual(vb.bar_build.value(), 92)
+                # Once packaging finishes, state transitions cleanly
+                win._build_packaging = False
+                win._on_build_state_changed("succeeded")
+                self.assertFalse(win._building)
+                self.assertEqual(vb.btn_start_build.property("variant"), "primary")
+                self.assertEqual(vb.bar_build.value(), 100)
+
+                # Nit #2: public checked_extra_patches() method matches alias
+                self.assertEqual(vb.checked_extra_patches(), vb._checked_extra_patches())
+
+                # P2-2: Wizard opened before async rescan_models() still counts existing models
+                fake_models = [
+                    ModelEntry(
+                        model_id="m1",
+                        display_name="Demo",
+                        primary_path=paths.models_dir / "Demo" / "Demo-Q4_K_M.gguf",
+                        directory=paths.models_dir / "Demo",
+                        shards=[paths.models_dir / "Demo" / "Demo-Q4_K_M.gguf"],
+                        shard_count=1,
+                        complete=True,
+                        missing_indices=[],
+                        total_size_bytes=1024,
+                    ),
+                ]
+                win._cached_models = []
+                with mock.patch.object(win.scanner, "scan", return_value=fake_models):
+                    self.assertEqual(win._count_existing_models_sync(), 1)
+
+                # Live update via set_existing_model_count respects user click
+                wiz = FirstRunWizard(I18n("zh"), existing_model_count=0, probe_toolchain=False)
+                try:
+                    self.assertTrue(wiz.banner_existing_models.isHidden())
+                    self.assertTrue(wiz.chk_start_now.isChecked())
+                    wiz.set_existing_model_count(2)
+                    self.assertFalse(wiz.banner_existing_models.isHidden())
+                    self.assertIn("2", wiz.lbl_existing_models.text())
+                    self.assertFalse(wiz.chk_start_now.isChecked())
+                    wiz.chk_start_now.click()
+                    self.assertTrue(wiz.chk_start_now.isChecked())
+                    wiz.set_existing_model_count(3)
+                    self.assertTrue(wiz.chk_start_now.isChecked())
+                finally:
+                    wiz.close()
+
+                # P2-3: Zero horizontal overflow in BuildCenterView (collapsed & expanded) at 1100x720 zh/en
+                for fp in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyhbd.ttc"):
+                    if Path(fp).exists():
+                        QFontDatabase.addApplicationFont(fp)
+                fams = QFontDatabase.families()
+                if fams:
+                    self.app.setFont(QFont("Microsoft YaHei UI" if "Microsoft YaHei UI" in fams else fams[0], 9))
+                win.set_page(2)
+                win.resize(1100, 720)
+                win.show()
+                sa = vb.findChild(QScrollArea)
+                self.assertIsNotNone(sa)
+                assert sa is not None
+                for lang in ("zh", "en"):
+                    win.i18n.set_language(lang)
+                    for adv in (False, True):
+                        vb.btn_toggle_advanced.setChecked(adv)
+                        for _ in range(5):
+                            self.app.processEvents()
+                        sw = sa.widget()
+                        assert sw is not None
+                        self.assertLessEqual(
+                            sw.width(),
+                            sa.viewport().width() + 2,
+                            f"Horizontal overflow in BuildCenterView ({lang}, adv={adv}): "
+                            f"content={sw.width()} > viewport={sa.viewport().width()}",
+                        )
+                vb.btn_toggle_advanced.setChecked(False)
+            finally:
+                win.quit_application()
 
 
 if __name__ == "__main__":

@@ -436,6 +436,7 @@ def prepare_patched_worktree(
     extra_patches: list[Path] | None = None,
     verify_tree: bool = True,
     log_cb: LogCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Create a clean detached worktree at `manifest.base` and apply patches via `git am`.
 
@@ -449,7 +450,14 @@ def prepare_patched_worktree(
     Raises:
         PatchVerificationError: when any selected patch is missing or fails SHA-256 check.
         PatchApplyError: when worktree setup, patch format, `git am`, or tree SHA check fails.
+        PatchError: when `cancel_event` is set before or during preparation.
     """
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PatchError("Operation cancelled")
+
+    _check_cancel()
+
     llama_repo = Path(llama_repo_dir)
     rdna_repo = Path(rdna_repo_dir)
     wt_dir = Path(worktree_dir)
@@ -466,6 +474,7 @@ def prepare_patched_worktree(
         if not ordered:
             raise PatchApplyError("release.json contains no default block patches")
         for name in ordered:
+            _check_cancel()
             expected_sha = manifest.patches.get(name, "")
             p_path = _resolve_patch_file(rdna_repo, name)
             verify_patch_sha256(p_path, expected_sha)
@@ -489,26 +498,30 @@ def prepare_patched_worktree(
         if not ep.is_file():
             raise PatchVerificationError(f"Extra patch file is missing: {ep}")
 
+    _check_cancel()
+
     # 2. Prepare clean detached worktree
     _cleanup_worktree(llama_repo, wt_dir)
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
-    rc, _out, err = _run_git(
-        ["worktree", "add", "--detach", str(wt_dir), manifest.base],
-        cwd=llama_repo,
-        log_cb=log_cb,
-    )
-    if rc != 0:
-        raise PatchApplyError(
-            f"git worktree add failed for base {manifest.base}: {err.strip()}"
-        )
-
-    applied_names: list[str] = []
-    extra_names: list[str] = []
-    tree_verified = False
-
     try:
+        rc, _out, err = _run_git(
+            ["worktree", "add", "--detach", str(wt_dir), manifest.base],
+            cwd=llama_repo,
+            log_cb=log_cb,
+            cancel_event=cancel_event,
+        )
+        if rc != 0:
+            raise PatchApplyError(
+                f"git worktree add failed for base {manifest.base}: {err.strip()}"
+            )
+
+        applied_names: list[str] = []
+        extra_names: list[str] = []
+        tree_verified = False
+
         # 3. Apply verified patches strictly via `git am` (NEVER `git apply`)
         for name, p_path in selected_patches:
+            _check_cancel()
             if log_cb:
                 log_cb(f"[patch] git am {name}")
             rc, _out, err = _run_git(
@@ -516,6 +529,7 @@ def prepare_patched_worktree(
                 cwd=wt_dir,
                 env=_DETERMINISTIC_GIT_ENV,
                 log_cb=log_cb,
+                cancel_event=cancel_event,
             )
             if rc != 0:
                 raise PatchApplyError(f"git am failed on {name}: {err.strip()}")
@@ -523,6 +537,7 @@ def prepare_patched_worktree(
 
         # 4. Apply any optional WIP / custom extra patches on top
         for ep in extras:
+            _check_cancel()
             if log_cb:
                 log_cb(f"[patch] git am (extra) {ep.name}")
             rc, _out, err = _run_git(
@@ -530,18 +545,25 @@ def prepare_patched_worktree(
                 cwd=wt_dir,
                 env=_DETERMINISTIC_GIT_ENV,
                 log_cb=log_cb,
+                cancel_event=cancel_event,
             )
             if rc != 0:
                 raise PatchApplyError(f"git am failed on extra patch {ep.name}: {err.strip()}")
             extra_names.append(str(ep))
 
         # 5. Read resulting HEAD & tree SHA
-        rc_head, out_head, err_head = _run_git(["rev-parse", "HEAD"], cwd=wt_dir)
+        _check_cancel()
+        rc_head, out_head, err_head = _run_git(
+            ["rev-parse", "HEAD"], cwd=wt_dir, cancel_event=cancel_event
+        )
         if rc_head != 0:
             raise PatchApplyError(f"git rev-parse HEAD failed: {err_head.strip()}")
         head_sha = out_head.strip()
 
-        rc_tree, out_tree, err_tree = _run_git(["rev-parse", "HEAD^{tree}"], cwd=wt_dir)
+        _check_cancel()
+        rc_tree, out_tree, err_tree = _run_git(
+            ["rev-parse", "HEAD^{tree}"], cwd=wt_dir, cancel_event=cancel_event
+        )
         if rc_tree != 0:
             raise PatchApplyError(f"git rev-parse HEAD^{{tree}} failed: {err_tree.strip()}")
         tree_sha = out_tree.strip()

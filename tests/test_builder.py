@@ -717,6 +717,65 @@ class TestBuildRunnerAndCli(unittest.TestCase):
         self.assertEqual(res2.state, "cancelled")
         self.assertEqual(res2.steps_completed, 0)
 
+    def test_prepare_patched_worktree_cancel_event_cleans_up(self) -> None:
+        from rdna_launcher.builder import patches as patches_mod
+
+        with tempfile.TemporaryDirectory(prefix="rdna_wt_cancel_") as td:
+            root = Path(td)
+            llama_repo = root / "llama.cpp"
+            rdna_repo = root / "llama-cpp-rdna-boosts"
+            wt_dir = root / "builds" / "_worktree"
+            llama_repo.mkdir()
+            (rdna_repo / "patches").mkdir(parents=True)
+
+            patch_file = rdna_repo / "patches" / "0001-demo.patch"
+            patch_file.write_text("From: a <a@b>\nSubject: demo\n", encoding="utf-8")
+            import hashlib
+            sha = hashlib.sha256(patch_file.read_bytes()).hexdigest()
+            (rdna_repo / "release.json").write_text(
+                json.dumps({
+                    "release": "v0.0.1",
+                    "base": "deadbeef",
+                    "tree": "",
+                    "patches": {"0001-demo.patch": sha},
+                }),
+                encoding="utf-8",
+            )
+
+            # 1. Pre-set cancel_event aborts immediately without touching worktree
+            pre_cancel = threading.Event()
+            pre_cancel.set()
+            with self.assertRaises(PatchError):
+                prepare_patched_worktree(llama_repo, rdna_repo, wt_dir, cancel_event=pre_cancel)
+            self.assertFalse(wt_dir.exists())
+
+            # 2. Mid-flight cancel after worktree add triggers _cleanup_worktree
+            mid_cancel = threading.Event()
+            cleaned: list[Path] = []
+
+            def fake_run_git(args, **kwargs):
+                if args[:2] == ["worktree", "add"]:
+                    wt_dir.mkdir(parents=True, exist_ok=True)
+                    (wt_dir / "marker.txt").write_text("temp", encoding="utf-8")
+                    mid_cancel.set()
+                    return (0, "", "")
+                raise AssertionError(f"Should not run git after cancel: {args}")
+
+            orig_cleanup = patches_mod._cleanup_worktree
+
+            def track_cleanup(repo_dir, w_dir):
+                cleaned.append(w_dir)
+                orig_cleanup(repo_dir, w_dir)
+
+            with (
+                mock.patch.object(patches_mod, "_run_git", side_effect=fake_run_git),
+                mock.patch.object(patches_mod, "_cleanup_worktree", side_effect=track_cleanup),
+            ):
+                with self.assertRaises(PatchError):
+                    prepare_patched_worktree(llama_repo, rdna_repo, wt_dir, cancel_event=mid_cancel)
+            self.assertFalse(wt_dir.exists())
+            self.assertIn(wt_dir, cleaned)
+
     def test_cli_check_toolchain(self) -> None:
         buf = io.StringIO()
         with tempfile.TemporaryDirectory(prefix="rdna_cli_") as tmp:
