@@ -133,35 +133,41 @@ class TestNativeGui(unittest.TestCase):
                 win.view_run.set_models([model])
                 win.view_run.set_host_ram_available_mib(98304)
 
-                # Configure Dynamic -cmoe, manual -lme 16 GiB, Heatmap on + dir, MTP adaptive
-                vr = win.view_run
-                vr.combo_moe_mode.setCurrentIndex(vr.combo_moe_mode.findData("cmoe"))
-                vr.combo_lme_mode.setCurrentIndex(vr.combo_lme_mode.findData("manual"))
-                vr.spin_lme_gib.setValue(16)
-                vr.combo_heatmap.setCurrentIndex(vr.combo_heatmap.findData("on"))
-                hdir = str(paths.heatmaps_dir)
-                vr.edit_heatmap_dir.setText(hdir)
-                vr.chk_mtp.setChecked(True)
-                vr.chk_mtp_adaptive.setChecked(True)
-                vr.edit_mtp_path.setText(model.mtp_draft_path)
+                # Configure Dynamic -cmoe, manual -lme 16 GiB, Heatmap on + dir, MTP adaptive inside PresetEditorDialog
+                win.view_run.set_devices(devices)
+                win.view_run.set_models([model])
+                win.view_run.set_host_ram_available_mib(98304)
+                dlg = win.view_run.create_editor_dialog(None)
+                try:
+                    dlg.combo_moe_mode.setCurrentIndex(dlg.combo_moe_mode.findData("cmoe"))
+                    dlg.combo_lme_mode.setCurrentIndex(dlg.combo_lme_mode.findData("manual"))
+                    dlg.spin_lme_gib.setValue(16)
+                    dlg.combo_heatmap.setCurrentIndex(dlg.combo_heatmap.findData("on"))
+                    hdir = str(paths.heatmaps_dir)
+                    dlg.edit_heatmap_dir.setText(hdir)
+                    dlg.chk_mtp.setChecked(True)
+                    dlg.chk_mtp_adaptive.setChecked(True)
+                    dlg.edit_mtp_path.setText(model.mtp_draft_path)
 
-                plan = vr.current_plan
-                self.assertIsNotNone(plan)
-                assert plan is not None
-                self.assertIn("-cmoe", plan.argv)
-                self.assertIn("-lme", plan.argv)
-                lme_idx = plan.argv.index("-lme")
-                self.assertEqual(plan.argv[lme_idx + 1], "16")
-                self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP"), "1")
-                self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP_DIR"), hdir)
-                self.assertNotIn(os.sep, plan.env.get("MOE_EXPERT_HEATMAP", ""))
-                self.assertIn("draft-mtp-adaptive", plan.argv)
+                    plan = dlg.current_plan
+                    self.assertIsNotNone(plan)
+                    assert plan is not None
+                    self.assertIn("-cmoe", plan.argv)
+                    self.assertIn("-lme", plan.argv)
+                    lme_idx = plan.argv.index("-lme")
+                    self.assertEqual(plan.argv[lme_idx + 1], "16")
+                    self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP"), "1")
+                    self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP_DIR"), hdir)
+                    self.assertNotIn(os.sep, plan.env.get("MOE_EXPERT_HEATMAP", ""))
+                    self.assertIn("draft-mtp-adaptive", plan.argv)
 
-                preview = vr.txt_cmd.toPlainText()
-                self.assertIn("-cmoe", preview)
-                self.assertIn("-lme 16", preview)
-                self.assertIn("MOE_EXPERT_HEATMAP=1", preview)
-                self.assertIn(f"MOE_EXPERT_HEATMAP_DIR={hdir}", preview)
+                    preview = dlg.txt_cmd.toPlainText()
+                    self.assertIn("-cmoe", preview)
+                    self.assertIn("-lme 16", preview)
+                    self.assertIn("MOE_EXPERT_HEATMAP=1", preview)
+                    self.assertIn(f"MOE_EXPERT_HEATMAP_DIR={hdir}", preview)
+                finally:
+                    dlg.close()
             finally:
                 win.quit_application()
 
@@ -212,19 +218,44 @@ class TestNativeGui(unittest.TestCase):
             self.assertEqual(wiz.selected_engine_mode, "self_build")
             self.assertFalse(wiz.import_panel.isVisible())
 
+            # Step 1 auto-detect recommendation pre-checks mixed-arch GPUs (R9700 + RX 7800 XT)
+            from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
+
+            rec = recommend_build_targets(
+                [
+                    DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", 0x1002, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4"),
+                    DetectedAmdGpu(1, "AMD Radeon RX 7800 XT", 0x1002, 0x747E, 0, 16 * 1024 ** 3, "gfx1101", "RDNA 3"),
+                ],
+                platform="win32",
+            )
+            wiz.apply_gpu_recommendation(rec, preselect=True)
+            self.assertTrue(wiz.arch_checks["gfx1201"].isChecked())
+            self.assertTrue(wiz.arch_checks["gfx1101"].isChecked())
+            self.assertFalse(wiz.arch_checks["gfx1100"].isChecked())
+            self.assertIn("gfx1201", wiz.lbl_gpu_detect_reason.text())
+            self.assertIn("gfx1101", wiz.lbl_gpu_detect_reason.text())
+
             wiz._next_step()
             self.assertEqual(wiz.stack.currentIndex(), 1)
-            # Step 2 MUST default to Download Model with Official vs Uncensored toggle + structure guide
+            # Step 2 MUST default to Download Model with Official vs Uncensored toggle + mandatory MTP/mmproj
             self.assertTrue(wiz.radio_download.isChecked())
             self.assertFalse(wiz.radio_external.isChecked())
             self.assertIn("Qwen4-35B-A3B", wiz.combo_family.currentText())
+            self.assertFalse(hasattr(wiz, "chk_mtp"))
+            self.assertFalse(hasattr(wiz, "chk_mmproj"))
             wiz.set_edition_kind("uncensored")
             self.assertIn("Heretic", wiz.combo_variant.currentText())
             self.assertIn("Qwen4-35B-A3B-Official", wiz.ext_guide.txt_tree.toPlainText())
+            # Heretic has 2 MTP options -> dropdown MUST be visible with no skip option
+            self.assertFalse(wiz.combo_mtp.isHidden())
+            self.assertEqual(wiz.combo_mtp.count(), 2)
             spec = wiz._collect_download_spec()
             self.assertIsNotNone(spec)
             assert spec is not None
             self.assertEqual(spec["repo_id"], "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF")
+            filenames = {f["filename"] for f in spec["files"]}
+            self.assertTrue(any(fn.startswith("mtp-") for fn in filenames))
+            self.assertTrue(any(fn.startswith("mmproj-") for fn in filenames))
 
             wiz._next_step()
             self.assertEqual(wiz.stack.currentIndex(), 2)
@@ -299,19 +330,21 @@ class TestNativeGui(unittest.TestCase):
                     self.assertTrue(vb.badge_primary_build.text())
                     self.assertTrue(vb.lbl_c_imp.text())
 
-                    # P2-6: retranslate preserves non-default quant row and attachment checkboxes
+                    # Mandatory bundled MTP & mmproj: NO skip checkbox, dropdown when multiple MTPs exist
+                    self.assertFalse(hasattr(vm, "chk_mtp"))
+                    self.assertFalse(hasattr(vm, "chk_mmproj"))
                     vm.tabs.setCurrentIndex(0)
                     vm.set_edition_kind("uncensored")
                     vm.quant_table.selectRow(2)
                     selected_quant_before = vm._selected_quant().quant
-                    vm.chk_mtp.setChecked(False)
-                    vm.chk_mmproj.setChecked(False)
+                    self.assertEqual(vm.combo_mtp.count(), 2)
+                    vm.combo_mtp.setCurrentIndex(1)
+                    mtp_choice_before = vm.combo_mtp.currentData().file.filename
                     win.i18n.set_language("en")
                     self.assertEqual(vm._selected_quant().quant, selected_quant_before)
-                    self.assertFalse(vm.chk_mtp.isChecked())
-                    self.assertFalse(vm.chk_mmproj.isChecked())
+                    self.assertEqual(vm.combo_mtp.currentData().file.filename, mtp_choice_before)
 
-                    # P2-2: Custom HF repo attachments included when selected
+                    # Custom HF repo ALWAYS bundles mmproj & MTP automatically
                     from rdna_launcher.models.catalog import parse_hf_tree_edition
 
                     custom_ed = parse_hf_tree_edition(
@@ -319,6 +352,7 @@ class TestNativeGui(unittest.TestCase):
                         [
                             {"type": "file", "path": "Demo-Q4_K_M.gguf", "size": 2000},
                             {"type": "file", "path": "mtp-Demo-Q8_0.gguf", "size": 300},
+                            {"type": "file", "path": "mtp-Demo-Q4_0.gguf", "size": 200},
                             {"type": "file", "path": "mmproj-Demo-BF16.gguf", "size": 400},
                         ],
                     )
@@ -327,6 +361,7 @@ class TestNativeGui(unittest.TestCase):
                     for q in custom_ed.quants:
                         vm.combo_custom_quant.addItem(q.label, q)
                     vm._populate_custom_attachments(custom_ed)
+                    self.assertEqual(vm.combo_custom_mtp.count(), 2)
                     captured.clear()
                     vm._emit_custom_download()
                     self.assertEqual(len(captured), 1)
@@ -334,14 +369,13 @@ class TestNativeGui(unittest.TestCase):
                         {f["filename"] for f in captured[0]["files"]},
                         {"Demo-Q4_K_M.gguf", "mtp-Demo-Q8_0.gguf", "mmproj-Demo-BF16.gguf"},
                     )
-                    vm.chk_custom_mmproj.setChecked(False)
+                    vm.combo_custom_mtp.setCurrentIndex(0)
                     win.i18n.set_language("zh")
-                    self.assertFalse(vm.chk_custom_mmproj.isChecked())
                     captured.clear()
                     vm._emit_custom_download()
                     self.assertEqual(
                         {f["filename"] for f in captured[0]["files"]},
-                        {"Demo-Q4_K_M.gguf", "mtp-Demo-Q8_0.gguf"},
+                        {"Demo-Q4_K_M.gguf", "mtp-Demo-Q4_0.gguf", "mmproj-Demo-BF16.gguf"},
                     )
 
                     # P2-3: MainWindow.start_model_download rejects path traversal subdir_name
@@ -421,6 +455,8 @@ class TestNativeGui(unittest.TestCase):
                 win.quit_application()
 
     def test_run_config_export_apply_roundtrip_and_malformed_resilience(self) -> None:
+        from rdna_launcher.core.presets import LauncherPreset
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             win, _ = self._make_window(tmp)
@@ -434,47 +470,73 @@ class TestNativeGui(unittest.TestCase):
                 vr = win.view_run
                 vr.set_devices(devices)
                 vr.set_models([model])
-                vr.combo_moe_mode.setCurrentIndex(vr.combo_moe_mode.findData("cmoe"))
-                vr.combo_lme_mode.setCurrentIndex(vr.combo_lme_mode.findData("manual"))
-                vr.spin_lme_gib.setValue(24)
-                vr.combo_heatmap.setCurrentIndex(vr.combo_heatmap.findData("load"))
-                vr.combo_seed.setCurrentIndex(vr.combo_seed.findData("lazy"))
-                vr.spin_ctx.setValue(65536)
-                vr.spin_port.setValue(8099)
-                vr._device_checks[0].setChecked(False)
-                vr._device_checks[1].setChecked(True)
 
-                # Device refresh preserves checked state
-                vr.set_devices(devices)
-                self.assertFalse(vr._device_checks[0].isChecked())
-                self.assertTrue(vr._device_checks[1].isChecked())
-
-                exported = vr.export_run_config()
-                win._persist_run_config_now()
-                self.assertEqual(win.settings.last_run_config.get("preferred_rocm_python"), r"C:\rocm\python.exe")
-
-                # Restore on a fresh window + test malformed keys resilience
-                win2, _ = self._make_window(tmp)
+                # Editor dialog roundtrip + malformed resilience
+                dlg = vr.create_editor_dialog(None)
                 try:
-                    win2.view_run.apply_run_config({
-                        **exported,
+                    dlg.combo_moe_mode.setCurrentIndex(dlg.combo_moe_mode.findData("cmoe"))
+                    dlg.combo_lme_mode.setCurrentIndex(dlg.combo_lme_mode.findData("manual"))
+                    dlg.spin_lme_gib.setValue(24)
+                    dlg.combo_heatmap.setCurrentIndex(dlg.combo_heatmap.findData("load"))
+                    dlg.combo_seed.setCurrentIndex(dlg.combo_seed.findData("lazy"))
+                    dlg.spin_ctx.setValue(65536)
+                    dlg.spin_port.setValue(8099)
+                    dlg._device_checks[0].setChecked(False)
+                    dlg._device_checks[1].setChecked(True)
+                    dlg.set_devices(devices)
+                    self.assertFalse(dlg._device_checks[0].isChecked())
+                    self.assertTrue(dlg._device_checks[1].isChecked())
+                    exported_cfg = dlg.export_config()
+                finally:
+                    dlg.close()
+
+                p1 = LauncherPreset(id="p1", name="Preset A", config=exported_cfg)
+                p2 = LauncherPreset(
+                    id="p2",
+                    name="Preset B",
+                    config={
+                        **exported_cfg,
                         "unknown_legacy_key": 123,
                         "port": 999999,
                         "kv_quant": "bogus_quant",
                         "lme_gib": "not-an-int",
-                    })
-                    win2.view_run.set_devices(devices)
-                    win2.view_run.set_models([model])
-                    self.assertEqual(win2.view_run.combo_moe_mode.currentData(), "cmoe")
-                    self.assertEqual(win2.view_run.combo_lme_mode.currentData(), "manual")
-                    self.assertEqual(win2.view_run.combo_heatmap.currentData(), "load")
-                    self.assertEqual(win2.view_run.combo_seed.currentData(), "lazy")
-                    self.assertEqual(win2.view_run.spin_ctx.value(), 65536)
-                    self.assertEqual(win2.view_run.spin_port.value(), 65535)
-                    self.assertFalse(win2.view_run._device_checks[0].isChecked())
-                    self.assertTrue(win2.view_run._device_checks[1].isChecked())
+                    },
+                )
+                vr.set_presets([p1, p2])
+                self.assertEqual(len(vr._row_widgets), 2)
+                self.assertIn("Q4_K_M", vr._row_widgets["p1"].lbl_model.text())
+                self.assertIn("GPU 1", vr._row_widgets["p1"].lbl_gpus.text())
+                self.assertIn("64K", vr._row_widgets["p1"].lbl_ctx.text())
+
+                # Running preset locks its Edit button and keeps other preset editable
+                vr.set_active_preset_id("p1")
+                vr.set_server_state("running")
+                self.assertFalse(vr._row_widgets["p1"].btn_edit.isEnabled())
+                self.assertTrue(vr._row_widgets["p2"].btn_edit.isEnabled())
+
+                # Switching from A -> B: cancel keeps A, confirm emits switch_requested
+                switched: list[str] = []
+                vr.switch_requested.connect(lambda pid, _plan: switched.append(pid))
+                self.assertFalse(vr.request_start_or_stop("p2", confirm_fn=lambda _cur, _tgt: False))
+                self.assertEqual(switched, [])
+                self.assertTrue(vr.request_start_or_stop("p2", confirm_fn=lambda _cur, _tgt: True))
+                self.assertEqual(switched, ["p2"])
+
+                win._persist_run_config_now()
+                self.assertEqual(win.settings.last_run_config.get("preferred_rocm_python"), r"C:\rocm\python.exe")
+
+                dlg2 = vr.create_editor_dialog(p2)
+                try:
+                    self.assertEqual(dlg2.combo_moe_mode.currentData(), "cmoe")
+                    self.assertEqual(dlg2.combo_lme_mode.currentData(), "manual")
+                    self.assertEqual(dlg2.combo_heatmap.currentData(), "load")
+                    self.assertEqual(dlg2.combo_seed.currentData(), "lazy")
+                    self.assertEqual(dlg2.spin_ctx.value(), 65536)
+                    self.assertEqual(dlg2.spin_port.value(), 65535)
+                    self.assertFalse(dlg2._device_checks[0].isChecked())
+                    self.assertTrue(dlg2._device_checks[1].isChecked())
                 finally:
-                    win2.quit_application()
+                    dlg2.close()
             finally:
                 win.quit_application()
 
@@ -509,6 +571,134 @@ class TestNativeGui(unittest.TestCase):
                                         )
                 self.assertLessEqual(win.mini_bar_ded.height(), 12)
                 self.assertLessEqual(win.mini_bar_shared.height(), 12)
+            finally:
+                win.quit_application()
+
+    def test_round2_regressions_state_sync_editor_fidelity_and_ui_nits(self) -> None:
+        from unittest import mock
+
+        from rdna_launcher.core.presets import LauncherPreset
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.wizard import FirstRunWizard
+        from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
+        from rdna_launcher.models.catalog import parse_hf_tree_edition
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                model = _make_sample_model(tmp)
+                vr = win.view_run
+                vr.set_models([model])
+
+                # P2-1: unnormalized preset missing "port" must not crash api_url()
+                raw_p = LauncherPreset(id="raw1", name="Raw", config={"model_path": str(model.primary_path)})
+                raw_p.config.pop("port", None)
+                vr.set_presets([raw_p])
+                self.assertEqual(vr.api_url(), "http://127.0.0.1:8080/v1")
+
+                # P1-1: stopping guard, failed start does not commit _active_preset_id, tray start commits it on success
+                vr.set_server_state("stopping")
+                self.assertFalse(vr.request_start_or_stop("raw1"))
+                vr.set_server_state("stopped")
+                with mock.patch("rdna_launcher.gui.main_window.QMessageBox.warning"):
+                    vr.request_start_or_stop("raw1")
+                self.assertEqual(vr.active_preset_id, "")
+                # Simulate successful start from tray
+                snap = mock.Mock(bin_dir=str(tmp))
+                fake_exe = tmp / "llama-server.exe"
+                fake_exe.write_bytes(b"")
+                with (
+                    mock.patch.object(win.snapshots_mgr, "get_active_snapshot", return_value=snap),
+                    mock.patch.object(win.server_mgr, "start") as mock_srv_start,
+                ):
+                    win._tray_start_server()
+                    self.assertEqual(mock_srv_start.call_count, 1)
+                    self.assertEqual(vr.active_preset_id, "raw1")
+
+                # P2-2: auto_generate_presets blocks while busy and confirms before replacing existing presets
+                vr.set_server_state("running")
+                self.assertEqual(vr.auto_generate_presets(confirm_fn=lambda _n: True), [])
+                vr.set_server_state("stopped")
+                self.assertEqual(vr.auto_generate_presets(confirm_fn=lambda _n: False), [])
+                self.assertEqual(len(vr.presets), 1)
+                self.assertEqual(vr.presets[0].id, "raw1")
+                self.assertTrue(len(vr.auto_generate_presets(confirm_fn=lambda _n: True)) >= 1)
+
+                # P1-2: PresetEditorDialog preserves auto_mtp=True w/ use_mtp=False & custom draft,
+                # unmatched model_path, and saved custom mmproj_path
+                custom_mm = str(tmp / "custom-mmproj.gguf")
+                custom_mtp = str(tmp / "custom-mtp.gguf")
+                unmatched = str(tmp / "missing-model.gguf")
+                ed_preset = LauncherPreset(
+                    id="fid1",
+                    name="Fidelity",
+                    config={
+                        "model_path": str(model.primary_path),
+                        "auto_mtp": True,
+                        "use_mtp": False,
+                        "mtp_draft_path": custom_mtp,
+                        "use_mmproj": True,
+                        "mmproj_path": custom_mm,
+                    },
+                )
+                dlg = vr.create_editor_dialog(ed_preset)
+                try:
+                    out = dlg.export_config()
+                    self.assertFalse(out["use_mtp"])
+                    self.assertTrue(out["auto_mtp"])
+                    self.assertEqual(out["mtp_draft_path"], custom_mtp)
+                    self.assertTrue(out["use_mmproj"])
+                    self.assertEqual(out["mmproj_path"], custom_mm)
+                finally:
+                    dlg.close()
+
+                missing_preset = LauncherPreset(id="miss1", name="Missing", config={"model_path": unmatched})
+                dlg_miss = vr.create_editor_dialog(missing_preset)
+                try:
+                    self.assertEqual(dlg_miss.export_config()["model_path"], unmatched)
+                finally:
+                    dlg_miss.close()
+
+                # P2-3: Custom HF repo card shows live combined total download size
+                vm = win.view_models
+                custom_ed = parse_hf_tree_edition(
+                    "someone/Demo-GGUF",
+                    [
+                        {"type": "file", "path": "Demo-Q4_K_M.gguf", "size": 2 * 1024 ** 3},
+                        {"type": "file", "path": "mtp-Demo-Q8_0.gguf", "size": 1 * 1024 ** 3},
+                        {"type": "file", "path": "mmproj-Demo-BF16.gguf", "size": 1 * 1024 ** 3},
+                    ],
+                )
+                vm._custom_edition = custom_ed
+                vm.combo_custom_quant.clear()
+                for q in custom_ed.quants:
+                    vm.combo_custom_quant.addItem(q.label, q)
+                vm._populate_custom_attachments(custom_ed)
+                self.assertFalse(vm.lbl_custom_dl_total.isHidden())
+                self.assertIn("4.00 GiB", vm.lbl_custom_dl_total.text())
+
+                # P2-4 & P2-5: Wizard retranslate updates mandatory attachment labels AND preserves gfx1150
+                i18n = I18n("zh")
+                wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
+                try:
+                    self.assertIn("必带", wiz.lbl_mtp_bundle.text())
+                    i18n.set_language("en")
+                    wiz._apply_texts()
+                    self.assertIn("Required", wiz.lbl_mtp_bundle.text())
+                    self.assertIn("Required", wiz.lbl_mmproj_bundle.text())
+
+                    rec_1150 = recommend_build_targets(
+                        [DetectedAmdGpu(0, "AMD Radeon 890M", 0x1002, 0x150E, 0, 512 * 1024 ** 2, "gfx1150", "RDNA 3.5")],
+                        platform="win32",
+                    )
+                    wiz.apply_gpu_recommendation(rec_1150, preselect=True)
+                    wiz._step = 2
+                    with mock.patch.object(wiz, "accept"):
+                        wiz._next_step()
+                    self.assertEqual(wiz.selected_gpu_archs, ["gfx1150"])
+                finally:
+                    wiz.close()
             finally:
                 win.quit_application()
 

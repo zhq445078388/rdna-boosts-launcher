@@ -29,10 +29,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..builder.compiler import SUPPORTED_GPU_ARCHS, BuildOptions
+from ..builder.compiler import SUPPORTED_GPU_ARCHS, BuildOptions, resolve_build_shape
 from ..builder.patches import ReleaseManifest
 from ..builder.snapshots import BuildSnapshot
 from ..builder.toolchain import ToolchainReport
+from ..hardware.gpu_detect import ArchRecommendation
 from .i18n import I18n
 
 
@@ -57,6 +58,7 @@ class BuildCenterView(QWidget):
     """Toolchain inspection, RDNA-Boosts self-build options, and snapshot manager."""
 
     recheck_toolchain_requested = Signal()
+    redetect_gpu_requested = Signal()
     sync_repos_requested = Signal()
     start_build_requested = Signal(object, list)  # (BuildOptions, list[str] extra_patch_paths)
     cancel_build_requested = Signal()
@@ -71,6 +73,7 @@ class BuildCenterView(QWidget):
         self._active_build_id: str = ""
         self._manifest: ReleaseManifest | None = None
         self._toolchain: ToolchainReport | None = None
+        self._gpu_recommendation: ArchRecommendation | None = None
         self._building = False
         self._local_patches: list[str] = []
 
@@ -120,27 +123,59 @@ class BuildCenterView(QWidget):
         sync_row.addWidget(self.lbl_manifest, 1)
         l_opt.addLayout(sync_row)
 
-        arch_row = QHBoxLayout()
+        # Auto-detected AMD GPU recommendation banner (zero-VRAM DXGI)
+        self.card_gpu_detect = QFrame()
+        self.card_gpu_detect.setProperty("subcard", "true")
+        gdl = QVBoxLayout(self.card_gpu_detect)
+        gdl.setContentsMargins(12, 10, 12, 10)
+        gdl.setSpacing(6)
+        gd_hdr = QHBoxLayout()
+        gd_hdr.setSpacing(8)
+        self.lbl_gpu_detect_title = QLabel()
+        self.lbl_gpu_detect_title.setObjectName("accentLabel")
+        self.badge_gpu_detect = QLabel()
+        self.badge_gpu_detect.setProperty("pill", "info")
+        self.btn_redetect_gpu = QPushButton()
+        self.btn_redetect_gpu.setProperty("variant", "secondary")
+        self.btn_redetect_gpu.clicked.connect(self.redetect_gpu_requested.emit)
+        gd_hdr.addWidget(self.lbl_gpu_detect_title)
+        gd_hdr.addWidget(self.badge_gpu_detect)
+        gd_hdr.addStretch(1)
+        gd_hdr.addWidget(self.btn_redetect_gpu)
+        gdl.addLayout(gd_hdr)
+        self.lbl_gpu_detect_reason = QLabel()
+        self.lbl_gpu_detect_reason.setObjectName("mutedLabel")
+        self.lbl_gpu_detect_reason.setWordWrap(True)
+        gdl.addWidget(self.lbl_gpu_detect_reason)
+        l_opt.addWidget(self.card_gpu_detect)
+
+        arch_row1 = QHBoxLayout()
+        arch_row1.setSpacing(10)
         self.lbl_arch = QLabel()
-        arch_row.addWidget(self.lbl_arch)
+        arch_row1.addWidget(self.lbl_arch)
         self.arch_checks: dict[str, QCheckBox] = {}
         for arch in SUPPORTED_GPU_ARCHS:
             chk = QCheckBox(arch)
             chk.setChecked(arch == "gfx1201")
             chk.toggled.connect(self._update_shape_badge)
             self.arch_checks[arch] = chk
-            arch_row.addWidget(chk)
+            arch_row1.addWidget(chk)
+        arch_row1.addStretch(1)
+        l_opt.addLayout(arch_row1)
+
+        arch_row2 = QHBoxLayout()
+        arch_row2.setSpacing(10)
         self.lbl_custom_arch = QLabel()
         self.edit_custom_arch = QLineEdit()
-        self.edit_custom_arch.setMaximumWidth(130)
+        self.edit_custom_arch.setMaximumWidth(160)
         self.edit_custom_arch.textChanged.connect(self._update_shape_badge)
         self.badge_shape = QLabel()
         self.badge_shape.setProperty("pill", "info")
-        arch_row.addWidget(self.lbl_custom_arch)
-        arch_row.addWidget(self.edit_custom_arch)
-        arch_row.addStretch(1)
-        arch_row.addWidget(self.badge_shape)
-        l_opt.addLayout(arch_row)
+        arch_row2.addWidget(self.lbl_custom_arch)
+        arch_row2.addWidget(self.edit_custom_arch)
+        arch_row2.addStretch(1)
+        arch_row2.addWidget(self.badge_shape)
+        l_opt.addLayout(arch_row2)
 
         flags_row = QHBoxLayout()
         self.chk_graphs = QCheckBox()
@@ -294,11 +329,51 @@ class BuildCenterView(QWidget):
                     archs.append(p)
         return archs or ["gfx1201"]
 
+    def apply_gpu_recommendation(
+        self,
+        rec: ArchRecommendation,
+        *,
+        preselect: bool = True,
+    ) -> None:
+        self._gpu_recommendation = rec
+        if preselect and rec.recommended_arches:
+            self.set_selected_archs(rec.recommended_arches)
+        self._render_gpu_recommendation()
+
+    def _render_gpu_recommendation(self) -> None:
+        t = self._i18n.tr
+        rec = self._gpu_recommendation
+        if rec is None:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
+            self.badge_gpu_detect.setProperty("pill", "info")
+            self.lbl_gpu_detect_reason.setText(t("gpu.detect.checking"))
+            _repolish(self.badge_gpu_detect)
+            return
+        arches_txt = ", ".join(rec.recommended_arches)
+        if not rec.detected_gpus or rec.unmapped_gpus and len(rec.unmapped_gpus) == len(rec.detected_gpus):
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
+            self.badge_gpu_detect.setProperty("pill", "warn")
+        elif rec.is_mixed_arch:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_mixed", arches=arches_txt))
+            self.badge_gpu_detect.setProperty("pill", "accent")
+        else:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_single", arches=arches_txt))
+            self.badge_gpu_detect.setProperty("pill", "ok")
+        _repolish(self.badge_gpu_detect)
+        self.lbl_gpu_detect_reason.setText(rec.reason_zh if self._i18n.language == "zh" else rec.reason_en)
+
     def _update_shape_badge(self) -> None:
         archs = self._selected_archs()
-        is_multi = len(archs) > 1
-        self.badge_shape.setText(self._i18n.tr("builder.shape.b" if is_multi else "builder.shape.a"))
-        self.badge_shape.setProperty("pill", "warn" if is_multi else "info")
+        shape = resolve_build_shape(BuildOptions(gpu_targets=archs))
+        if shape == "shape_b":
+            self.badge_shape.setText(self._i18n.tr("builder.shape.b"))
+            self.badge_shape.setProperty("pill", "warn")
+        elif len(archs) > 1:
+            self.badge_shape.setText(self._i18n.tr("builder.shape.a_mixed"))
+            self.badge_shape.setProperty("pill", "accent")
+        else:
+            self.badge_shape.setText(self._i18n.tr("builder.shape.a"))
+            self.badge_shape.setProperty("pill", "info")
         _repolish(self.badge_shape)
 
     def set_toolchain(self, report: ToolchainReport) -> None:
@@ -545,6 +620,9 @@ class BuildCenterView(QWidget):
         self.lbl_c_opt.setText(t("builder.card.options"))
         self.badge_primary_build.setText(t("builder.primary_badge"))
         self.lbl_primary_hint.setText(t("builder.primary_hint"))
+        self.lbl_gpu_detect_title.setText(t("gpu.detect.title"))
+        self.btn_redetect_gpu.setText(t("gpu.detect.rescan"))
+        self._render_gpu_recommendation()
         self.btn_sync.setText(t("builder.sync_btn"))
         if self._manifest is None:
             self.lbl_manifest.setText(t("builder.manifest.none"))

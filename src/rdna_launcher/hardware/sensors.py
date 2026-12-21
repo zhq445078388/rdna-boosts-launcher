@@ -194,7 +194,9 @@ if os.name == "nt":
                     if get_desc(ad, ctypes.byref(desc)) != 0:
                         continue
                     ded_mib = int(desc.DedicatedVideoMemory) // (1024 * 1024)
-                    if ded_mib < 256:
+                    # Relax floor for AMD adapters (0x1002) so APUs with small UMA BIOS allocation are detected.
+                    min_ded_mib = 64 if int(desc.VendorId) == 0x1002 else 256
+                    if ded_mib < min_ded_mib:
                         continue
                     luid_val = ((desc.AdapterLuid.HighPart & 0xFFFFFFFF) << 32) | desc.AdapterLuid.LowPart
                     budget: int | None = None

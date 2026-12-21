@@ -403,8 +403,25 @@ class TestCompilerAndPackager(unittest.TestCase):
         ):
             self.assertIn(flag, cmd_a)
 
-        # P0-1 Shape B (following BUILDING.md: first arch exe+ggml-hip, others ggml-hip, collective ggml-multi-ar)
-        opts_b = BuildOptions(gpu_targets=["gfx1201", "gfx1100", "gfx1201"], hip_rccl=True, build_tests=True)
+        # Windows 2–3 mixed arches default to Shape A combined single library
+        opts_mix_win = BuildOptions(gpu_targets=["gfx1201", "gfx1101"])
+        self.assertEqual(resolve_build_shape(opts_mix_win, platform="win32"), "shape_a")
+        self.assertEqual(resolve_build_shape(opts_mix_win, platform="linux"), "shape_b")
+        plan_mix_win = generate_build_plan(Path("src"), Path("out"), tc, opts_mix_win, platform="win32")
+        self.assertEqual(plan_mix_win["shape"], "shape_a")
+        self.assertEqual(plan_mix_win["steps"][0]["label"], "configure (gfx1201;gfx1101)")
+        self.assertEqual(plan_mix_win["steps"][1]["label"], "build (gfx1201;gfx1101)")
+        self.assertIn("-DGPU_TARGETS=gfx1201;gfx1101", plan_mix_win["steps"][0]["cmd"])
+        self.assertIn("-DAMDGPU_TARGETS=gfx1201;gfx1101", plan_mix_win["steps"][0]["cmd"])
+        self.assertEqual(plan_mix_win["arch_bin_dirs"], {})
+        self.assertEqual(plan_mix_win["primary_bin_dir"], Path("out") / "build-gfx1201-gfx1101" / "bin")
+
+        # 4+ arches default to Shape B even on Windows (avoid ~2 GiB TLS link ceiling)
+        opts_four = BuildOptions(gpu_targets=["gfx1201", "gfx1200", "gfx1100", "gfx1101"])
+        self.assertEqual(resolve_build_shape(opts_four, platform="win32"), "shape_b")
+
+        # Explicit Shape B plan (following BUILDING.md: first arch exe+ggml-hip, others ggml-hip, collective ggml-multi-ar)
+        opts_b = BuildOptions(gpu_targets=["gfx1201", "gfx1100", "gfx1201"], shape="shape_b", hip_rccl=True, build_tests=True)
         self.assertEqual(opts_b.gpu_targets, ["gfx1201", "gfx1100"])
         self.assertEqual(resolve_build_shape(opts_b), "shape_b")
         plan_b = generate_build_plan(Path("src"), Path("out"), tc, opts_b)

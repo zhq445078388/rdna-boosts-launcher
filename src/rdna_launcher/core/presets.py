@@ -1,0 +1,616 @@
+"""Persistent launch presets manager and summary formatter (pure stdlib)."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..derive.resolve import apply_preset, normalize_devices
+from ..derive.types import LaunchConfig
+from ..hardware.devices import HipDevice
+from ..hardware.gpu_detect import DetectedAmdGpu
+from ..models.library import ModelEntry
+
+VALID_PRESET_IDS = frozenset({"rdna_auto", "dual_gpu_moe", "single_gpu_spill", "full_vram_fast"})
+VALID_SPLIT_MODES = frozenset({"none", "layer", "tensor"})
+VALID_MOE_MODES = frozenset({"auto", "cmoe", "ncmoe", "none"})
+VALID_LME_MODES = frozenset({"auto", "mirror", "manual", "off"})
+VALID_HEATMAP_MODES = frozenset({"off", "on", "load"})
+VALID_SEEDS = frozenset({"auto", "lazy", "eager", ""})
+VALID_KV_QUANTS = frozenset({"f16", "q8_0", "q4_0", "q5_1", "bf16", "iq4_nl", "f8_e4m3"})
+
+
+def default_preset_config(
+    *,
+    model_path: str = "",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> dict[str, Any]:
+    return {
+        "model_path": str(model_path or "").strip(),
+        "preset": "rdna_auto",
+        "selected_devices": [0],
+        "split_mode": "none",
+        "tensor_split": "",
+        "moe_offload_mode": "auto",
+        "lme_mode": "auto",
+        "lme_gib": 16,
+        "moe_heatmap_mode": "on",
+        "moe_heatmap_dir": "",
+        "moe_expert_seed": "auto",
+        "n_cpu_moe": 0,
+        "batch_size": 2048,
+        "ubatch_size": 512,
+        "use_mtp": False,
+        "mtp_adaptive": True,
+        "mtp_draft_path": "",
+        "use_mmproj": False,
+        "mmproj_path": "",
+        "auto_mtp": False,
+        "context_size": 32768,
+        "kv_quant": "q8_0",
+        "flash_attn": True,
+        "n_parallel": 1,
+        "host": str(host or "127.0.0.1").strip() or "127.0.0.1",
+        "port": int(port) if 1 <= int(port) <= 65535 else 8080,
+    }
+
+
+def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    base = default_preset_config()
+    if not isinstance(raw, dict):
+        return base
+
+    def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+        if isinstance(val, bool) or val is None:
+            return default
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, n))
+
+    base["model_path"] = str(raw.get("model_path") or "").strip()
+    pid = str(raw.get("preset") or "rdna_auto").strip()
+    base["preset"] = pid if pid in VALID_PRESET_IDS else "rdna_auto"
+
+    devs_raw = raw.get("selected_devices")
+    devs: list[int] = []
+    if isinstance(devs_raw, list):
+        for item in devs_raw:
+            if isinstance(item, bool):
+                continue
+            try:
+                idx = int(item)
+            except (TypeError, ValueError):
+                continue
+            if idx >= 0 and idx not in devs:
+                devs.append(idx)
+    base["selected_devices"] = sorted(devs) if devs else [0]
+
+    sm = str(raw.get("split_mode") or "none").strip().lower()
+    base["split_mode"] = sm if sm in VALID_SPLIT_MODES else "none"
+
+    ts = raw.get("tensor_split")
+    if isinstance(ts, list):
+        base["tensor_split"] = ",".join(str(x).strip() for x in ts if str(x).strip())
+    elif isinstance(ts, str):
+        base["tensor_split"] = ts.strip()
+    else:
+        base["tensor_split"] = ""
+
+    mm = str(raw.get("moe_offload_mode") or "auto").strip().lower()
+    base["moe_offload_mode"] = mm if mm in VALID_MOE_MODES else "auto"
+
+    lm = str(raw.get("lme_mode") or "auto").strip().lower()
+    base["lme_mode"] = lm if lm in VALID_LME_MODES else "auto"
+    base["lme_gib"] = _safe_int(raw.get("lme_gib"), 16, 1, 1024)
+
+    hm = str(raw.get("moe_heatmap_mode") or "on").strip().lower()
+    base["moe_heatmap_mode"] = hm if hm in VALID_HEATMAP_MODES else "on"
+    base["moe_heatmap_dir"] = str(raw.get("moe_heatmap_dir") or "").strip()
+
+    seed = str(raw.get("moe_expert_seed") or "auto").strip().lower()
+    base["moe_expert_seed"] = seed if seed in VALID_SEEDS else "auto"
+
+    base["n_cpu_moe"] = _safe_int(raw.get("n_cpu_moe"), 0, 0, 256)
+    base["batch_size"] = _safe_int(raw.get("batch_size"), 2048, 64, 16384)
+    base["ubatch_size"] = _safe_int(raw.get("ubatch_size"), 512, 32, 4096)
+
+    base["use_mtp"] = bool(raw.get("use_mtp", False))
+    base["mtp_adaptive"] = bool(raw.get("mtp_adaptive", True))
+    base["mtp_draft_path"] = str(raw.get("mtp_draft_path") or "").strip()
+    base["use_mmproj"] = bool(raw.get("use_mmproj", False))
+    base["mmproj_path"] = str(raw.get("mmproj_path") or "").strip()
+    base["auto_mtp"] = bool(raw.get("auto_mtp", False))
+
+    base["context_size"] = _safe_int(raw.get("context_size"), 32768, 512, 1048576)
+    kvq = str(raw.get("kv_quant") or "q8_0").strip().lower()
+    base["kv_quant"] = kvq if kvq in VALID_KV_QUANTS else "q8_0"
+    base["flash_attn"] = bool(raw.get("flash_attn", True))
+    base["n_parallel"] = _safe_int(raw.get("n_parallel"), 1, 1, 32)
+    base["host"] = str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    base["port"] = _safe_int(raw.get("port"), 8080, 1, 65535)
+    return base
+
+
+@dataclass
+class LauncherPreset:
+    """A named, user-editable one-click server launch preset."""
+
+    id: str
+    name: str
+    config: dict[str, Any] = field(default_factory=default_preset_config)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+
+    def normalized(self) -> "LauncherPreset":
+        self.id = str(self.id or uuid.uuid4().hex[:12]).strip() or uuid.uuid4().hex[:12]
+        self.name = str(self.name or "Preset").strip() or "Preset"
+        self.config = normalize_preset_config(self.config)
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "config": normalize_preset_config(self.config),
+            "created_at": float(self.created_at),
+            "updated_at": float(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "LauncherPreset":
+        now = time.time()
+        pid = str(data.get("id") or uuid.uuid4().hex[:12]).strip() or uuid.uuid4().hex[:12]
+        name = str(data.get("name") or "Preset").strip() or "Preset"
+        raw_cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+        try:
+            created = float(data.get("created_at") or now)
+        except (TypeError, ValueError):
+            created = now
+        try:
+            updated = float(data.get("updated_at") or created)
+        except (TypeError, ValueError):
+            updated = created
+        return cls(
+            id=pid,
+            name=name,
+            config=normalize_preset_config(raw_cfg),
+            created_at=created,
+            updated_at=updated,
+        )
+
+
+def preset_to_launch_config(
+    preset: LauncherPreset,
+    model: ModelEntry | None = None,
+    *,
+    default_heatmap_dir: str = "",
+) -> LaunchConfig:
+    """Convert a ``LauncherPreset`` into a typed ``LaunchConfig`` for derivation."""
+    cfg = normalize_preset_config(preset.config)
+    model_path = str(model.primary_path) if model is not None else (cfg["model_path"] or "model.gguf")
+    ts_raw = str(cfg.get("tensor_split") or "").strip()
+    tensor_split: list[float] | None = None
+    if ts_raw:
+        try:
+            vals = [float(p.strip()) for p in ts_raw.split(",") if p.strip()]
+            tensor_split = vals if vals else None
+        except ValueError:
+            tensor_split = None
+
+    moe_mode = str(cfg["moe_offload_mode"])
+    lme_mode = str(cfg["lme_mode"])
+    heatmap_mode = str(cfg["moe_heatmap_mode"])
+    hdir = str(cfg["moe_heatmap_dir"] or "").strip()
+    if heatmap_mode != "off" and not hdir and default_heatmap_dir:
+        hdir = default_heatmap_dir
+
+    mmproj_path = str(cfg.get("mmproj_path") or "").strip()
+    if not mmproj_path and model is not None and model.mmproj_path:
+        mmproj_path = str(model.mmproj_path)
+    use_mmproj = bool(cfg.get("use_mmproj", False)) and bool(mmproj_path)
+
+    mtp_draft_path = str(cfg.get("mtp_draft_path") or "").strip()
+    if not mtp_draft_path and model is not None and model.mtp_draft_path:
+        mtp_draft_path = str(model.mtp_draft_path)
+    use_mtp = bool(cfg.get("use_mtp", False))
+
+    return LaunchConfig(
+        model_path=model_path,
+        preset=cfg["preset"],  # type: ignore[arg-type]
+        selected_devices=list(cfg["selected_devices"]),
+        split_mode=cfg["split_mode"],  # type: ignore[arg-type]
+        tensor_split=tensor_split,
+        moe_offload_mode=moe_mode,  # type: ignore[arg-type]
+        cmoe_enabled=(moe_mode == "cmoe"),
+        lme_mode=lme_mode,  # type: ignore[arg-type]
+        lme_gib=int(cfg["lme_gib"]) if lme_mode == "manual" else None,
+        moe_heatmap_mode=heatmap_mode,  # type: ignore[arg-type]
+        moe_heatmap_dir=hdir if heatmap_mode != "off" else "",
+        moe_expert_seed=cfg["moe_expert_seed"],  # type: ignore[arg-type]
+        n_cpu_moe=int(cfg["n_cpu_moe"]) if moe_mode == "ncmoe" else None,
+        use_mtp=use_mtp,
+        mtp_adaptive=bool(cfg.get("mtp_adaptive", True)),
+        mtp_draft_path=mtp_draft_path,
+        use_mmproj=use_mmproj,
+        mmproj_path=mmproj_path if use_mmproj else "",
+        context_size=int(cfg["context_size"]),
+        kv_quant=cfg["kv_quant"],  # type: ignore[arg-type]
+        flash_attn=bool(cfg["flash_attn"]),
+        batch_size=int(cfg["batch_size"]),
+        ubatch_size=int(cfg["ubatch_size"]),
+        n_parallel=int(cfg["n_parallel"]),
+        host=str(cfg["host"]),
+        port=int(cfg["port"]),
+    )
+
+
+def _format_ctx_k(ctx: int) -> str:
+    if ctx >= 1024 and ctx % 1024 == 0:
+        return f"{ctx // 1024}K"
+    if ctx >= 1024:
+        return f"{ctx / 1024:.1f}K"
+    return str(ctx)
+
+
+def _short_gpu_name(name: str) -> str:
+    text = str(name or "").strip()
+    for prefix in ("AMD ", "Radeon AI PRO ", "Radeon "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text.strip() or str(name or "GPU")
+
+
+def _model_name_and_quant(preset: LauncherPreset, models: list[ModelEntry] | None) -> tuple[str, str]:
+    cfg = normalize_preset_config(preset.config)
+    mp = cfg["model_path"]
+    matched: ModelEntry | None = None
+    if models and mp:
+        for m in models:
+            if str(m.primary_path) == mp or Path(str(m.primary_path)).name == Path(mp).name:
+                matched = m
+                break
+    if matched is not None:
+        quant = matched.info.quant_label if (matched.info and matched.info.quant_label) else ""
+        if not quant:
+            quant = _guess_quant_from_name(Path(str(matched.primary_path)).name)
+        return matched.display_name, quant
+    if mp:
+        stem = Path(mp).stem
+        return stem, _guess_quant_from_name(Path(mp).name)
+    return preset.name, ""
+
+
+def _guess_quant_from_name(filename: str) -> str:
+    import re
+
+    m = re.search(
+        r"(?:^|[-_.])(UD-IQ[1-4]_[A-Z0-9]+|UD-Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9]+|Q[2-8]_K_[SML]|Q[2-8]_[01]|Q[2-8]_K|BF16|F16|F32)(?:$|[-_.])",
+        filename,
+        re.IGNORECASE,
+    )
+    return m.group(1).upper() if m else ""
+
+
+def _format_gpu_line(
+    selected_indices: list[int],
+    devices: list[HipDevice] | None,
+    detected_gpus: list[DetectedAmdGpu] | None,
+) -> str:
+    indices = selected_indices or [0]
+    gpu_labels = " + ".join(f"GPU {i}" for i in indices)
+
+    names: list[str] = []
+    if devices:
+        by_idx = {d.index: d for d in devices}
+        for i in indices:
+            if i in by_idx:
+                names.append(_short_gpu_name(by_idx[i].name))
+    elif detected_gpus:
+        by_idx_d = {g.index: g for g in detected_gpus}
+        for i in indices:
+            if i in by_idx_d:
+                names.append(_short_gpu_name(by_idx_d[i].name))
+
+    if not names:
+        return gpu_labels
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for n in names:
+        if n not in counts:
+            counts[n] = 0
+            order.append(n)
+        counts[n] += 1
+    parts = [f"{counts[n]}× {n}" if counts[n] > 1 else n for n in order]
+    return f"{gpu_labels} ({' + '.join(parts)})"
+
+
+def format_preset_summary(
+    preset: LauncherPreset,
+    models: list[ModelEntry] | None = None,
+    devices: list[HipDevice] | None = None,
+    detected_gpus: list[DetectedAmdGpu] | None = None,
+    *,
+    lang: str = "zh",
+) -> dict[str, Any]:
+    """Format only the glanceable home-page card facts for a preset."""
+    cfg = normalize_preset_config(preset.config)
+    is_zh = str(lang or "zh").lower() != "en"
+
+    model_name, quant = _model_name_and_quant(preset, models)
+    model_line = f"{model_name} ({quant})" if quant else model_name
+    gpu_line = _format_gpu_line(list(cfg["selected_devices"]), devices, detected_gpus)
+
+    sm = str(cfg["split_mode"])
+    if sm == "tensor":
+        parallel_line = "张量并行 (-sm tensor)" if is_zh else "Tensor Parallel (-sm tensor)"
+    elif sm == "layer":
+        parallel_line = "层拆分 (-sm layer)" if is_zh else "Layer Split (-sm layer)"
+    else:
+        parallel_line = "单卡" if is_zh else "Single GPU"
+
+    ctx_txt = _format_ctx_k(int(cfg["context_size"]))
+    kv_txt = str(cfg["kv_quant"])
+    np_val = int(cfg["n_parallel"])
+    slot_txt = f"{np_val} 槽" if is_zh else (f"{np_val} slot" if np_val == 1 else f"{np_val} slots")
+    ctx_line = f"{ctx_txt} (KV {kv_txt}) × {slot_txt}"
+
+    tags: list[str] = []
+    if cfg["moe_offload_mode"] == "cmoe":
+        tags.append("-cmoe")
+    elif cfg["moe_offload_mode"] == "ncmoe" and int(cfg["n_cpu_moe"]) > 0:
+        tags.append(f"-ncmoe {cfg['n_cpu_moe']}")
+    if cfg.get("use_mtp"):
+        tags.append("MTP")
+    if cfg.get("use_mmproj"):
+        tags.append("mmproj")
+
+    return {
+        "model_line": model_line,
+        "gpu_line": gpu_line,
+        "parallel_line": parallel_line,
+        "ctx_line": ctx_line,
+        "tags": tags,
+        "endpoint": f"{cfg['host']}:{cfg['port']}",
+    }
+
+
+def generate_recommended_presets(
+    models: list[ModelEntry],
+    devices: list[HipDevice] | None = None,
+    detected_gpus: list[DetectedAmdGpu] | None = None,
+    *,
+    default_heatmap_dir: str = "",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> list[LauncherPreset]:
+    """Generate sensible one-click starter presets for installed complete models."""
+    complete_models = [m for m in models if m.complete]
+    if not complete_models:
+        return []
+
+    hip_devices = list(devices or [])
+    if not hip_devices and detected_gpus:
+        hip_devices = [
+            HipDevice(
+                id=f"ROCm{g.index}",
+                index=g.index,
+                name=g.name,
+                arch=g.gfx_arch or "",
+                vram_total_mib=max(1024, int(g.vram_bytes // (1024 * 1024))),
+                vram_free_mib=max(1024, int(g.vram_bytes // (1024 * 1024))),
+            )
+            for g in detected_gpus
+        ]
+
+    total_vram_gib = sum(d.vram_total_mib for d in hip_devices) / 1024.0 if hip_devices else 32.0
+    all_dev_indices = [d.index for d in hip_devices] if hip_devices else [0]
+    now = time.time()
+    presets: list[LauncherPreset] = []
+
+    for m in complete_models:
+        size_gib = m.total_size_bytes / (1024.0 ** 3)
+        quant = (m.info.quant_label if (m.info and m.info.quant_label) else "") or _guess_quant_from_name(
+            Path(str(m.primary_path)).name
+        )
+        is_moe = bool(m.info and m.info.is_moe) or ("moe" in m.tags)
+
+        # Decide GPU selection & parallel strategy
+        if len(all_dev_indices) >= 2 and (size_gib >= 20.0 or is_moe):
+            chosen_devs = list(all_dev_indices)
+            if total_vram_gib >= size_gib * 1.35:
+                split_mode = "tensor"
+                preset_id_hint = "dual_gpu_moe" if is_moe else "full_vram_fast"
+            else:
+                split_mode = "layer"
+                preset_id_hint = "dual_gpu_moe" if is_moe else "rdna_auto"
+        else:
+            chosen_devs = [all_dev_indices[0]]
+            split_mode = "none"
+            preset_id_hint = "single_gpu_spill" if (is_moe and size_gib >= 24.0) else "full_vram_fast"
+
+        # Context size target based on headroom
+        chosen_vram_gib = (
+            sum(d.vram_total_mib for d in hip_devices if d.index in chosen_devs) / 1024.0
+            if hip_devices
+            else 32.0
+        )
+        headroom_gib = chosen_vram_gib - size_gib
+        if headroom_gib >= 20.0:
+            ctx = 131072
+        elif headroom_gib >= 8.0:
+            ctx = 65536
+        else:
+            ctx = 32768
+
+        active_devs, _hip_vis = normalize_devices(hip_devices, chosen_devs) if hip_devices else ([], None)
+        base_cfg = LaunchConfig(
+            model_path=str(m.primary_path),
+            preset=preset_id_hint,  # type: ignore[arg-type]
+            selected_devices=chosen_devs,
+            split_mode=split_mode,  # type: ignore[arg-type]
+            context_size=ctx,
+            kv_quant="q8_0",
+            flash_attn=True,
+            n_parallel=1,
+            use_mtp=bool(m.mtp_draft_path),
+            mtp_adaptive=True,
+            mtp_draft_path=str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            use_mmproj=bool(m.mmproj_path),
+            mmproj_path=str(m.mmproj_path) if m.mmproj_path else "",
+            moe_heatmap_mode="on" if is_moe else "off",
+            moe_heatmap_dir=default_heatmap_dir if is_moe else "",
+            host=host,
+            port=port,
+        )
+        resolved = apply_preset(base_cfg, active_devs, m.info) if active_devs else base_cfg
+
+        gpu_tag = f"{len(chosen_devs)}卡" if len(chosen_devs) > 1 else "单卡"
+        name = f"{m.display_name} ({quant}) · {gpu_tag}" if quant else f"{m.display_name} · {gpu_tag}"
+        cfg_dict = normalize_preset_config({
+            "model_path": str(m.primary_path),
+            "preset": preset_id_hint,
+            "selected_devices": chosen_devs,
+            "split_mode": split_mode,
+            "tensor_split": "",
+            "moe_offload_mode": resolved.moe_offload_mode,
+            "lme_mode": resolved.lme_mode,
+            "lme_gib": int(resolved.lme_gib) if resolved.lme_gib else 16,
+            "moe_heatmap_mode": "on" if is_moe else "off",
+            "moe_heatmap_dir": default_heatmap_dir if is_moe else "",
+            "moe_expert_seed": "auto",
+            "n_cpu_moe": int(resolved.n_cpu_moe or 0),
+            "batch_size": resolved.batch_size,
+            "ubatch_size": resolved.ubatch_size,
+            "use_mtp": bool(m.mtp_draft_path),
+            "mtp_adaptive": True,
+            "mtp_draft_path": str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            "use_mmproj": bool(m.mmproj_path),
+            "mmproj_path": str(m.mmproj_path) if m.mmproj_path else "",
+            "auto_mtp": bool(m.mtp_draft_path),
+            "context_size": ctx,
+            "kv_quant": "q8_0",
+            "flash_attn": True,
+            "n_parallel": 1,
+            "host": host,
+            "port": port,
+        })
+        presets.append(
+            LauncherPreset(
+                id=f"auto-{uuid.uuid4().hex[:8]}",
+                name=name,
+                config=cfg_dict,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    return presets
+
+
+class PresetManager:
+    """Atomic JSON persistence & CRUD manager for launch presets."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._presets: list[LauncherPreset] = []
+
+    def load(self) -> list[LauncherPreset]:
+        try:
+            if not self.path.is_file():
+                self._presets = []
+                return []
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                items = raw.get("presets", [])
+            elif isinstance(raw, list):
+                items = raw
+            else:
+                items = []
+            loaded: list[LauncherPreset] = []
+            for item in items:
+                if isinstance(item, dict):
+                    loaded.append(LauncherPreset.from_dict(item))
+            self._presets = loaded
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            self._presets = []
+        return list(self._presets)
+
+    def save(self, presets: list[LauncherPreset] | None = None) -> Path:
+        if presets is not None:
+            self._presets = [p.normalized() for p in presets]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "version": 1,
+            "presets": [p.to_dict() for p in self._presets],
+        }
+        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".presets-", suffix=".tmp", dir=str(self.path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return self.path
+
+    def list_presets(self) -> list[LauncherPreset]:
+        return list(self._presets)
+
+    def get(self, preset_id: str) -> LauncherPreset | None:
+        for p in self._presets:
+            if p.id == preset_id:
+                return p
+        return None
+
+    def add(self, preset: LauncherPreset) -> LauncherPreset:
+        now = time.time()
+        preset.created_at = preset.created_at or now
+        preset.updated_at = now
+        preset.normalized()
+        self._presets.append(preset)
+        self.save()
+        return preset
+
+    def update(self, preset: LauncherPreset) -> LauncherPreset:
+        preset.updated_at = time.time()
+        preset.normalized()
+        for idx, existing in enumerate(self._presets):
+            if existing.id == preset.id:
+                preset.created_at = existing.created_at
+                self._presets[idx] = preset
+                self.save()
+                return preset
+        return self.add(preset)
+
+    def delete(self, preset_id: str) -> bool:
+        before = len(self._presets)
+        self._presets = [p for p in self._presets if p.id != preset_id]
+        if len(self._presets) != before:
+            self.save()
+            return True
+        return False
+
+
+__all__ = [
+    "LauncherPreset",
+    "PresetManager",
+    "default_preset_config",
+    "format_preset_summary",
+    "generate_recommended_presets",
+    "normalize_preset_config",
+    "preset_to_launch_config",
+]

@@ -85,11 +85,13 @@ def build_download_spec(
             "filename": cf.filename,
             "expected_bytes": cf.size_bytes,
         })
+    total_bytes = sum(int(f.get("expected_bytes") or 0) for f in files)
     return {
         "label": f"{edition.subdir_name} · {quant.quant}",
         "repo_id": edition.repo_id,
         "subdir_name": edition.subdir_name,
         "mirror_base": mirror_base,
+        "total_bytes": total_bytes,
         "files": files,
     }
 
@@ -272,24 +274,32 @@ class ModelLibraryView(QWidget):
         self.quant_table.setFixedHeight(148)
         cl.addWidget(self.quant_table)
 
-        # Attachments row
+        # Bundled mandatory attachments row (mmproj & MTP are always included)
         att_row = QHBoxLayout()
-        att_row.setSpacing(12)
-        self.chk_mtp = QCheckBox()
+        att_row.setSpacing(10)
+        self.lbl_mtp_bundle = QLabel()
+        self.lbl_mtp_bundle.setObjectName("accentLabel")
         self.combo_mtp = QComboBox()
-        self.combo_mtp.setMinimumWidth(150)
-        self.chk_mmproj = QCheckBox()
+        self.combo_mtp.setMinimumWidth(165)
+        self.combo_mtp.currentIndexChanged.connect(self._update_total_size_preview)
+        self.lbl_mmproj_bundle = QLabel()
+        self.lbl_mmproj_bundle.setObjectName("accentLabel")
         self.combo_mmproj = QComboBox()
-        self.combo_mmproj.setMinimumWidth(150)
+        self.combo_mmproj.setMinimumWidth(165)
+        self.combo_mmproj.currentIndexChanged.connect(self._update_total_size_preview)
         self.lbl_no_attach = QLabel()
         self.lbl_no_attach.setObjectName("mutedLabel")
-        att_row.addWidget(self.chk_mtp)
+        self.lbl_dl_total = QLabel()
+        self.lbl_dl_total.setProperty("pill", "info")
+        att_row.addWidget(self.lbl_mtp_bundle)
         att_row.addWidget(self.combo_mtp)
-        att_row.addWidget(self.chk_mmproj)
+        att_row.addWidget(self.lbl_mmproj_bundle)
         att_row.addWidget(self.combo_mmproj)
         att_row.addWidget(self.lbl_no_attach)
         att_row.addStretch(1)
+        att_row.addWidget(self.lbl_dl_total)
         cl.addLayout(att_row)
+        self.quant_table.itemSelectionChanged.connect(self._update_total_size_preview)
 
         # Mirror, Destination & Download Button row
         action_row = QHBoxLayout()
@@ -348,6 +358,7 @@ class ModelLibraryView(QWidget):
         self.combo_custom_quant = QComboBox()
         self.combo_custom_quant.setVisible(False)
         self.combo_custom_quant.setMinimumWidth(200)
+        self.combo_custom_quant.currentIndexChanged.connect(self._update_custom_total_size_preview)
         self.btn_custom_dl = QPushButton()
         self.btn_custom_dl.setProperty("variant", "primary")
         self.btn_custom_dl.setVisible(False)
@@ -359,21 +370,29 @@ class ModelLibraryView(QWidget):
 
         cu_att_row = QHBoxLayout()
         cu_att_row.setSpacing(10)
-        self.chk_custom_mtp = QCheckBox()
-        self.chk_custom_mtp.setVisible(False)
+        self.lbl_custom_mtp_bundle = QLabel()
+        self.lbl_custom_mtp_bundle.setObjectName("accentLabel")
+        self.lbl_custom_mtp_bundle.setVisible(False)
         self.combo_custom_mtp = QComboBox()
         self.combo_custom_mtp.setVisible(False)
-        self.combo_custom_mtp.setMinimumWidth(160)
-        self.chk_custom_mmproj = QCheckBox()
-        self.chk_custom_mmproj.setVisible(False)
+        self.combo_custom_mtp.setMinimumWidth(165)
+        self.combo_custom_mtp.currentIndexChanged.connect(self._update_custom_total_size_preview)
+        self.lbl_custom_mmproj_bundle = QLabel()
+        self.lbl_custom_mmproj_bundle.setObjectName("accentLabel")
+        self.lbl_custom_mmproj_bundle.setVisible(False)
         self.combo_custom_mmproj = QComboBox()
         self.combo_custom_mmproj.setVisible(False)
-        self.combo_custom_mmproj.setMinimumWidth(160)
-        cu_att_row.addWidget(self.chk_custom_mtp)
+        self.combo_custom_mmproj.setMinimumWidth(165)
+        self.combo_custom_mmproj.currentIndexChanged.connect(self._update_custom_total_size_preview)
+        self.lbl_custom_dl_total = QLabel()
+        self.lbl_custom_dl_total.setProperty("pill", "info")
+        self.lbl_custom_dl_total.setVisible(False)
+        cu_att_row.addWidget(self.lbl_custom_mtp_bundle)
         cu_att_row.addWidget(self.combo_custom_mtp)
-        cu_att_row.addWidget(self.chk_custom_mmproj)
+        cu_att_row.addWidget(self.lbl_custom_mmproj_bundle)
         cu_att_row.addWidget(self.combo_custom_mmproj)
         cu_att_row.addStretch(1)
+        cu_att_row.addWidget(self.lbl_custom_dl_total)
         cul.addLayout(cu_att_row)
         dl.addWidget(c_custom)
 
@@ -606,38 +625,56 @@ class ModelLibraryView(QWidget):
         if ed.quants:
             self.quant_table.selectRow(rec_row)
 
-        # Populate attachments
-        mtps = [a for a in ed.attachments if a.kind == "mtp"]
-        mms = [a for a in ed.attachments if a.kind == "mmproj"]
+        # Populate mandatory bundled attachments (mmproj & MTP are always included)
+        mtps = ed.mtp_attachments()
+        mms = ed.mmproj_attachments()
 
-        self.chk_mtp.setVisible(bool(mtps))
-        self.combo_mtp.setVisible(len(mtps) > 1)
+        self.combo_mtp.blockSignals(True)
         self.combo_mtp.clear()
-        for a in mtps:
+        default_mtp = ed.default_mtp()
+        mtp_def_idx = 0
+        for idx, a in enumerate(mtps):
             self.combo_mtp.addItem(a.label, a)
+            if default_mtp is not None and a.file.filename == default_mtp.file.filename:
+                mtp_def_idx = idx
         if mtps:
-            self.chk_mtp.setChecked(True)
-            self.chk_mtp.setText(
-                t("models.dl.attach.mtp") if len(mtps) > 1 else f"{t('models.dl.attach.mtp')} ({mtps[0].label})"
-            )
-        else:
-            self.chk_mtp.setChecked(False)
+            self.combo_mtp.setCurrentIndex(mtp_def_idx)
+        self.combo_mtp.blockSignals(False)
 
-        self.chk_mmproj.setVisible(bool(mms))
-        self.combo_mmproj.setVisible(len(mms) > 1)
+        self.lbl_mtp_bundle.setVisible(bool(mtps))
+        self.combo_mtp.setVisible(len(mtps) > 1)
+        if len(mtps) == 1:
+            self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_required", label=mtps[0].label))
+        elif len(mtps) > 1:
+            self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
+
+        self.combo_mmproj.blockSignals(True)
         self.combo_mmproj.clear()
         for a in mms:
             self.combo_mmproj.addItem(a.label, a)
         if mms:
-            self.chk_mmproj.setChecked(True)
-            self.chk_mmproj.setText(
-                t("models.dl.attach.mmproj") if len(mms) > 1 else f"{t('models.dl.attach.mmproj')} ({mms[0].label})"
-            )
-        else:
-            self.chk_mmproj.setChecked(False)
+            self.combo_mmproj.setCurrentIndex(0)
+        self.combo_mmproj.blockSignals(False)
+
+        self.lbl_mmproj_bundle.setVisible(bool(mms))
+        self.combo_mmproj.setVisible(len(mms) > 1)
+        if len(mms) == 1:
+            self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
+        elif len(mms) > 1:
+            self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_pick"))
 
         self.lbl_no_attach.setVisible(not mtps and not mms)
+        self._update_total_size_preview()
         self._update_dest_preview()
+
+    def _update_total_size_preview(self) -> None:
+        q = self._selected_quant()
+        if q is None:
+            self.lbl_dl_total.setVisible(False)
+            return
+        total = int(q.total_bytes) + sum(int(a.file.size_bytes) for a in self._selected_attachments())
+        self.lbl_dl_total.setVisible(True)
+        self.lbl_dl_total.setText(self._i18n.tr("models.dl.total_size", size=_fmt_gib(total)))
 
     def _update_dest_preview(self) -> None:
         ed = self._current_edition
@@ -662,16 +699,15 @@ class ModelLibraryView(QWidget):
         return ed.default_quant()
 
     def _selected_attachments(self) -> list[AttachmentItem]:
-        out: list[AttachmentItem] = []
-        if not self.chk_mtp.isHidden() and self.chk_mtp.isChecked() and self.combo_mtp.count() > 0:
-            data = self.combo_mtp.currentData() if self.combo_mtp.count() > 1 else self.combo_mtp.itemData(0)
-            if isinstance(data, AttachmentItem):
-                out.append(data)
-        if not self.chk_mmproj.isHidden() and self.chk_mmproj.isChecked() and self.combo_mmproj.count() > 0:
-            data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 1 else self.combo_mmproj.itemData(0)
-            if isinstance(data, AttachmentItem):
-                out.append(data)
-        return out
+        ed = self._current_edition
+        if ed is None:
+            return []
+        mtp_data = self.combo_mtp.currentData() if self.combo_mtp.count() > 0 else None
+        mm_data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
+        return ed.bundled_attachments(
+            mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
+        )
 
     def _emit_catalog_download(self) -> None:
         ed = self._current_edition
@@ -741,14 +777,23 @@ class ModelLibraryView(QWidget):
         task.start()
 
     def _clear_custom_attachments(self) -> None:
-        self.chk_custom_mtp.setChecked(False)
-        self.chk_custom_mtp.setVisible(False)
+        self.lbl_custom_mtp_bundle.setVisible(False)
         self.combo_custom_mtp.clear()
         self.combo_custom_mtp.setVisible(False)
-        self.chk_custom_mmproj.setChecked(False)
-        self.chk_custom_mmproj.setVisible(False)
+        self.lbl_custom_mmproj_bundle.setVisible(False)
         self.combo_custom_mmproj.clear()
         self.combo_custom_mmproj.setVisible(False)
+        self.lbl_custom_dl_total.setVisible(False)
+
+    def _update_custom_total_size_preview(self) -> None:
+        ed = self._custom_edition
+        q = self.combo_custom_quant.currentData()
+        if ed is None or not isinstance(q, QuantVariant):
+            self.lbl_custom_dl_total.setVisible(False)
+            return
+        total = int(q.total_bytes) + sum(int(a.file.size_bytes) for a in self._selected_custom_attachments())
+        self.lbl_custom_dl_total.setVisible(True)
+        self.lbl_custom_dl_total.setText(self._i18n.tr("models.dl.total_size", size=_fmt_gib(total)))
 
     def _populate_custom_attachments(
         self,
@@ -757,65 +802,68 @@ class ModelLibraryView(QWidget):
         preserve_state: bool = False,
     ) -> None:
         t = self._i18n.tr
-        prev_mtp_chk = self.chk_custom_mtp.isChecked()
         prev_mtp_item = self.combo_custom_mtp.currentData()
         prev_mtp_file = prev_mtp_item.file.filename if isinstance(prev_mtp_item, AttachmentItem) else ""
-        prev_mm_chk = self.chk_custom_mmproj.isChecked()
         prev_mm_item = self.combo_custom_mmproj.currentData()
         prev_mm_file = prev_mm_item.file.filename if isinstance(prev_mm_item, AttachmentItem) else ""
 
-        mtps = [a for a in ed.attachments if a.kind == "mtp"]
-        mms = [a for a in ed.attachments if a.kind == "mmproj"]
+        mtps = ed.mtp_attachments()
+        mms = ed.mmproj_attachments()
 
-        self.chk_custom_mtp.setVisible(bool(mtps))
-        self.combo_custom_mtp.setVisible(len(mtps) > 1)
         self.combo_custom_mtp.clear()
-        for a in mtps:
+        default_mtp = ed.default_mtp()
+        mtp_def_idx = 0
+        for idx, a in enumerate(mtps):
             self.combo_custom_mtp.addItem(a.label, a)
+            if default_mtp is not None and a.file.filename == default_mtp.file.filename:
+                mtp_def_idx = idx
         if mtps:
-            self.chk_custom_mtp.setText(
-                t("models.dl.attach.mtp") if len(mtps) > 1 else f"{t('models.dl.attach.mtp')} ({mtps[0].label})"
-            )
-            self.chk_custom_mtp.setChecked(prev_mtp_chk if preserve_state else True)
+            self.combo_custom_mtp.setCurrentIndex(mtp_def_idx)
             if preserve_state and prev_mtp_file:
                 for i in range(self.combo_custom_mtp.count()):
                     it = self.combo_custom_mtp.itemData(i)
                     if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
                         self.combo_custom_mtp.setCurrentIndex(i)
                         break
-        else:
-            self.chk_custom_mtp.setChecked(False)
 
-        self.chk_custom_mmproj.setVisible(bool(mms))
-        self.combo_custom_mmproj.setVisible(len(mms) > 1)
+        self.lbl_custom_mtp_bundle.setVisible(bool(mtps))
+        self.combo_custom_mtp.setVisible(len(mtps) > 1)
+        if len(mtps) == 1:
+            self.lbl_custom_mtp_bundle.setText(t("models.dl.attach.mtp_required", label=mtps[0].label))
+        elif len(mtps) > 1:
+            self.lbl_custom_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
+
         self.combo_custom_mmproj.clear()
         for a in mms:
             self.combo_custom_mmproj.addItem(a.label, a)
         if mms:
-            self.chk_custom_mmproj.setText(
-                t("models.dl.attach.mmproj") if len(mms) > 1 else f"{t('models.dl.attach.mmproj')} ({mms[0].label})"
-            )
-            self.chk_custom_mmproj.setChecked(prev_mm_chk if preserve_state else True)
+            self.combo_custom_mmproj.setCurrentIndex(0)
             if preserve_state and prev_mm_file:
                 for i in range(self.combo_custom_mmproj.count()):
                     it = self.combo_custom_mmproj.itemData(i)
                     if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
                         self.combo_custom_mmproj.setCurrentIndex(i)
                         break
-        else:
-            self.chk_custom_mmproj.setChecked(False)
+
+        self.lbl_custom_mmproj_bundle.setVisible(bool(mms))
+        self.combo_custom_mmproj.setVisible(len(mms) > 1)
+        if len(mms) == 1:
+            self.lbl_custom_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
+        elif len(mms) > 1:
+            self.lbl_custom_mmproj_bundle.setText(t("models.dl.attach.mmproj_pick"))
+
+        self._update_custom_total_size_preview()
 
     def _selected_custom_attachments(self) -> list[AttachmentItem]:
-        out: list[AttachmentItem] = []
-        if not self.chk_custom_mtp.isHidden() and self.chk_custom_mtp.isChecked() and self.combo_custom_mtp.count() > 0:
-            data = self.combo_custom_mtp.currentData() if self.combo_custom_mtp.count() > 1 else self.combo_custom_mtp.itemData(0)
-            if isinstance(data, AttachmentItem):
-                out.append(data)
-        if not self.chk_custom_mmproj.isHidden() and self.chk_custom_mmproj.isChecked() and self.combo_custom_mmproj.count() > 0:
-            data = self.combo_custom_mmproj.currentData() if self.combo_custom_mmproj.count() > 1 else self.combo_custom_mmproj.itemData(0)
-            if isinstance(data, AttachmentItem):
-                out.append(data)
-        return out
+        ed = self._custom_edition
+        if ed is None:
+            return []
+        mtp_data = self.combo_custom_mtp.currentData() if self.combo_custom_mtp.count() > 0 else None
+        mm_data = self.combo_custom_mmproj.currentData() if self.combo_custom_mmproj.count() > 0 else None
+        return ed.bundled_attachments(
+            mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
+        )
 
     def _emit_custom_download(self) -> None:
         ed = self._custom_edition
@@ -1083,10 +1131,8 @@ class ModelLibraryView(QWidget):
             cur_ed_id = self._current_edition.id if self._current_edition else ""
             prev_q = self._selected_quant()
             prev_quant_name = prev_q.quant if prev_q is not None else ""
-            prev_mtp_chk = self.chk_mtp.isChecked()
             prev_mtp_it = self.combo_mtp.currentData()
             prev_mtp_file = prev_mtp_it.file.filename if isinstance(prev_mtp_it, AttachmentItem) else ""
-            prev_mm_chk = self.chk_mmproj.isChecked()
             prev_mm_it = self.combo_mmproj.currentData()
             prev_mm_file = prev_mm_it.file.filename if isinstance(prev_mm_it, AttachmentItem) else ""
 
@@ -1105,29 +1151,26 @@ class ModelLibraryView(QWidget):
             self.combo_variant.blockSignals(False)
 
             self._on_variant_changed()
-            # Restore selected quant row & attachment toggles (P2-6)
+            # Restore selected quant row & attachment selections
             ed_now = self._current_edition
             if ed_now is not None and prev_quant_name:
                 for row_idx, q in enumerate(ed_now.quants):
                     if q.quant == prev_quant_name:
                         self.quant_table.selectRow(row_idx)
                         break
-            if self.combo_mtp.count() > 0:
-                self.chk_mtp.setChecked(prev_mtp_chk)
-                if prev_mtp_file:
-                    for i in range(self.combo_mtp.count()):
-                        it = self.combo_mtp.itemData(i)
-                        if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
-                            self.combo_mtp.setCurrentIndex(i)
-                            break
-            if self.combo_mmproj.count() > 0:
-                self.chk_mmproj.setChecked(prev_mm_chk)
-                if prev_mm_file:
-                    for i in range(self.combo_mmproj.count()):
-                        it = self.combo_mmproj.itemData(i)
-                        if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
-                            self.combo_mmproj.setCurrentIndex(i)
-                            break
+            if self.combo_mtp.count() > 0 and prev_mtp_file:
+                for i in range(self.combo_mtp.count()):
+                    it = self.combo_mtp.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
+                        self.combo_mtp.setCurrentIndex(i)
+                        break
+            if self.combo_mmproj.count() > 0 and prev_mm_file:
+                for i in range(self.combo_mmproj.count()):
+                    it = self.combo_mmproj.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
+                        self.combo_mmproj.setCurrentIndex(i)
+                        break
+            self._update_total_size_preview()
         if self._custom_edition is not None:
             self._populate_custom_attachments(self._custom_edition, preserve_state=True)
         for jid, st in self._jobs.items():

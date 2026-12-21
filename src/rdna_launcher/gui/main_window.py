@@ -33,10 +33,12 @@ from ..builder.patches import (
 from ..builder.snapshots import BuildSnapshotManager
 from ..builder.toolchain import build_clean_cmake_env, detect_toolchain
 from ..core.diagnose import diagnose_logs
+from ..core.presets import LauncherPreset, PresetManager
 from ..core.procman import LlamaServerManager
 from ..core.settings import LauncherSettings, load_settings, save_settings
 from ..derive.types import DerivedPlan
 from ..hardware.devices import discover_hip_devices
+from ..hardware.gpu_detect import ArchRecommendation, detect_amd_gpus, recommend_build_targets
 from ..hardware.hw_info import collect_host_info
 from ..hardware.rocm_runtime import validate_bin_dir
 from ..hardware.sensors import TelemetrySnapshot
@@ -102,6 +104,7 @@ class MainWindow(QMainWindow):
         self._save_run_timer.timeout.connect(self._persist_run_config_now)
 
         self.i18n = I18n(self.settings.language, self)
+        self.preset_mgr = PresetManager(self.paths.presets_file)
         self.snapshots_mgr = BuildSnapshotManager(self.paths, self.settings)
         self.server_mgr = LlamaServerManager()
         self.build_runner = RdnaBuildRunner()
@@ -132,6 +135,7 @@ class MainWindow(QMainWindow):
         self._sync_snapshots_ui()
         self.view_models.set_roots(self.settings.model_roots)
         self.view_settings.load_settings(self.settings)
+        self.view_run.set_presets(self.preset_mgr.load())
         if isinstance(self.settings.last_run_config, dict):
             self.view_run.apply_run_config(self.settings.last_run_config.get("run"))
 
@@ -314,8 +318,10 @@ class MainWindow(QMainWindow):
         self.build_bridge.progress.connect(self.view_builder.set_build_progress)
         self.download_bridge.job_updated.connect(self._on_download_job_updated)
 
-        self.view_run.start_requested.connect(self.start_server)
+        self.view_run.start_requested.connect(self._on_view_start_requested)
         self.view_run.stop_requested.connect(self.stop_server)
+        self.view_run.switch_requested.connect(self.switch_server_preset)
+        self.view_run.presets_changed.connect(self._on_presets_changed)
         self.view_run.refresh_devices_requested.connect(self.refresh_hip_devices)
         self.view_run.diagnose_requested.connect(self._diagnose_text_and_jump)
         self.view_run.copy_api_requested.connect(self.copy_api_url)
@@ -331,6 +337,7 @@ class MainWindow(QMainWindow):
         self.view_models.mirror_changed.connect(self._on_download_mirror_changed)
 
         self.view_builder.recheck_toolchain_requested.connect(self.refresh_toolchain)
+        self.view_builder.redetect_gpu_requested.connect(self.detect_gpu_targets_async)
         self.view_builder.sync_repos_requested.connect(self.sync_upstream_repos)
         self.view_builder.start_build_requested.connect(self.start_self_build)
         self.view_builder.cancel_build_requested.connect(self.build_runner.cancel)
@@ -363,6 +370,7 @@ class MainWindow(QMainWindow):
 
     def _initial_async_load(self) -> None:
         self.refresh_host_info()
+        self.detect_gpu_targets_async()
         self.refresh_toolchain()
         self.rescan_models()
         self._refresh_manifest_and_patches()
@@ -391,6 +399,7 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.setStyleSheet(get_stylesheet(norm))
         self.setStyleSheet(get_stylesheet(norm))
+        self.view_run.set_dark_theme(norm != "light")
         apply_win11_titlebar_theme(self, dark=(norm != "light"))
         self.btn_theme.setText(
             self.i18n.tr("top.theme_to_light" if norm == "dark" else "top.theme_to_dark")
@@ -559,11 +568,38 @@ class MainWindow(QMainWindow):
             on_ok=self.view_run.set_devices,
         )
 
+    def detect_gpu_targets_async(self) -> None:
+        def _on_rec(rec: object) -> None:
+            if isinstance(rec, ArchRecommendation):
+                self.view_builder.apply_gpu_recommendation(rec, preselect=True)
+                self.view_run.set_detected_gpus(rec.detected_gpus)
+
+        self._run_async(
+            lambda: recommend_build_targets(detect_amd_gpus()),
+            on_ok=_on_rec,
+        )
+
+    def _on_presets_changed(self, presets: object) -> None:
+        if isinstance(presets, list):
+            try:
+                self.preset_mgr.save([p for p in presets if isinstance(p, LauncherPreset)])
+            except OSError:
+                pass
+
     def rescan_models(self) -> None:
         roots = dedupe_model_roots([self.paths.models_dir, *self.settings.model_roots])
+
+        def _done(entries: object) -> None:
+            if not isinstance(entries, list):
+                return
+            self.view_models.set_models(entries)
+            self.view_run.set_models(entries)
+            if not self.view_run.presets and any(m.complete for m in entries):
+                self.view_run.auto_generate_presets(emit_signal=True)
+
         self._run_async(
             lambda: self.scanner.scan(roots),
-            on_ok=lambda entries: (self.view_models.set_models(entries), self.view_run.set_models(entries)),
+            on_ok=_done,
         )
 
     def _on_download_mirror_changed(self, mirror: str) -> None:
@@ -628,29 +664,54 @@ class MainWindow(QMainWindow):
         self.view_run.select_model_by_path(primary_path)
         self.set_page(0)
 
-    def _tray_start_server(self) -> None:
-        if self.view_run.current_plan is not None:
-            self.start_server(self.view_run.current_plan)
+    def _on_view_start_requested(self, plan: DerivedPlan) -> None:
+        pid = self.view_run.consume_pending_start_preset_id()
+        self.start_server(plan, preset_id=pid or None)
 
-    def start_server(self, plan: DerivedPlan) -> None:
+    def _tray_start_server(self) -> None:
+        pid = (
+            self.view_run.active_preset_id
+            or self.view_run.selected_preset_id
+            or (self.view_run.presets[0].id if self.view_run.presets else "")
+        )
+        plan = self.view_run.current_plan
+        if plan is not None:
+            self.start_server(plan, preset_id=pid or None)
+
+    def start_server(self, plan: DerivedPlan, *, preset_id: str | None = None) -> bool:
         self._persist_run_config_now()
         active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
         if active is None:
             QMessageBox.warning(self, self.i18n.tr("app.title"), self.i18n.tr("run.action.no_build"))
             self.set_page(2)
-            return
+            return False
         exe = Path(active.bin_dir) / "llama-server.exe"
         if not exe.is_file():
             QMessageBox.warning(self, self.i18n.tr("app.title"), f"Missing executable: {exe}")
-            return
+            return False
         argv = [str(exe)] + list(plan.argv[1:])
         try:
             self.server_mgr.start(argv, env=plan.env, cwd=active.bin_dir)
         except Exception as exc:
             QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
+            return False
+        if preset_id:
+            self.view_run.set_active_preset_id(preset_id)
+        return True
 
     def stop_server(self) -> None:
         self._run_async(lambda: self.server_mgr.stop(timeout=8.0))
+
+    def switch_server_preset(self, target_preset_id: str, plan: DerivedPlan) -> None:
+        """Stop the currently running preset cleanly, then start the target preset."""
+        def _stop() -> None:
+            self.server_mgr.stop(timeout=8.0)
+
+        def _after_stop(_res: object = None) -> None:
+            if not self.start_server(plan, preset_id=target_preset_id):
+                self.view_run.set_active_preset_id("")
+
+        self._run_async(_stop, on_ok=_after_stop)
 
     def copy_api_url(self, url: str) -> None:
         QApplication.clipboard().setText(url)

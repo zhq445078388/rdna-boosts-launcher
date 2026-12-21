@@ -365,14 +365,23 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
         or arch.lower() == "clip"
         or "vision.block_count" in " ".join(kv.keys())
     )
-    is_mtp_draft = (
-        low_name.startswith("mtp-")
-        or low_name.startswith("mtp_")
-        or "-mtp-" in low_name
+    is_draft_type = str(kv.get("general.type") or "").lower() == "draft"
+    is_full_model_like = (
+        file_size > 8 * 1024 ** 3
+        or tensor_count > 128
+        or (block_count is not None and block_count > 4 and tensor_count == 0)
+    )
+    has_mtp_prefix = low_name.startswith("mtp-") or low_name.startswith("mtp_")
+    has_mtp_infix_or_suffix = (
+        "-mtp-" in low_name
         or "_mtp_" in low_name
         or low_name.endswith("-mtp.gguf")
         or low_name.endswith("_mtp.gguf")
-        or str(kv.get("general.type") or "").lower() == "draft"
+    )
+    is_mtp_draft = (
+        is_draft_type
+        or (has_mtp_prefix and file_size <= 8 * 1024 ** 3 and tensor_count <= 128)
+        or (has_mtp_infix_or_suffix and not is_full_model_like)
     )
 
     shard_index = _int_or_none(kv.get("split.no"))

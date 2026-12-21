@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ..builder.compiler import SUPPORTED_GPU_ARCHS
 from ..builder.toolchain import detect_toolchain
+from ..hardware.gpu_detect import ArchRecommendation, detect_amd_gpus, recommend_build_targets
 from ..hardware.rocm_runtime import validate_bin_dir
 from ..models.catalog import (
     DEFAULT_HF_MIRROR,
@@ -92,14 +93,16 @@ class FirstRunWizard(QDialog):
         self._val_seq = 0
         self._bg_tasks: list[GenericAsyncTask] = []
         self._tc_summary_state: tuple[str, int, int, int] = ("checking", 0, 0, 0)
+        self._gpu_recommendation: ArchRecommendation | None = None
+        self._extra_detected_arches: list[str] = []
         self._val_timer = QTimer(self)
         self._val_timer.setSingleShot(True)
         self._val_timer.setInterval(250)
         self._val_timer.timeout.connect(self._run_bin_validation_async)
 
         self.setWindowIcon(create_app_icon("idle"))
-        self.resize(820, 620)
-        self.setMinimumSize(760, 560)
+        self.resize(840, 660)
+        self.setMinimumSize(780, 600)
         self.setModal(True)
 
         self._build_ui()
@@ -112,6 +115,7 @@ class FirstRunWizard(QDialog):
 
         if self._probe_toolchain:
             QTimer.singleShot(80, self._run_toolchain_probe_async)
+            QTimer.singleShot(100, self._run_gpu_detect_async)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -186,6 +190,27 @@ class FirstRunWizard(QDialog):
         self.lbl_tc_status.setObjectName("mutedLabel")
         self.lbl_tc_status.setWordWrap(True)
         sbl.addWidget(self.lbl_tc_status)
+
+        self.card_gpu_detect = QFrame()
+        self.card_gpu_detect.setProperty("subcard", "true")
+        gdl = QVBoxLayout(self.card_gpu_detect)
+        gdl.setContentsMargins(10, 8, 10, 8)
+        gdl.setSpacing(4)
+        gd_hdr = QHBoxLayout()
+        gd_hdr.setSpacing(8)
+        self.lbl_gpu_detect_title = QLabel()
+        self.lbl_gpu_detect_title.setObjectName("accentLabel")
+        self.badge_gpu_detect = QLabel()
+        self.badge_gpu_detect.setProperty("pill", "info")
+        gd_hdr.addWidget(self.lbl_gpu_detect_title)
+        gd_hdr.addWidget(self.badge_gpu_detect)
+        gd_hdr.addStretch(1)
+        gdl.addLayout(gd_hdr)
+        self.lbl_gpu_detect_reason = QLabel()
+        self.lbl_gpu_detect_reason.setObjectName("mutedLabel")
+        self.lbl_gpu_detect_reason.setWordWrap(True)
+        gdl.addWidget(self.lbl_gpu_detect_reason)
+        sbl.addWidget(self.card_gpu_detect)
 
         arch_row = QHBoxLayout()
         arch_row.setSpacing(10)
@@ -296,6 +321,7 @@ class FirstRunWizard(QDialog):
         self.combo_variant.currentIndexChanged.connect(self._on_variant_changed)
         self.lbl_dl_quant = QLabel()
         self.combo_quant = QComboBox()
+        self.combo_quant.currentIndexChanged.connect(self._update_total_size_preview)
         self.lbl_dl_mirror = QLabel()
         self.combo_mirror = QComboBox()
         self.combo_mirror.addItem("hf-mirror.com", HF_MIRROR_CN)
@@ -311,16 +337,34 @@ class FirstRunWizard(QDialog):
         dpl.addLayout(r_q)
 
         r_att = QHBoxLayout()
-        r_att.setSpacing(12)
-        self.chk_mtp = QCheckBox()
-        self.chk_mmproj = QCheckBox()
+        r_att.setSpacing(10)
+        self.lbl_mtp_bundle = QLabel()
+        self.lbl_mtp_bundle.setObjectName("accentLabel")
+        self.combo_mtp = QComboBox()
+        self.combo_mtp.setMinimumWidth(155)
+        self.combo_mtp.currentIndexChanged.connect(self._update_total_size_preview)
+        self.lbl_mmproj_bundle = QLabel()
+        self.lbl_mmproj_bundle.setObjectName("accentLabel")
+        self.combo_mmproj = QComboBox()
+        self.combo_mmproj.setMinimumWidth(155)
+        self.combo_mmproj.currentIndexChanged.connect(self._update_total_size_preview)
+        r_att.addWidget(self.lbl_mtp_bundle)
+        r_att.addWidget(self.combo_mtp)
+        r_att.addWidget(self.lbl_mmproj_bundle)
+        r_att.addWidget(self.combo_mmproj)
+        r_att.addStretch(1)
+        dpl.addLayout(r_att)
+
+        r_tot = QHBoxLayout()
+        r_tot.setSpacing(10)
+        self.lbl_dl_total = QLabel()
+        self.lbl_dl_total.setProperty("pill", "info")
         self.chk_start_now = QCheckBox()
         self.chk_start_now.setChecked(True)
-        r_att.addWidget(self.chk_mtp)
-        r_att.addWidget(self.chk_mmproj)
-        r_att.addStretch(1)
-        r_att.addWidget(self.chk_start_now)
-        dpl.addLayout(r_att)
+        r_tot.addWidget(self.lbl_dl_total)
+        r_tot.addStretch(1)
+        r_tot.addWidget(self.chk_start_now)
+        dpl.addLayout(r_tot)
 
         dll.addWidget(self.dl_panel)
         l2.addWidget(self.box_dl)
@@ -479,12 +523,111 @@ class FirstRunWizard(QDialog):
             self.combo_quant.addItem(f"{q.quant} ({_fmt_gib(q.total_bytes)})", q)
         self.combo_quant.setCurrentIndex(rec_idx)
 
-        has_mtp = any(a.kind == "mtp" for a in ed.attachments)
-        has_mm = any(a.kind == "mmproj" for a in ed.attachments)
-        self.chk_mtp.setVisible(has_mtp)
-        self.chk_mtp.setChecked(has_mtp)
-        self.chk_mmproj.setVisible(has_mm)
-        self.chk_mmproj.setChecked(has_mm)
+        t = self._i18n.tr
+        mtps = ed.mtp_attachments()
+        mms = ed.mmproj_attachments()
+
+        self.combo_mtp.blockSignals(True)
+        self.combo_mtp.clear()
+        default_mtp = ed.default_mtp()
+        mtp_def_idx = 0
+        for idx, a in enumerate(mtps):
+            self.combo_mtp.addItem(a.label, a)
+            if default_mtp is not None and a.file.filename == default_mtp.file.filename:
+                mtp_def_idx = idx
+        if mtps:
+            self.combo_mtp.setCurrentIndex(mtp_def_idx)
+        self.combo_mtp.blockSignals(False)
+
+        self.lbl_mtp_bundle.setVisible(bool(mtps))
+        self.combo_mtp.setVisible(len(mtps) > 1)
+
+        self.combo_mmproj.blockSignals(True)
+        self.combo_mmproj.clear()
+        for a in mms:
+            self.combo_mmproj.addItem(a.label, a)
+        if mms:
+            self.combo_mmproj.setCurrentIndex(0)
+        self.combo_mmproj.blockSignals(False)
+
+        self.lbl_mmproj_bundle.setVisible(bool(mms))
+        self.combo_mmproj.setVisible(len(mms) > 1)
+
+        self._refresh_attachment_labels()
+        self._update_total_size_preview()
+
+    def _refresh_attachment_labels(self) -> None:
+        ed = self._current_edition
+        if ed is None:
+            self.lbl_mtp_bundle.setVisible(False)
+            self.lbl_mmproj_bundle.setVisible(False)
+            return
+        t = self._i18n.tr
+        mtps = ed.mtp_attachments()
+        mms = ed.mmproj_attachments()
+        self.lbl_mtp_bundle.setVisible(bool(mtps))
+        if len(mtps) == 1:
+            self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_required", label=mtps[0].label))
+        elif len(mtps) > 1:
+            self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
+        self.lbl_mmproj_bundle.setVisible(bool(mms))
+        if len(mms) == 1:
+            self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
+        elif len(mms) > 1:
+            self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_pick"))
+
+    def _selected_attachments(self) -> list[AttachmentItem]:
+        ed = self._current_edition
+        if ed is None:
+            return []
+        mtp_data = self.combo_mtp.currentData() if self.combo_mtp.count() > 0 else None
+        mm_data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
+        return ed.bundled_attachments(
+            mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
+        )
+
+    def _update_total_size_preview(self) -> None:
+        q = self.combo_quant.currentData()
+        if not isinstance(q, QuantVariant):
+            self.lbl_dl_total.setVisible(False)
+            return
+        total = int(q.total_bytes) + sum(int(a.file.size_bytes) for a in self._selected_attachments())
+        self.lbl_dl_total.setVisible(True)
+        self.lbl_dl_total.setText(self._i18n.tr("models.dl.total_size", size=_fmt_gib(total)))
+
+    def apply_gpu_recommendation(self, rec: ArchRecommendation, *, preselect: bool = True) -> None:
+        self._gpu_recommendation = rec
+        if preselect and rec.recommended_arches:
+            wanted = set(rec.recommended_arches)
+            for arch, chk in self.arch_checks.items():
+                chk.setChecked(arch in wanted)
+            # Preserve any detected arch outside SUPPORTED_GPU_ARCHS (e.g. gfx1150)
+            self._extra_detected_arches = [a for a in rec.recommended_arches if a not in self.arch_checks]
+            self.selected_gpu_archs = list(rec.recommended_arches)
+        self._render_gpu_recommendation()
+
+    def _render_gpu_recommendation(self) -> None:
+        t = self._i18n.tr
+        rec = self._gpu_recommendation
+        if rec is None:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
+            self.badge_gpu_detect.setProperty("pill", "info")
+            self.lbl_gpu_detect_reason.setText(t("gpu.detect.checking"))
+            _repolish(self.badge_gpu_detect)
+            return
+        arches_txt = ", ".join(rec.recommended_arches)
+        if not rec.detected_gpus or (rec.unmapped_gpus and len(rec.unmapped_gpus) == len(rec.detected_gpus)):
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_none"))
+            self.badge_gpu_detect.setProperty("pill", "warn")
+        elif rec.is_mixed_arch:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_mixed", arches=arches_txt))
+            self.badge_gpu_detect.setProperty("pill", "accent")
+        else:
+            self.badge_gpu_detect.setText(t("gpu.detect.badge_single", arches=arches_txt))
+            self.badge_gpu_detect.setProperty("pill", "ok")
+        _repolish(self.badge_gpu_detect)
+        self.lbl_gpu_detect_reason.setText(rec.reason_zh if self._i18n.language == "zh" else rec.reason_en)
 
     def _apply_tc_summary(self) -> None:
         t = self._i18n.tr
@@ -513,6 +656,8 @@ class FirstRunWizard(QDialog):
         self.s1_title.setText(t("wizard.step1.title"))
         self.s1_desc.setText(t("wizard.step1.desc"))
         self.radio_self_build.setText(t("wizard.step1.radio_build"))
+        self.lbl_gpu_detect_title.setText(t("gpu.detect.title"))
+        self._render_gpu_recommendation()
         self.lbl_s1_arch.setText(t("wizard.step1.arch_label"))
         self.lbl_build_hint.setText(t("wizard.step1.build_hint"))
         self.radio_import.setText(t("wizard.step1.radio_import"))
@@ -529,8 +674,8 @@ class FirstRunWizard(QDialog):
         self.lbl_dl_variant.setText(t("models.dl.variant"))
         self.lbl_dl_quant.setText(t("models.dl.quant_label"))
         self.lbl_dl_mirror.setText(t("models.dl.mirror"))
-        self.chk_mtp.setText(t("models.dl.attach.mtp"))
-        self.chk_mmproj.setText(t("models.dl.attach.mmproj"))
+        self._refresh_attachment_labels()
+        self._update_total_size_preview()
         self.chk_start_now.setText(t("wizard.step2.start_after_finish"))
         self.radio_external.setText(t("wizard.step2.radio_external"))
         self.btn_add_root.setText(t("models.add_root"))
@@ -582,6 +727,23 @@ class FirstRunWizard(QDialog):
         self.box_ext.setProperty("subcard", "false" if not is_dl else "true")
         _repolish(self.box_dl)
         _repolish(self.box_ext)
+
+    def _run_gpu_detect_async(self) -> None:
+        task = GenericAsyncTask(lambda: recommend_build_targets(detect_amd_gpus()), parent=self)
+        self._bg_tasks.append(task)
+
+        def _done(rec: object) -> None:
+            if isinstance(rec, ArchRecommendation):
+                self.apply_gpu_recommendation(rec, preselect=True)
+
+        def _cleanup() -> None:
+            if task in self._bg_tasks:
+                self._bg_tasks.remove(task)
+
+        task.succeeded.connect(_done)
+        task.finished.connect(_cleanup)
+        task.finished.connect(task.deleteLater)
+        task.start()
 
     def _run_toolchain_probe_async(self) -> None:
         task = GenericAsyncTask(detect_toolchain, parent=self)
@@ -700,15 +862,7 @@ class FirstRunWizard(QDialog):
         q = self.combo_quant.currentData()
         if ed is None or not isinstance(q, QuantVariant):
             return None
-        chosen_att: list[AttachmentItem] = []
-        if not self.chk_mtp.isHidden() and self.chk_mtp.isChecked():
-            mtp_item = next((a for a in ed.attachments if a.kind == "mtp"), None)
-            if mtp_item is not None:
-                chosen_att.append(mtp_item)
-        if not self.chk_mmproj.isHidden() and self.chk_mmproj.isChecked():
-            mm_item = next((a for a in ed.attachments if a.kind == "mmproj"), None)
-            if mm_item is not None:
-                chosen_att.append(mm_item)
+        chosen_att = self._selected_attachments()
         mirror = str(self.combo_mirror.currentData() or DEFAULT_HF_MIRROR)
         return build_download_spec(ed, q, chosen_att, mirror)
 
@@ -724,6 +878,9 @@ class FirstRunWizard(QDialog):
             return
         self.selected_engine_mode = "self_build" if self.radio_self_build.isChecked() else "import"
         archs = [a for a, chk in self.arch_checks.items() if chk.isChecked()]
+        for extra in self._extra_detected_arches:
+            if extra not in archs:
+                archs.append(extra)
         self.selected_gpu_archs = archs or ["gfx1201"]
         self.selected_bin_dir = "" if self.selected_engine_mode == "self_build" else self.bin_edit.text().strip()
         self.selected_model_mode = "download" if self.radio_download.isChecked() else "external"

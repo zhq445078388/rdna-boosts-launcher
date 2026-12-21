@@ -24,6 +24,10 @@ class LauncherPaths:
         return self.config_dir / "settings.json"
 
     @property
+    def presets_file(self) -> Path:
+        return self.config_dir / "presets.json"
+
+    @property
     def runtime_dir(self) -> Path:
         return self.data_dir / "runtime"
 

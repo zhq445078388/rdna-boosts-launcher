@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -31,7 +32,7 @@ from ..hardware.rocm_runtime import (
 )
 from .toolchain import ToolchainReport
 
-SUPPORTED_GPU_ARCHS: tuple[str, ...] = ("gfx1100", "gfx1151", "gfx1201")
+SUPPORTED_GPU_ARCHS: tuple[str, ...] = ("gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102", "gfx1151")
 DEFAULT_FA_QUANTS: str = (
     "q4_0-q4_0;q5_1-q5_1;q8_0-q8_0;bf16-bf16;f16-f16;iq4_nl-iq4_nl;f8_e4m3-f8_e4m3"
 )
@@ -149,13 +150,30 @@ def _validate_gpu_targets(targets: Sequence[str]) -> list[str]:
     return deduped
 
 
-def resolve_build_shape(options: BuildOptions) -> ResolvedBuildShape:
-    """Resolve `auto` build shape: single-arch -> shape_a, multi-arch -> shape_b."""
+def resolve_build_shape(
+    options: BuildOptions,
+    *,
+    platform: str | None = None,
+) -> ResolvedBuildShape:
+    """Resolve ``auto`` build shape.
+
+    - Explicit ``shape_a`` / ``shape_b`` are honored directly.
+    - On Windows (``win32``), 1–3 arches default to ``shape_a`` (combined single
+      library, safely below the ~2 GiB TLS link ceiling and avoiding the
+      upstream ``CXX_IS_HIPCC`` ``ggml-multi-ar.dll`` skip); 4+ arches default
+      to ``shape_b``.
+    - On non-Windows platforms, single-arch uses ``shape_a`` and 2+ uses ``shape_b``.
+    """
     if options.shape == "shape_a":
         return "shape_a"
     if options.shape == "shape_b":
         return "shape_b"
-    return "shape_a" if len(options.gpu_targets) == 1 else "shape_b"
+    plat = sys.platform if platform is None else platform
+    is_win = str(plat or "").lower().startswith("win")
+    count = len(options.gpu_targets)
+    if is_win:
+        return "shape_a" if count <= 3 else "shape_b"
+    return "shape_a" if count == 1 else "shape_b"
 
 
 def _on_off(flag: bool) -> str:
@@ -274,16 +292,20 @@ def generate_build_plan(
     build_root: Path,
     toolchain: ToolchainReport,
     options: BuildOptions,
+    *,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Build the ordered CMake configure + build step plan for Shape A or Shape B.
 
+    Shape A handles both single-arch builds and Windows 2–3 mixed-arch combined
+    single-library builds (emitting `;`-joined `GPU_TARGETS` / `AMDGPU_TARGETS`).
     Shape B follows `BUILDING.md`:
     1. First arch builds executables + `ggml-hip` (plus `ggml-hip-arch` when present).
     2. Each subsequent arch builds `--target ggml-hip` in its own `build-<arch>/`.
     3. Collective `build-multi-ar/` configures with union `;`-joined `GPU_TARGETS`
        and `AMDGPU_TARGETS` and builds `--target ggml-multi-ar`.
     """
-    shape = resolve_build_shape(options)
+    shape = resolve_build_shape(options, platform=platform)
     steps: list[dict[str, Any]] = []
     arch_bin_dirs: dict[str, Path] = {}
     extra_bin_dirs: list[Path] = []
@@ -291,18 +313,39 @@ def generate_build_plan(
     warnings: list[dict[str, str]] = []
 
     if shape == "shape_a":
-        arch = options.gpu_targets[0]
-        bdir = Path(build_root) / f"build-{arch}"
-        steps.append({
-            "label": f"configure ({arch})",
-            "cmd": generate_cmake_configure_cmd(source_dir, bdir, toolchain, options, target_arch=arch),
-        })
-        steps.append({
-            "label": f"build ({arch})",
-            "cmd": generate_cmake_build_cmd(bdir, toolchain, options.targets, jobs=options.jobs),
-        })
-        primary_bin_dir = bdir / "bin"
-        arch_bin_dirs[arch] = primary_bin_dir
+        if len(options.gpu_targets) > 1:
+            joined = ";".join(options.gpu_targets)
+            bdir = Path(build_root) / f"build-{'-'.join(options.gpu_targets)}"
+            steps.append({
+                "label": f"configure ({joined})",
+                "cmd": generate_cmake_configure_cmd(
+                    source_dir,
+                    bdir,
+                    toolchain,
+                    options,
+                    target_arch=None,
+                ),
+            })
+            steps.append({
+                "label": f"build ({joined})",
+                "cmd": generate_cmake_build_cmd(bdir, toolchain, options.targets, jobs=options.jobs),
+            })
+            primary_bin_dir = bdir / "bin"
+            # Leave arch_bin_dirs empty for combined Shape A so package_build_output()
+            # installs the single combined ggml-hip.dll without duplicating per arch.
+        else:
+            arch = options.gpu_targets[0]
+            bdir = Path(build_root) / f"build-{arch}"
+            steps.append({
+                "label": f"configure ({arch})",
+                "cmd": generate_cmake_configure_cmd(source_dir, bdir, toolchain, options, target_arch=arch),
+            })
+            steps.append({
+                "label": f"build ({arch})",
+                "cmd": generate_cmake_build_cmd(bdir, toolchain, options.targets, jobs=options.jobs),
+            })
+            primary_bin_dir = bdir / "bin"
+            arch_bin_dirs[arch] = primary_bin_dir
     else:
         first_arch = options.gpu_targets[0]
         other_arches = options.gpu_targets[1:]

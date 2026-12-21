@@ -9,14 +9,20 @@
 - **自带嵌入式 Python 3.11.9 自动引导**：双击或运行 `start.bat` 会自动在 `<DataDir>\runtime\python\` 下创建隔离的嵌入式 Python 3.11.9 运行时并安装 `PySide6-Essentials`，无需提前安装系统 Python。
 - **绿色便携 ZIP 打包**：`scripts/build_portable_release.py` 可将启动器与（可选）已引导的运行时打成便携压缩包，并自动把 `python311._pth` 归一化为相对路径 `..\..\src`。
 - **原生 Windows 11 桌面体验**：Qt 6 原生界面，支持深/浅色 DWM 标题栏同步、中英文实时切换，以及完整的 `QSystemTrayIcon` 系统托盘（最小化到托盘、快速启停、显示/隐藏、退出）。
+- **预设优先极简首页（`core/presets.py` + `PresetEditorDialog`）**：
+  - 打开即「选择预设 → 一键启动」：每张预设卡片仅展示**模型与量化**、**使用显卡**、**并行方案**、**上下文 (KV) × 槽数**，搭配**启动/停止**与**编辑**双按钮（底部为精简实时日志抽屉）。
+  - 运行中的预设自动锁定**编辑**按钮；运行中启动其他预设时会弹窗确认是否先停止当前预设再切换。
+  - 所有高级 RDNA-Boosts 参数（`-cmoe`、`-lme`、热图、MTP、KV 量化、显存/内存预算条与完整 CLI 预览）均收纳在独立的**编辑预设**弹窗中；首次发现已安装模型时自动生成推荐预设。
 - **内置 Windows ROCm/HIP 自编译中心（默认主流程）**：
   - 首次引导向导与自编译中心均默认以**从源码自编译 RDNA-Boosts**为主流程（导入本地已有 `bin/` 作为次选/进阶功能保留）。
+  - **零显存 DXGI AMD 显卡自动识别（`hardware/gpu_detect.py`）**：在 `llama-server.exe` 编译前即可自动识别本机 AMD 显卡与 `gfx` 架构（支持 `gfx1201`/`gfx1200`/`gfx1100`/`gfx1101`/`gfx1102`/`gfx1151`/`gfx1150`）并自动预选；Windows 2–3 张混合架构卡（如 R9700 + RX 7800 XT）自动推荐 **Shape A 合并单库**（`-DAMDGPU_TARGETS="gfx1201;gfx1101"`，安全低于 4–5 架构 ~2 GiB 的 TLS 链接上限，并避开 Windows `CXX_IS_HIPCC` 跳过 `ggml-multi-ar.dll` 的限制）。
   - 工具链体检：检测 Python ROCm SDK（`_rocm_sdk_core`、`_rocm_sdk_devel`、`_rocm_sdk_libraries*`）、CMake、Ninja、Git 以及 Windows Kits 的 `mt.exe` / `rc.exe`。
   - 源码同步与补丁：校验 `release.json` 中的 SHA-256，严格使用 `git am` 按 `00xx` -> `03xx` 顺序打补丁。
-  - Shape A（单架构）/ Shape B（多架构）构建规划、版本化快照管理，以及可选的本地已有 `bin/` 目录即插即用导入。
+  - Shape A（单架构 / Windows 2–3 混合卡合并单库）与 Shape B（4+ 架构分架构库 / 非 Windows 多架构）构建规划、版本化快照管理，以及可选的本地已有 `bin/` 目录即插即用导入。
   - 按优先级与 SHA-256 校验 ROCm 运行时 DLL，并强制检查与打包 `rocblas/library/` 与 `hipblaslt/library/`。
-- **精选模型目录与断点续传下载器（模型库默认主选）**：
-  - 内置 **`Qwen4-35B-A3B`**、**`Qwen3.8-27B`**、**`Qwen3.8-Flash-Next`** 精选目录，每个系列均提供**官方版（Official）**与**去审核版（Heretic / Abliterated）**切换、量化档位选择以及可选 `MTP` / `mmproj` 附件。
+- **精选模型目录与必带 MTP/mmproj 下载器（模型库默认主选）**：
+  - 内置 **`Qwen4-35B-A3B`**、**`Qwen3.8-27B`**、**`Qwen3.8-Flash-Next`** 精选目录，每个系列均提供**官方版（Official）**与**去审核版（Heretic / Abliterated）**切换与量化档位选择。
+  - 只要版本（含自定义 Hugging Face 仓库）提供 `mmproj` 或 `mtp`，**默认必带自动下载**（无跳过开关）；多档 MTP 量化时提供下拉框（默认 `Q8_0`），并实时汇总预计总下载体积。
   - 支持输入任意公开 Hugging Face `owner/repo` 在线解析单文件、多分片 `.gguf` 及同级 `mtp` / `mmproj` 附件。
   - 纯标准库 HTTP `Range` 断点续传下载器（`models/downloader.py`），支持暂停/恢复/取消、`.part` 原子落盘、镜像切换（`https://hf-mirror.com` / `https://huggingface.co`）以及默认关闭的可选代理；下载结果默认落盘 `<DataDir>\models\<subdir>\` 并自动扫描入库。
 - **原生支持 RDNA-Boosts 运行时参数**：

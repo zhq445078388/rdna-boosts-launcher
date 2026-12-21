@@ -145,7 +145,13 @@ def _iter_gguf_files(root: Path, max_depth: int) -> list[Path]:
             depth = 0
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in _IGNORED_DIRS and not d.startswith(".") and not d.startswith("_tmp_")
+            if (
+                d not in _IGNORED_DIRS
+                and not d.startswith(".")
+                and not d.startswith("_tmp_")
+                and d.lower() not in {"mtp", "mmproj"}
+                and not d.lower().endswith("-mtp")
+            )
         ]
         if depth >= max_depth:
             dirnames[:] = []

@@ -9,14 +9,20 @@ Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero Web
 - **Self-Contained Embedded Python 3.11.9 Auto-Bootstrapper**: `start.bat` provisions an isolated Windows embedded Python 3.11.9 runtime under `<DataDir>\runtime\python\` and installs `PySide6-Essentials` automatically with zero system Python dependency.
 - **Portable Release ZIP Builder**: `scripts/build_portable_release.py` packages the launcher and optional pre-bootstrapped runtime into a distributable ZIP with normalized relative `python311._pth` entries (`..\..\src`).
 - **Native Windows 11 Desktop UI**: Qt 6 interface with dark/light DWM titlebar synchronization, CN/EN bilingual toggle, and full `QSystemTrayIcon` system tray support (minimize-to-tray, show/hide, quick start/stop, exit).
+- **Preset-First Ultra-Clean Home Page (`core/presets.py` + `PresetEditorDialog`)**:
+  - Pick a preset and launch in one click: each card shows only **Model (Quant)**, **GPUs**, **Parallel Mode**, and **Context (KV) × Slots**, with **Start/Stop** and **Edit** buttons (plus a compact live log drawer).
+  - Running presets lock their **Edit** button to prevent mid-flight changes; starting a different preset prompts confirmation to stop the currently running preset first.
+  - All detailed RDNA-Boosts knobs (`-cmoe`, `-lme`, heatmaps, MTP, KV quant, tensor split, live VRAM/RAM budget, CLI preview) live inside the modal **Edit Preset** dialog. Starter presets are auto-generated from installed models.
 - **Built-in Windows ROCm/HIP Self-Build Center (Default Primary Flow)**:
   - The First-Run Setup Wizard and Build Center both default to **Self-Build RDNA-Boosts from Source** (importing an existing local `bin/` folder remains available as an optional secondary path).
+  - **Zero-VRAM DXGI AMD GPU Auto-Detection (`hardware/gpu_detect.py`)**: Automatically identifies local AMD GPUs (`gfx1201`, `gfx1200`, `gfx1100`, `gfx1101`, `gfx1102`, `gfx1151`, `gfx1150`) before `llama-server.exe` is ever built, pre-checks target arch(es), and explains why **Windows 2–3 mixed-arch setups** (e.g. R9700 + RX 7800 XT) default to **Shape A combined single library** (`-DAMDGPU_TARGETS="gfx1201;gfx1101"`, safely below the ~2 GiB TLS link ceiling at 4–5 arches and avoiding the Windows `CXX_IS_HIPCC` `ggml-multi-ar.dll` skip).
   - Toolchain health checks covering Python ROCm SDK (`_rocm_sdk_core`, `_rocm_sdk_devel`, `_rocm_sdk_libraries*`), CMake, Ninja, Git, and Windows Kits `mt.exe` / `rc.exe`.
   - Upstream sync with `release.json` SHA-256 verification and deterministic `git am` block patch application (`00xx` -> `03xx`).
-  - Shape A (single-arch) and Shape B (multi-arch) CMake/Ninja build planning with versioned snapshots and optional plug-and-play local `bin/` import.
+  - Shape A (single-arch or Windows 2–3 mixed-arch combined) and Shape B (4+ arch split / non-Windows multi-arch) CMake/Ninja build planning with versioned snapshots and optional plug-and-play local `bin/` import.
   - Priority-preserving ROCm DLL validation (SHA-256) and mandatory `rocblas/library/` + `hipblaslt/library/` bundling.
-- **Curated Model Catalog & Resumable HTTP Range Downloader (Default Primary Model Flow)**:
-  - Built-in catalog for **`Qwen4-35B-A3B`**, **`Qwen3.8-27B`**, and **`Qwen3.8-Flash-Next`**, each offering **Official** and **Uncensored / Heretic / Abliterated** editions, quantization selection, and optional `MTP` / `mmproj` attachments.
+- **Curated Model Catalog & Mandatory MTP/mmproj Bundling (`models/catalog.py`)**:
+  - Built-in catalog for **`Qwen4-35B-A3B`**, **`Qwen3.8-27B`**, and **`Qwen3.8-Flash-Next`**, each offering **Official** and **Uncensored / Heretic / Abliterated** editions and quantization selection.
+  - Whenever an edition (curated or custom Hugging Face repo) provides `mmproj` or `mtp`, **both are always bundled automatically** (no skip toggle). Multiple MTP quants present a clean quant selector dropdown defaulting to the recommended file (`Q8_0` when available), with live combined download size preview.
   - Live Hugging Face repository browser (`owner/repo`) parsing single/sharded `.gguf` files and sibling `mtp` / `mmproj` attachments from any public repo.
   - Pure-stdlib resumable downloader (`models/downloader.py`) supporting HTTP `Range` pause/resume/cancel, atomic `.part` promotion, mirror selection (`https://huggingface.co` / `https://hf-mirror.com`), and opt-in proxy support. Downloads land in `<DataDir>\models\<subdir>\` and are scanned automatically.
 - **First-Class RDNA-Boosts Runtime Controls**:

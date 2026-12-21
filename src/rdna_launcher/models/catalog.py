@@ -66,6 +66,51 @@ class ModelEdition:
                 return q
         return self.quants[0] if self.quants else None
 
+    def mtp_attachments(self) -> list[AttachmentItem]:
+        """Return all standalone MTP draft head attachments for this edition."""
+        return [a for a in self.attachments if a.kind == "mtp"]
+
+    def mmproj_attachments(self) -> list[AttachmentItem]:
+        """Return all vision projector (mmproj) attachments for this edition."""
+        return [a for a in self.attachments if a.kind == "mmproj"]
+
+    def default_mtp(self) -> AttachmentItem | None:
+        """Return the recommended MTP attachment (prefers Q8_0 when multiple exist)."""
+        mtps = self.mtp_attachments()
+        if not mtps:
+            return None
+        for att in mtps:
+            if "q8_0" in att.file.filename.lower() or "q8_0" in att.label.lower():
+                return att
+        return mtps[0]
+
+    def default_mmproj(self) -> AttachmentItem | None:
+        """Return the recommended vision projector (mmproj) attachment."""
+        mms = self.mmproj_attachments()
+        return mms[0] if mms else None
+
+    def bundled_attachments(
+        self,
+        *,
+        mtp_filename: str | None = None,
+        mmproj_filename: str | None = None,
+    ) -> list[AttachmentItem]:
+        """Always return mandatory mmproj + MTP attachments (never skips available ones)."""
+        out: list[AttachmentItem] = []
+        mtps = self.mtp_attachments()
+        if mtps:
+            chosen_mtp = None
+            if mtp_filename:
+                chosen_mtp = next((a for a in mtps if a.file.filename == mtp_filename), None)
+            out.append(chosen_mtp or self.default_mtp() or mtps[0])
+        mms = self.mmproj_attachments()
+        if mms:
+            chosen_mm = None
+            if mmproj_filename:
+                chosen_mm = next((a for a in mms if a.file.filename == mmproj_filename), None)
+            out.append(chosen_mm or self.default_mmproj() or mms[0])
+        return out
+
 
 @dataclass(frozen=True)
 class ModelFamily:
