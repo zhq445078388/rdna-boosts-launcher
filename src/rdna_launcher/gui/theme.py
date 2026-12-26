@@ -438,6 +438,74 @@ QPushButton[variant="preset"][active="true"] {{
     font-weight: 700;
 }}
 
+/* Quick-pick env chips */
+QPushButton[variant="chip"] {{
+    background-color: {p["card_alt"]};
+    border: 1px solid {p["border_strong"]};
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: {p["text_secondary"]};
+}}
+
+QPushButton[variant="chip"]:hover {{
+    border-color: {p["secondary"]};
+    color: {p["text"]};
+}}
+
+QPushButton[variant="chip"][tone="pr"] {{
+    border: 1px dashed {p["warn"]};
+}}
+
+QPushButton[variant="chip"][active="true"] {{
+    background-color: {p["secondary_soft"]};
+    border: 1px solid {p["secondary"]};
+    color: {p["text"]};
+}}
+
+/* Collapsible section header */
+QPushButton[variant="disclosure"] {{
+    background-color: transparent;
+    border: none;
+    padding: 2px 0px;
+    text-align: left;
+    font-size: 13px;
+    font-weight: 700;
+    color: {p["text"]};
+}}
+
+QPushButton[variant="disclosure"]:hover {{
+    color: {p["secondary"]};
+    background-color: transparent;
+}}
+
+QPushButton[variant="ghost"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 6px;
+    color: {p["muted"]};
+    font-weight: 600;
+}}
+
+QPushButton[variant="ghost"]:hover {{
+    border-color: {p["error"]};
+    color: {p["error"]};
+    background-color: {p["error_soft"]};
+}}
+
+QLineEdit[mono="true"] {{
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+}}
+
+QLineEdit[invalid="true"], QLineEdit[invalid="true"]:focus {{
+    border: 1px solid {p["error"]};
+    background-color: {p["error_soft"]};
+}}
+
 /* Inputs */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
     background-color: {p["input"]};

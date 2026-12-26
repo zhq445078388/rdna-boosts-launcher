@@ -19,6 +19,11 @@ CORE_BINARIES: tuple[str, ...] = (
     "llama.dll",
 )
 
+# Note on ROCm 10.2+ core DLL compatibility:
+# Current RDNA-Boosts / TheRock Windows runtimes ship `amdhip64_7.dll` alongside
+# `amd_comgr.dll` and `rocm_kpack.dll`. Future ROCm 10.2+ drops may bump the
+# versioned HIP runtime DLL suffix; keep exact-filename SHA-256 verification here
+# and only add verified DLL names once upstream runtime manifests confirm them.
 CORE_ROCM_DLLS: tuple[str, ...] = (
     "amdhip64_7.dll",
     "amd_comgr.dll",

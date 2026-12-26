@@ -51,13 +51,19 @@ class LaunchConfig:
     moe_heatmap_dir: str = ""
     moe_expert_seed: MoeExpertSeed = ""
     n_cpu_moe: int | None = None
+    # Explicit TOTAL MoE expert cache budget in MiB across host-expert devices (--moe-cache-mib, min 64 MiB/device on r634+).
+    moe_cache_mib: int | None = None
 
     # MTP / Speculative decoding & multimodal
     use_mtp: bool = False
     mtp_adaptive: bool = True
     mtp_draft_path: str = ""
+    mtp_vocab_limit: int = 0
+    mtp_vocab_balanced: bool = True
+    mtp_vocab_fallback: bool = True
     use_mmproj: bool = False
     mmproj_path: str = ""
+    mmproj_host_weights: bool = False
 
     # KV cache & attention
     context_size: int = 32768
@@ -68,11 +74,14 @@ class LaunchConfig:
     n_parallel: int = 1
     kv_unified: bool = False
     kv_attendance_pool: bool = False
+    # Universal sliding-window KV offload (--kv-window auto|<N>; "" = disabled).
+    kv_window: str = ""
 
-    # Server endpoint & extra args
+    # Server endpoint, extra args & extra env overrides
     host: str = "127.0.0.1"
     port: int = 8080
     extra_args: list[str] = field(default_factory=list)
+    extra_env: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -111,6 +120,7 @@ class VramBudget:
     moe_spill_active: bool = False
     recurrent_state_mib: int = 0
     ple_host_mib: int = 0
+    mmproj_host_mib: int = 0
     kv_unified: bool = False
     kv_vram_mib: int = 0
     kv_ram_mib: int = 0

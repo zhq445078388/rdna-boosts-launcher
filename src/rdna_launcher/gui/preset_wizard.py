@@ -46,6 +46,7 @@ from ..derive.budget import (
     evaluate_kv_attendance_pool,
     should_auto_enable_kv_pool,
 )
+from ..derive.calibration import CalibrationConstants
 from ..derive.rdna_derive import derive_launch_plan
 from ..derive.resolve import recommended_split_mode
 from ..derive.types import DerivedPlan, LaunchConfig, VramBudget
@@ -252,7 +253,7 @@ def format_budget_breakdowns(
     )
 
     # 2) Host RAM breakdown (zero GPU VRAM items!)
-    if budget.kv_ram_mib <= 0 and budget.estimated_host_spill_mib <= 0:
+    if budget.kv_ram_mib <= 0 and budget.estimated_host_spill_mib <= 0 and budget.mmproj_host_mib <= 0:
         ram_breakdown = tr("pwiz.step4.ram_breakdown_none")
     else:
         ram_parts: list[str] = []
@@ -276,6 +277,8 @@ def format_budget_breakdowns(
             ram_parts.append(tr("pwiz.step4.ram_kv_part", kv=kv_ram_txt))
         if budget.estimated_host_spill_mib > 0:
             ram_parts.append(tr("pwiz.step4.ram_spill_part", spill=_fmt_mib(budget.estimated_host_spill_mib)))
+        if budget.mmproj_host_mib > 0:
+            ram_parts.append(tr("pwiz.step4.ram_mmproj_part", mib=_fmt_mib(budget.mmproj_host_mib)))
         ram_breakdown = tr("pwiz.step4.ram_breakdown", items=" · ".join(ram_parts))
 
     return vram_breakdown, ram_breakdown
@@ -1064,7 +1067,7 @@ class PresetWizardDialog(QDialog):
         mm_row = QHBoxLayout()
         mm_row.setSpacing(12)
         self.chk_mmproj = QCheckBox()
-        self.chk_mmproj.toggled.connect(lambda _: self._refresh_step3_live_budget())
+        self.chk_mmproj.toggled.connect(lambda _: self._on_mmproj_toggled())
         self.lbl_mmproj_hint = QLabel()
         self.lbl_mmproj_hint.setObjectName("mutedLabel")
         self.lbl_mmproj_hint.setWordWrap(False)
@@ -1072,6 +1075,23 @@ class PresetWizardDialog(QDialog):
         mm_row.addWidget(self.lbl_mmproj_hint)
         mm_row.addStretch(1)
         fl.addLayout(mm_row)
+
+        # Vision host weights (--mmproj-host-weights): only shown once Vision is checked
+        self.row_mmproj_host = QWidget()
+        mmh_row = QHBoxLayout(self.row_mmproj_host)
+        mmh_row.setContentsMargins(26, 0, 0, 0)
+        mmh_row.setSpacing(12)
+        self.chk_mmproj_host = QCheckBox()
+        self.chk_mmproj_host.setChecked(False)
+        self.chk_mmproj_host.toggled.connect(lambda _: self._refresh_step3_live_budget())
+        self.lbl_mmproj_host_hint = QLabel()
+        self.lbl_mmproj_host_hint.setObjectName("mutedLabel")
+        self.lbl_mmproj_host_hint.setWordWrap(False)
+        mmh_row.addWidget(self.chk_mmproj_host)
+        mmh_row.addWidget(self.lbl_mmproj_host_hint)
+        mmh_row.addStretch(1)
+        self.row_mmproj_host.setVisible(False)
+        fl.addWidget(self.row_mmproj_host)
         lay.addWidget(feat_card)
 
         # Live VRAM / RAM Footprint Card (Step 3)
@@ -1607,7 +1627,20 @@ class PresetWizardDialog(QDialog):
         self.chk_mtp.setChecked(has_mtp_draft or has_nextn)
         self.chk_mmproj.setChecked(has_mmproj)
         self.chk_mmproj.setEnabled(has_mmproj)
+        self._sync_mmproj_host_row()
         self._update_feature_hints()
+
+    def _sync_mmproj_host_row(self) -> None:
+        show = bool(self.chk_mmproj.isEnabled() and self.chk_mmproj.isChecked())
+        self.row_mmproj_host.setVisible(show)
+        self.chk_mmproj_host.setEnabled(show)
+
+    def _on_mmproj_toggled(self) -> None:
+        self._sync_mmproj_host_row()
+        self._refresh_step3_live_budget()
+
+    def _mmproj_host_effective(self) -> bool:
+        return bool(self.chk_mmproj_host.isChecked() and self.chk_mmproj.isChecked() and self.chk_mmproj.isEnabled())
 
     def _update_feature_hints(self) -> None:
         t = self._i18n.tr
@@ -1762,6 +1795,7 @@ class PresetWizardDialog(QDialog):
             mtp_draft_path=str(m.mtp_draft_path) if m.mtp_draft_path else "",
             use_mmproj=bool(self.chk_mmproj.isChecked() and m.mmproj_path),
             mmproj_path=str(m.mmproj_path) if m.mmproj_path else "",
+            mmproj_host_weights=self._mmproj_host_effective(),
         )
         return active_devs, cfg
 
@@ -1854,7 +1888,7 @@ class PresetWizardDialog(QDialog):
         self.lbl_s3_tot_vram_val.setText(
             f"{budget.estimated_total_mib / 1024.0:.1f} / {tot_v / 1024.0:.1f} GiB" if tot_v > 0 else _fmt_mib(budget.estimated_total_mib)
         )
-        locked_ram_mib = budget.kv_ram_mib + budget.estimated_host_spill_mib
+        locked_ram_mib = budget.kv_ram_mib + budget.estimated_host_spill_mib + budget.mmproj_host_mib
         ram_avail_gib = (budget.host_ram_available_mib / 1024.0) if budget.host_ram_available_mib > 0 else 0.0
         if ram_avail_gib > 0:
             lme_tag = f" (-lme {budget.recommended_lme_gib}G)" if budget.recommended_lme_gib else ""
@@ -1989,6 +2023,7 @@ class PresetWizardDialog(QDialog):
             "mtp_draft_path": mtp_path,
             "use_mmproj": use_mmproj,
             "mmproj_path": mmproj_path,
+            "mmproj_host_weights": bool(use_mmproj and self._mmproj_host_effective()),
             "auto_mtp": False,
             "context_size": int(self.spin_ctx.value()),
             "kv_quant": str(self.combo_kv.currentData() or "k8v4"),
@@ -2018,6 +2053,7 @@ class PresetWizardDialog(QDialog):
             mtp_draft_path=cfg["mtp_draft_path"],
             use_mmproj=bool(cfg["use_mmproj"]),
             mmproj_path=cfg["mmproj_path"],
+            mmproj_host_weights=bool(cfg.get("mmproj_host_weights", False)),
             context_size=int(cfg["context_size"]),
             kv_quant=cfg["kv_quant"],  # type: ignore[arg-type]
             flash_attn=bool(cfg["flash_attn"]),
@@ -2096,7 +2132,7 @@ class PresetWizardDialog(QDialog):
             )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
-        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
+        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib + b.mmproj_host_mib
         locked_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
         ram_pct, ram_tone = compute_bar_pct_and_tone(locked_mib, ram_avail, normal_tone="info")
@@ -2259,6 +2295,10 @@ class PresetWizardDialog(QDialog):
         self.lbl_feat_group.setText(t("pwiz.step3.feat_group"))
         self.chk_mtp.setText(t("pwiz.step3.mtp_label"))
         self.chk_mmproj.setText(t("pwiz.step3.mmproj_label"))
+        mmh_mib = CalibrationConstants().mmproj_host_weights_vram_mib
+        self.chk_mmproj_host.setText(t("opt.mmproj_host.label"))
+        self.chk_mmproj_host.setToolTip(t("opt.mmproj_host.tip", mib=mmh_mib))
+        self.lbl_mmproj_host_hint.setText(t("opt.mmproj_host.hint", mib=mmh_mib))
         self._sync_ctx_buttons()
         self._sync_kv_unified_ui()
         self._refresh_step3_live_budget()

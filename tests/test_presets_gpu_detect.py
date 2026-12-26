@@ -290,6 +290,131 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
             self.assertIsNotNone(by_name["RVN-Q8_0-multilingual-mtp.gguf"].mmproj_path)
             self.assertIsNotNone(by_name["Qwen4-35B-A3B-Q4_K_M.gguf"].mtp_draft_path)
 
+    def test_preset_p0_p1_fields_roundtrip_and_legacy_compat(self) -> None:
+        import json
+        from rdna_launcher.core.presets import preset_to_launch_config
+
+        with tempfile.TemporaryDirectory() as td:
+            pfile = Path(td) / "presets.json"
+            mgr = PresetManager(pfile)
+            p_new = LauncherPreset(
+                id="p-r642",
+                name="Upstream r642 Full",
+                config={
+                    "model_path": "model.gguf",
+                    "use_mmproj": True,
+                    "mmproj_path": "mmproj.gguf",
+                    "mmproj_host_weights": True,
+                    "kv_window": "32768",
+                    "use_mtp": True,
+                    "mtp_draft_path": "mtp.gguf",
+                    "mtp_vocab_limit": 8192,
+                    "mtp_vocab_balanced": False,
+                    "mtp_vocab_fallback": False,
+                    "moe_cache_mib": 128,
+                    "extra_env": {
+                        " GGML_SCHED_PIPE_WDDM_CAP ": " 0 ",
+                        "   ": "should_drop",
+                        "MOE_CPU_MISS_POOL": "1",
+                    },
+                },
+            )
+            mgr.add(p_new)
+
+            mgr2 = PresetManager(pfile)
+            loaded = mgr2.load()
+            self.assertEqual(len(loaded), 1)
+            cfg = loaded[0].config
+            self.assertTrue(cfg["mmproj_host_weights"])
+            self.assertEqual(cfg["kv_window"], "32768")
+            self.assertEqual(cfg["mtp_vocab_limit"], 8192)
+            self.assertFalse(cfg["mtp_vocab_balanced"])
+            self.assertFalse(cfg["mtp_vocab_fallback"])
+            self.assertEqual(cfg["moe_cache_mib"], 128)
+            self.assertEqual(
+                cfg["extra_env"],
+                {"GGML_SCHED_PIPE_WDDM_CAP": "0", "MOE_CPU_MISS_POOL": "1"},
+            )
+
+            lc = preset_to_launch_config(loaded[0])
+            self.assertTrue(lc.mmproj_host_weights)
+            self.assertEqual(lc.kv_window, "32768")
+            self.assertEqual(lc.mtp_vocab_limit, 8192)
+            self.assertFalse(lc.mtp_vocab_balanced)
+            self.assertFalse(lc.mtp_vocab_fallback)
+            self.assertEqual(lc.moe_cache_mib, 128)
+            self.assertEqual(
+                lc.extra_env,
+                {"GGML_SCHED_PIPE_WDDM_CAP": "0", "MOE_CPU_MISS_POOL": "1"},
+            )
+
+            # Legacy preset JSON missing all new P0/P1 fields must load cleanly with defaults
+            legacy_file = Path(td) / "legacy_presets.json"
+            legacy_payload = {
+                "version": 1,
+                "presets": [
+                    {
+                        "id": "legacy-1",
+                        "name": "Legacy Preset",
+                        "config": {
+                            "model_path": "old.gguf",
+                            "context_size": 32768,
+                            "kv_quant": "k8v4",
+                        },
+                    }
+                ],
+            }
+            legacy_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+            mgr_legacy = PresetManager(legacy_file)
+            leg_loaded = mgr_legacy.load()
+            self.assertEqual(len(leg_loaded), 1)
+            leg_lc = preset_to_launch_config(leg_loaded[0])
+            self.assertEqual(leg_lc.extra_env, {})
+            self.assertFalse(leg_lc.mmproj_host_weights)
+            self.assertEqual(leg_lc.kv_window, "")
+            self.assertEqual(leg_lc.mtp_vocab_limit, 0)
+            self.assertTrue(leg_lc.mtp_vocab_balanced)
+            self.assertTrue(leg_lc.mtp_vocab_fallback)
+            self.assertIsNone(leg_lc.moe_cache_mib)
+
+            # Hardening: _safe_bool (null preserves default, string "false"/"0"/"no"/"off" -> False),
+            # kv_window unicode digits & > INT32_MAX, and illegal extra_env keys/NUL values
+            from rdna_launcher.core.presets import normalize_preset_config
+
+            norm_edge = normalize_preset_config({
+                "mtp_vocab_balanced": None,
+                "mtp_vocab_fallback": "false",
+                "mmproj_host_weights": "true",
+                "use_mtp": "0",
+                "kv_window": "\u00b2",
+                "extra_env": {
+                    "VALID_KEY": "1",
+                    "A=B": "drop_eq",
+                    "A\x00B": "drop_nul_key",
+                    "BAD KEY": "drop_space",
+                    "NUL_VAL": "x\x00y",
+                },
+            })
+            self.assertTrue(norm_edge["mtp_vocab_balanced"])
+            self.assertFalse(norm_edge["mtp_vocab_fallback"])
+            self.assertTrue(norm_edge["mmproj_host_weights"])
+            self.assertFalse(norm_edge["use_mtp"])
+            self.assertEqual(norm_edge["kv_window"], "")
+            self.assertEqual(norm_edge["extra_env"], {"VALID_KEY": "1"})
+
+            self.assertEqual(normalize_preset_config({"kv_window": "2147483647"})["kv_window"], "2147483647")
+            self.assertEqual(normalize_preset_config({"kv_window": "2147483648"})["kv_window"], "")
+
+            # Hand-edited preset with unicode digit in kv_window must NOT wipe PresetManager.load()
+            unicode_file = Path(td) / "unicode_presets.json"
+            unicode_file.write_text(
+                json.dumps({"version": 1, "presets": [{"id": "u1", "name": "U1", "config": {"kv_window": "\u00b2"}}]}),
+                encoding="utf-8",
+            )
+            u_loaded = PresetManager(unicode_file).load()
+            self.assertEqual(len(u_loaded), 1)
+            self.assertEqual(u_loaded[0].config["kv_window"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,9 @@ class CalibrationConstants:
     compute_scratch_per_1k_batch_mib: int = 256
     mtp_draft_default_mib: int = 1024
     mmproj_default_mib: int = 900
+    # Measured GPU staging/norm/bias/workspace VRAM reserve when --mmproj-host-weights keeps vision weights
+    # in host RAM (PR #647 / r641: Qwen4-35B 301 MiB, Qwen3.8-27B 326 MiB, Glimmer 1.5 329 MiB).
+    mmproj_host_weights_vram_mib: int = 320
     moe_dense_fraction_estimate: float = 0.16
     # Mirrors upstream MOE_HOST_LIMIT_FRAC default (80% of available host RAM).
     host_limit_frac: float = 0.80
@@ -102,6 +105,9 @@ def load_calibration(path: str | Path | None = None) -> CalibrationConstants:
             ),
             mtp_draft_default_mib=int(raw.get("mtp_draft_default_mib", defaults.mtp_draft_default_mib)),
             mmproj_default_mib=int(raw.get("mmproj_default_mib", defaults.mmproj_default_mib)),
+            mmproj_host_weights_vram_mib=int(
+                raw.get("mmproj_host_weights_vram_mib", defaults.mmproj_host_weights_vram_mib)
+            ),
             moe_dense_fraction_estimate=float(
                 raw.get("moe_dense_fraction_estimate", defaults.moe_dense_fraction_estimate)
             ),

@@ -37,8 +37,8 @@ _LOG_RULES: tuple[tuple[str, re.Pattern[str], DiagnosisItem], ...] = (
             title_en="VRAM Out of Memory (HIP OOM)",
             cause_zh="模型权重、KV 缓存与计算缓冲合计超过了当前 GPU 可用专用显存。",
             cause_en="Model weights, KV cache, and compute buffers exceeded available dedicated VRAM.",
-            fix_zh="启用动态 MoE 卸载（-cmoe + -lme auto 或指定整数 GiB 锁定宿主内存上限）、降低上下文长度 -c，或改用更低量化档位。",
-            fix_en="Enable dynamic MoE offload (-cmoe + -lme auto|<GiB> to cap non-swappable pinned host RAM), reduce -c context size, or pick a smaller quant.",
+            fix_zh="启用动态 MoE 卸载（-cmoe + -lme auto 或指定整数 GiB 锁定宿主内存上限）、降低上下文长度 -c 或改用更低量化档位；在 WDDM 内存压力/流水线 OOM 排查时，可关注 GGML_SCHED_PIPE_WDDM_CAP（默认 =1 启用上限，=0 可作为 A/B 测试开关关闭）。",
+            fix_en="Enable dynamic MoE offload (-cmoe + -lme auto|<GiB> to cap non-swappable pinned host RAM), reduce -c context size, or pick a smaller quant; for WDDM pipeline pressure A/B checks see GGML_SCHED_PIPE_WDDM_CAP (=1 default cap, =0 kill-switch).",
         ),
     ),
     (
@@ -128,6 +128,114 @@ _LOG_RULES: tuple[tuple[str, re.Pattern[str], DiagnosisItem], ...] = (
     ),
 )
 
+_WDDM_PIPE_INFO_RE = re.compile(r"pipeline\s+staging\s+depth\s+capped", re.IGNORECASE)
+_WDDM_PIPE_CAP_RE = re.compile(
+    r"(?:"
+    r"GGML_SCHED_PIPE_WDDM_CAP.*(?:fail|error|oom|abort|timeout|cannot|pressure)"
+    r"|(?:fail|error|oom|abort|timeout|cannot|pressure).*GGML_SCHED_PIPE_WDDM_CAP"
+    r"|wddm.*memory\s+pressure"
+    r"|wddm.*(?:pipe|pipeline|slab).*(?:fail|error|oom|abort|timeout|cannot|pressure)"
+    r"|slab.*(?:pipeline|pipe).*(?:fail|error|oom|abort|timeout|cannot)"
+    r"|pipe.*wddm.*cap.*(?:fail|error|oom|abort|timeout|cannot|pressure)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Only refusal / fallback wording counts. The normal upstream INFO line
+# ("moe_cache_init: MoE expert cache enabled on device 0: budget=auto MiB/device, ...")
+# must not match, so a bare "budget" / "minimum" mention is not enough on its own.
+_MOE_CACHE_WARN_RE = re.compile(
+    r"(?:"
+    r"MOE_EXPERT_CACHE_MIB(?:_TOTAL)?\s*=.*(?:too small|below\s+(?:the\s+)?64\s*MiB/device)"
+    r"|moe[-_\s]*(?:expert[-_\s]*)?cache.*(?:too small|below\s+(?:the\s+)?(?:minimum|64\s*MiB)|no[-_\s]?slab)"
+    r"|plain\s+\(?no[-_\s]?slab\)?\s+(?:fallback|path)"
+    r"|no[-_\s]?slab\s+(?:fallback|path)"
+    r")",
+    re.IGNORECASE,
+)
+_MOE_CACHE_FLAG_RE = re.compile(r"--moe-cache-mib(?:\s*[:=]\s*|\s+)(-?\d+)", re.IGNORECASE)
+_LOAD_MODE_TEXT_RE = re.compile(
+    r"(?:^|[\s,(])(?:--load-mode|-lm)(?:\s*[:=]\s*|\s+)([a-z0-9_-]+)\b",
+    re.IGNORECASE,
+)
+_LAZY_SIZE_FLAG_RE = re.compile(
+    r"(?:^|[\s,(])--lazy-size(?:\s*[:=]\s*|\s+)([^\s,;]+)",
+    re.IGNORECASE,
+)
+_LEADING_NUM_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def _is_positive_size(raw: str) -> bool:
+    m = _LEADING_NUM_RE.match(str(raw or ""))
+    if not m:
+        return False
+    try:
+        return float(m.group(1)) > 0.0
+    except ValueError:
+        return False
+
+
+def _extract_flag_values(argv: list[str] | tuple[str, ...], *flags: str) -> list[str]:
+    vals: list[str] = []
+    low_flags = tuple(f.lower() for f in flags)
+    prefixes = tuple(f"{f}=" for f in low_flags)
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = str(argv[i]).strip()
+        low = tok.lower()
+        if low in low_flags:
+            if i + 1 < n:
+                vals.append(str(argv[i + 1]).strip())
+                i += 2
+                continue
+        else:
+            for prefix in prefixes:
+                if low.startswith(prefix):
+                    vals.append(tok[len(prefix):].strip())
+                    break
+        i += 1
+    return vals
+
+
+def _make_wddm_pipe_cap_item() -> DiagnosisItem:
+    return DiagnosisItem(
+        code="wddm_pipe_cap",
+        severity="warning",
+        title_zh="WDDM 流水线上限与内存压力 (GGML_SCHED_PIPE_WDDM_CAP)",
+        title_en="WDDM pipeline cap / memory pressure (GGML_SCHED_PIPE_WDDM_CAP)",
+        cause_zh="上游 r632+ (#637) 在 WDDM 下默认启用 GGML_SCHED_PIPE_WDDM_CAP=1 限制调度/Slab 流水线显存压力；若出现 WDDM 内存压力或 Slab 流水线错误，可能与该上限或显存余量不足有关。",
+        cause_en="Upstream r632+ (#637) enables GGML_SCHED_PIPE_WDDM_CAP=1 by default on WDDM to cap scheduler/slab pipeline memory pressure; WDDM memory pressure or slab pipeline errors may relate to this cap or tight VRAM headroom.",
+        fix_zh="保持默认 GGML_SCHED_PIPE_WDDM_CAP=1 可减轻 WDDM 显存压力；如需 A/B 对比测试，可在 extra_env 中临时设置 GGML_SCHED_PIPE_WDDM_CAP=0 关闭该上限。",
+        fix_en="Keep the default GGML_SCHED_PIPE_WDDM_CAP=1 cap under WDDM memory pressure, or set GGML_SCHED_PIPE_WDDM_CAP=0 via extra_env as a kill-switch for A/B testing.",
+    )
+
+
+def _make_dio_unbounded_ple_item() -> DiagnosisItem:
+    return DiagnosisItem(
+        code="dio_unbounded_ple",
+        severity="warning",
+        title_zh="Direct I/O (--load-mode dio) 未设置正数 --lazy-size 上限",
+        title_en="Direct I/O (--load-mode dio) without positive --lazy-size",
+        cause_zh="在 r639 之前的构建中，--load-mode dio 搭配无界统一 PLE 管理器会导致严重的 PP/TG 性能回退（-45% PP / -25% TG）。",
+        cause_en="Pre-r639 builds suffer severe PP/TG regression (-45% PP / -25% TG) when --load-mode dio runs with an unbounded unified PLE manager.",
+        fix_zh="建议升级至上游 r639+ 构建（#650 已修复），或显式传递正数 --lazy-size N（如 --lazy-size 16）限制 PLE 缓存上限。",
+        fix_en="Upgrade to upstream r639+ (#650) or explicitly pass a positive --lazy-size N to bound the unified PLE manager.",
+    )
+
+
+def _make_moe_cache_mib_item() -> DiagnosisItem:
+    return DiagnosisItem(
+        code="moe_cache_mib_small_budget",
+        severity="warning",
+        title_zh="MoE 缓存预算过小或触发无 Slab 回退 (--moe-cache-mib)",
+        title_en="MoE cache budget below 64 MiB/device or plain no-slab fallback (--moe-cache-mib)",
+        cause_zh="上游 r634+ (#640) 将 --moe-cache-mib 视为跨宿主专家设备的总预算（MOE_EXPERT_CACHE_MIB_TOTAL），并要求每卡分额至少 64 MiB/device（0 表示关闭缓存），否则将直接中止而非截断；极小显式份额在 Slab 无法承载时会回退至无 Slab 普通路径（plain no-slab fallback）。",
+        cause_en="Upstream r634+ (#640) treats --moe-cache-mib as a TOTAL across host-expert devices (MOE_EXPERT_CACHE_MIB_TOTAL) requiring >= 64 MiB/device (0 disables cache), aborting below the minimum; explicit small shares fall back to the plain (no-slab) path if slab cannot host them.",
+        fix_zh="请将 --moe-cache-mib 设为至少 64 × GPU 数（单位 MiB 总量，或设为 0 显式关闭缓存）；若希望稳定使用 Slab 池化分配，建议每卡 >= 2048 MiB 或留空自动预算。",
+        fix_en="Set --moe-cache-mib to at least 64 * n_devices MiB total (or 0 to disable cache); for slab allocation, use >= 2048 MiB/device or leave unset for automatic sizing.",
+    )
+
 
 def diagnose_logs(
     lines: list[str] | str,
@@ -136,8 +244,9 @@ def diagnose_logs(
     shared_vram_ratio: float | None = None,
     stray_pids: list[int] | None = None,
     incomplete_shards: list[str] | None = None,
+    launch_argv: list[str] | tuple[str, ...] | None = None,
 ) -> list[DiagnosisItem]:
-    """Scan server/build logs and live runtime state for known RDNA-Boosts failure modes."""
+    """Scan server/build logs, launch argv, and live runtime state for known RDNA-Boosts failure modes."""
     text = lines if isinstance(lines, str) else "\n".join(lines)
     items: list[DiagnosisItem] = []
     seen: set[str] = set()
@@ -151,6 +260,63 @@ def diagnose_logs(
         if text and pattern.search(text):
             _add(item)
 
+    # Upstream #637 / r632+: WDDM pipeline cap / memory pressure (exclude normal INFO cap lines)
+    if text:
+        for line in text.splitlines():
+            if _WDDM_PIPE_INFO_RE.search(line):
+                continue
+            if _WDDM_PIPE_CAP_RE.search(line):
+                _add(_make_wddm_pipe_cap_item())
+                break
+
+    # Upstream #650 / r639: --load-mode/-lm dio without a positive --lazy-size (last-wins)
+    dio_detected = False
+    has_positive_lazy = False
+    argv_had_load_mode = False
+    if launch_argv:
+        load_modes = [v.lower() for v in _extract_flag_values(launch_argv, "--load-mode", "-lm")]
+        if load_modes:
+            argv_had_load_mode = True
+            if load_modes[-1] == "dio":
+                dio_detected = True
+                lazy_vals = _extract_flag_values(launch_argv, "--lazy-size")
+                has_positive_lazy = bool(lazy_vals) and _is_positive_size(lazy_vals[-1])
+    if not argv_had_load_mode and text:
+        mode_matches = list(_LOAD_MODE_TEXT_RE.finditer(text))
+        if mode_matches and mode_matches[-1].group(1).lower() == "dio":
+            dio_detected = True
+            lazy_matches = list(_LAZY_SIZE_FLAG_RE.finditer(text))
+            has_positive_lazy = bool(lazy_matches) and _is_positive_size(lazy_matches[-1].group(1))
+    if dio_detected and not has_positive_lazy:
+        _add(_make_dio_unbounded_ple_item())
+
+    # Upstream #640 / r634: --moe-cache-mib < 64 MiB (0 = intentional disable) or refusal/no-slab logs
+    moe_cache_issue = False
+    if launch_argv:
+        mcm_vals = _extract_flag_values(launch_argv, "--moe-cache-mib")
+        if mcm_vals:
+            raw_v = mcm_vals[-1]
+            try:
+                v_int = int(raw_v)
+                if v_int != 0 and v_int < 64:
+                    moe_cache_issue = True
+            except ValueError:
+                moe_cache_issue = True
+    if not moe_cache_issue and text:
+        if _MOE_CACHE_WARN_RE.search(text):
+            moe_cache_issue = True
+        else:
+            flag_matches = list(_MOE_CACHE_FLAG_RE.finditer(text))
+            if flag_matches:
+                try:
+                    v_int = int(flag_matches[-1].group(1))
+                    if v_int != 0 and v_int < 64:
+                        moe_cache_issue = True
+                except ValueError:
+                    pass
+    if moe_cache_issue:
+        _add(_make_moe_cache_mib_item())
+
     if shared_vram_ratio is not None and shared_vram_ratio >= 0.15:
         _add(
             DiagnosisItem(
@@ -160,8 +326,8 @@ def diagnose_logs(
                 title_en="WDDM Shared Memory thrashing detected",
                 cause_zh=f"检测到 GPU 非本地共享内存 (Non Local Usage) 占比约 {shared_vram_ratio * 100:.0f}%，推理会经 PCIe 显著降速。",
                 cause_en=f"WDDM shared memory (Non Local Usage) reached ~{shared_vram_ratio * 100:.0f}%, causing severe PCIe slowdown.",
-                fix_zh="启用 -cmoe 与 -lme auto|<GiB> 控制非显存专家锁定宿主内存，避免驱动把活跃张量静默挤入系统共享内存。",
-                fix_en="Enable -cmoe with -lme auto|<GiB> to bound pinned host RAM for off-VRAM experts and avoid WDDM shared memory spill.",
+                fix_zh="启用 -cmoe 与 -lme auto|<GiB> 控制非显存专家锁定宿主内存，避免驱动把活跃张量静默挤入系统共享内存；另可结合 GGML_SCHED_PIPE_WDDM_CAP（默认 =1 上限，=0 可用于 A/B 对比测试）排查 WDDM 流水线压力。",
+                fix_en="Enable -cmoe with -lme auto|<GiB> to bound pinned host RAM for off-VRAM experts and avoid WDDM shared memory spill; see GGML_SCHED_PIPE_WDDM_CAP (=1 default cap, =0 kill-switch for A/B testing).",
             )
         )
 

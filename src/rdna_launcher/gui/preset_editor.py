@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -9,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,6 +23,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
@@ -36,8 +39,8 @@ from PySide6.QtWidgets import (
 
 from ..core.presets import LauncherPreset, default_preset_config, normalize_preset_config
 from ..derive.budget import evaluate_kv_attendance_pool
-from ..derive.calibration import normalize_kv_tier_code
-from ..derive.rdna_derive import derive_launch_plan
+from ..derive.calibration import CalibrationConstants, normalize_kv_tier_code
+from ..derive.rdna_derive import derive_launch_plan, moe_cache_min_total_mib
 from ..derive.resolve import apply_preset, normalize_devices
 from ..derive.types import DerivedPlan, LaunchConfig, PresetId
 from ..hardware.devices import HipDevice
@@ -59,6 +62,110 @@ _QUICK_PRESETS: list[tuple[PresetId, str]] = [
     ("single_gpu_spill", "run.preset.single_gpu_spill"),
     ("full_vram_fast", "run.preset.full_vram_fast"),
 ]
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+_MAX_KV_WINDOW = 2147483647
+_MAX_MTP_VOCAB = 1000000
+_MAX_MOE_CACHE_MIB = 1048576
+_MTP_VOCAB_PRESETS: tuple[int, ...] = (32768, 65536)
+_KV_WINDOW_PRESETS: tuple[str, ...] = ("16384", "32768", "65536")
+_CUSTOM = "custom"
+# Merged upstream kill-switches: (key, value)
+_ENV_CHIPS_MERGED: tuple[tuple[str, str], ...] = (
+    ("GGML_SCHED_PIPE_WDDM_CAP", "0"),
+    ("GGML_SCHED_PREFILL_MOE_MERGE", "0"),
+    ("GGML_CUDA_MOE_NONID_GLU", "0"),
+    ("MOE_EXPERT_CACHE_SIZING_PROMOTE_ID", "0"),
+    ("LLAMA_FIT_DRAFT_BALANCE", "0"),
+    ("LLAMA_DFLASH2_ADAPTIVE", "0"),
+    ("GGML_CUDA_DISABLE_VERIFY_GRAPHS", "1"),
+    ("GGML_HIP_GRAPH_FORCE_UPDATE", "1"),
+)
+# Reserved hooks for open upstream PRs: (key, value, pr)
+_ENV_CHIPS_PR: tuple[tuple[str, str, str], ...] = (
+    ("MOE_CPU_MISS_POOL", "1", "645"),
+    ("LLAMA_KQ_MASK_DERIVED_MULTISTREAM", "0", "648"),
+    ("GGML_CUDA_MOE_KQ_I8_Q50_Q80", "0", "649"),
+    ("GGML_CUDA_ROUTER_TOPK_SHEXP_DOWN_EXT", "0", "651"),
+)
+
+
+def _env_key_norm(key: str) -> str:
+    # Windows env names are case-insensitive; mirror normalize_preset_config().
+    return key.upper() if os.name == "nt" else key
+
+
+class _FlowLayout(QLayout):
+    """Left-to-right wrapping layout for compact chip rows."""
+
+    def __init__(self, parent: QWidget | None = None, h_spacing: int = 6, v_spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h = h_spacing
+        self._v = v_spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._h
+            if next_x - self._h > eff.right() + 1 and line_h > 0:
+                x = eff.x()
+                y += line_h + self._v
+                next_x = x + hint.width() + self._h
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+class _EnvRow:
+    __slots__ = ("widget", "key_edit", "val_edit", "btn_remove")
+
+    def __init__(self, widget: QWidget, key_edit: QLineEdit, val_edit: QLineEdit, btn_remove: QPushButton) -> None:
+        self.widget = widget
+        self.key_edit = key_edit
+        self.val_edit = val_edit
+        self.btn_remove = btn_remove
 
 
 def _make_card(title_text: str = "") -> tuple[QFrame, QVBoxLayout, QLabel | None]:
@@ -116,6 +223,10 @@ class PresetEditorDialog(QDialog):
         self._pending_model_path = ""
         self._saved_mmproj_path = ""
         self._pending_selected_devices: list[int] | None = None
+        self._env_rows: list[_EnvRow] = []
+        self._env_chip_buttons: list[tuple[QPushButton, str, str, str]] = []
+        self._env_blocking_errors: list[str] = []
+        self._mmproj_host_vram_mib = CalibrationConstants().mmproj_host_weights_vram_mib
 
         self.result_preset: LauncherPreset | None = None
         self.deleted: bool = False
@@ -183,6 +294,7 @@ class PresetEditorDialog(QDialog):
         left_lay.setSpacing(10)
         left_scroll.setWidget(left_container)
         self._left_container = left_container
+        self._left_scroll = left_scroll
         splitter.addWidget(left_scroll)
 
         # Card 1: Model & Quick Templates
@@ -203,13 +315,28 @@ class PresetEditorDialog(QDialog):
 
         attach_row = QHBoxLayout()
         self.chk_mmproj = QCheckBox()
-        self.chk_mmproj.toggled.connect(self.recompute_plan)
+        self.chk_mmproj.toggled.connect(self._on_mmproj_toggled)
         self.chk_auto_mtp = QCheckBox()
         self.chk_auto_mtp.toggled.connect(self._on_auto_mtp_toggled)
         attach_row.addWidget(self.chk_mmproj)
         attach_row.addWidget(self.chk_auto_mtp)
         attach_row.addStretch(1)
         lay_model.addLayout(attach_row)
+
+        # Vision host weights (--mmproj-host-weights), indented under the Vision toggle
+        self.row_mmproj_host = QWidget()
+        mmh_row = QHBoxLayout(self.row_mmproj_host)
+        mmh_row.setContentsMargins(26, 0, 0, 0)
+        mmh_row.setSpacing(10)
+        self.chk_mmproj_host = QCheckBox()
+        self.chk_mmproj_host.setChecked(False)
+        self.chk_mmproj_host.toggled.connect(self.recompute_plan)
+        self.lbl_mmproj_host_hint = QLabel()
+        self.lbl_mmproj_host_hint.setObjectName("mutedLabel")
+        self.lbl_mmproj_host_hint.setWordWrap(True)
+        mmh_row.addWidget(self.chk_mmproj_host)
+        mmh_row.addWidget(self.lbl_mmproj_host_hint, 1)
+        lay_model.addWidget(self.row_mmproj_host)
 
         self.lbl_quick = QLabel()
         self.lbl_quick.setObjectName("mutedLabel")
@@ -338,6 +465,20 @@ class PresetEditorDialog(QDialog):
         self.spin_ncmoe.valueChanged.connect(self.recompute_plan)
         form_moe.addRow(self.lbl_ncmoe, self.spin_ncmoe)
 
+        self.lbl_moe_cache = QLabel()
+        self.spin_moe_cache = QSpinBox()
+        self.spin_moe_cache.setRange(0, _MAX_MOE_CACHE_MIB)
+        self.spin_moe_cache.setSingleStep(64)
+        self.spin_moe_cache.setSuffix(" MiB")
+        self.spin_moe_cache.setValue(0)
+        self.spin_moe_cache.valueChanged.connect(self.recompute_plan)
+        form_moe.addRow(self.lbl_moe_cache, self.spin_moe_cache)
+        # Hint on its own row so the TOTAL / minimum reads on one line
+        self.lbl_moe_cache_hint = QLabel()
+        self.lbl_moe_cache_hint.setObjectName("mutedLabel")
+        self.lbl_moe_cache_hint.setWordWrap(True)
+        form_moe.addRow("", self.lbl_moe_cache_hint)
+
         bu_row = QHBoxLayout()
         self.lbl_batch = QLabel()
         self.spin_batch = QSpinBox()
@@ -386,6 +527,41 @@ class PresetEditorDialog(QDialog):
         mtp_row.addWidget(self.edit_mtp_path, 1)
         mtp_row.addWidget(self.btn_browse_mtp)
         form_mtp.addRow(self.lbl_mtp_path, mtp_row)
+        self._form_mtp = form_mtp
+
+        self.lbl_mtp_vocab = QLabel()
+        vocab_row = QHBoxLayout()
+        vocab_row.setSpacing(8)
+        self.combo_mtp_vocab = QComboBox()
+        self.combo_mtp_vocab.addItem("No limit", 0)
+        for v in _MTP_VOCAB_PRESETS:
+            self.combo_mtp_vocab.addItem(str(v), v)
+        self.combo_mtp_vocab.addItem("Custom", -1)
+        self.combo_mtp_vocab.currentIndexChanged.connect(self._on_mtp_vocab_changed)
+        self.spin_mtp_vocab = QSpinBox()
+        self.spin_mtp_vocab.setRange(1, _MAX_MTP_VOCAB)
+        self.spin_mtp_vocab.setSingleStep(1024)
+        self.spin_mtp_vocab.setValue(16384)
+        self.spin_mtp_vocab.setVisible(False)
+        self.spin_mtp_vocab.valueChanged.connect(self.recompute_plan)
+        vocab_row.addWidget(self.combo_mtp_vocab, 1)
+        vocab_row.addWidget(self.spin_mtp_vocab, 1)
+        form_mtp.addRow(self.lbl_mtp_vocab, vocab_row)
+
+        self.row_mtp_vocab_opts = QWidget()
+        vopt = QHBoxLayout(self.row_mtp_vocab_opts)
+        vopt.setContentsMargins(0, 0, 0, 0)
+        vopt.setSpacing(16)
+        self.chk_mtp_vocab_balanced = QCheckBox()
+        self.chk_mtp_vocab_balanced.setChecked(True)
+        self.chk_mtp_vocab_balanced.toggled.connect(self.recompute_plan)
+        self.chk_mtp_vocab_fallback = QCheckBox()
+        self.chk_mtp_vocab_fallback.setChecked(True)
+        self.chk_mtp_vocab_fallback.toggled.connect(self.recompute_plan)
+        vopt.addWidget(self.chk_mtp_vocab_balanced)
+        vopt.addWidget(self.chk_mtp_vocab_fallback)
+        vopt.addStretch(1)
+        form_mtp.addRow("", self.row_mtp_vocab_opts)
 
         self.lbl_kv_quant = QLabel()
         kv_row = QHBoxLayout()
@@ -449,6 +625,31 @@ class PresetEditorDialog(QDialog):
         kvp_col.addWidget(self.lbl_kv_pool_hint)
         form_mtp.addRow("", kvp_col)
 
+        self.lbl_kv_window = QLabel()
+        kvw_row = QHBoxLayout()
+        kvw_row.setSpacing(8)
+        self.combo_kv_window = QComboBox()
+        self.combo_kv_window.addItem("Off", "")
+        self.combo_kv_window.addItem("Auto", "auto")
+        for v in _KV_WINDOW_PRESETS:
+            self.combo_kv_window.addItem(v, v)
+        self.combo_kv_window.addItem("Custom", _CUSTOM)
+        self.combo_kv_window.currentIndexChanged.connect(self._on_kv_window_changed)
+        self.spin_kv_window = QSpinBox()
+        self.spin_kv_window.setRange(1, _MAX_KV_WINDOW)
+        self.spin_kv_window.setSingleStep(4096)
+        self.spin_kv_window.setValue(16384)
+        self.spin_kv_window.setVisible(False)
+        self.spin_kv_window.valueChanged.connect(self.recompute_plan)
+        kvw_row.addWidget(self.combo_kv_window, 1)
+        kvw_row.addWidget(self.spin_kv_window, 1)
+        form_mtp.addRow(self.lbl_kv_window, kvw_row)
+
+        self.lbl_kv_window_hint = QLabel("")
+        self.lbl_kv_window_hint.setObjectName("warningLabel")
+        self.lbl_kv_window_hint.setWordWrap(True)
+        form_mtp.addRow("", self.lbl_kv_window_hint)
+
         self.box_kv_live = QFrame()
         self.box_kv_live.setProperty("banner", "true")
         kl_outer = QVBoxLayout(self.box_kv_live)
@@ -506,6 +707,76 @@ class PresetEditorDialog(QDialog):
 
         lay_mtp.addLayout(form_mtp)
         left_lay.addWidget(card_mtp)
+
+        # Card 5: Advanced env overrides (extra_env), collapsed by default
+        card_env = QFrame()
+        card_env.setProperty("card", "true")
+        env_lay = QVBoxLayout(card_env)
+        env_lay.setContentsMargins(14, 10, 14, 10)
+        env_lay.setSpacing(8)
+        env_hdr = QHBoxLayout()
+        env_hdr.setSpacing(8)
+        self.btn_env_toggle = QPushButton()
+        self.btn_env_toggle.setProperty("variant", "disclosure")
+        self.btn_env_toggle.setCheckable(True)
+        self.btn_env_toggle.setChecked(False)
+        self.btn_env_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_env_toggle.toggled.connect(self._set_env_expanded)
+        self.lbl_env_count = QLabel()
+        self.lbl_env_count.setObjectName("mutedLabel")
+        env_hdr.addWidget(self.btn_env_toggle, 1)
+        env_hdr.addWidget(self.lbl_env_count)
+        env_lay.addLayout(env_hdr)
+
+        self.env_body = QWidget()
+        env_body_lay = QVBoxLayout(self.env_body)
+        env_body_lay.setContentsMargins(0, 0, 0, 2)
+        env_body_lay.setSpacing(8)
+        self.lbl_env_desc = QLabel()
+        self.lbl_env_desc.setObjectName("mutedLabel")
+        self.lbl_env_desc.setWordWrap(True)
+        env_body_lay.addWidget(self.lbl_env_desc)
+
+        self.env_rows_container = QWidget()
+        self.env_rows_layout = QVBoxLayout(self.env_rows_container)
+        self.env_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.env_rows_layout.setSpacing(6)
+        env_body_lay.addWidget(self.env_rows_container)
+
+        self.lbl_env_error = QLabel("")
+        self.lbl_env_error.setObjectName("errorLabel")
+        self.lbl_env_error.setWordWrap(True)
+        self.lbl_env_error.setVisible(False)
+        env_body_lay.addWidget(self.lbl_env_error)
+
+        env_add_row = QHBoxLayout()
+        self.btn_env_add = QPushButton()
+        self.btn_env_add.clicked.connect(self._on_env_add_clicked)
+        env_add_row.addWidget(self.btn_env_add)
+        env_add_row.addStretch(1)
+        env_body_lay.addLayout(env_add_row)
+
+        self.lbl_env_chips_merged = QLabel()
+        self.lbl_env_chips_merged.setObjectName("mutedLabel")
+        env_body_lay.addWidget(self.lbl_env_chips_merged)
+        chips_merged = QWidget()
+        flow_merged = _FlowLayout(chips_merged, 6, 6)
+        for key, val in _ENV_CHIPS_MERGED:
+            flow_merged.addWidget(self._make_env_chip(key, val, ""))
+        env_body_lay.addWidget(chips_merged)
+
+        self.lbl_env_chips_pr = QLabel()
+        self.lbl_env_chips_pr.setObjectName("mutedLabel")
+        env_body_lay.addWidget(self.lbl_env_chips_pr)
+        chips_pr = QWidget()
+        flow_pr = _FlowLayout(chips_pr, 6, 6)
+        for key, val, pr in _ENV_CHIPS_PR:
+            flow_pr.addWidget(self._make_env_chip(key, val, pr))
+        env_body_lay.addWidget(chips_pr)
+
+        self.env_body.setVisible(False)
+        env_lay.addWidget(self.env_body)
+        left_lay.addWidget(card_env)
         left_lay.addStretch(1)
 
         # RIGHT: Live Budget, Reasoning, and CLI Command Preview
@@ -620,6 +891,9 @@ class PresetEditorDialog(QDialog):
 
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
+        self._sync_mmproj_host_row()
+        self._sync_mtp_vocab_ui()
+        self._sync_kv_window_ui()
 
     def set_devices(self, devices: list[HipDevice]) -> None:
         prev_checked: set[int] | None = None
@@ -712,6 +986,7 @@ class PresetEditorDialog(QDialog):
             self.model_meta_lbl.setText(cur_data)
             self.chk_mmproj.setEnabled(bool(self._saved_mmproj_path))
             self.chk_auto_mtp.setEnabled(False)
+            self._sync_mmproj_host_row()
             self.recompute_plan()
             return
         self._pending_model_path = ""
@@ -731,6 +1006,7 @@ class PresetEditorDialog(QDialog):
         self.chk_mmproj.setEnabled(has_mm)
         if not has_mm:
             self.chk_mmproj.setChecked(False)
+        self._sync_mmproj_host_row()
         self.chk_auto_mtp.setEnabled(bool(m.mtp_draft_path))
         if m.mtp_draft_path and self.chk_auto_mtp.isChecked() and not self._suppress_update:
             self.edit_mtp_path.setText(str(m.mtp_draft_path))
@@ -792,6 +1068,257 @@ class PresetEditorDialog(QDialog):
         self.chk_mtp_adaptive.setEnabled(on)
         self.edit_mtp_path.setEnabled(on)
         self.btn_browse_mtp.setEnabled(on)
+        self.combo_mtp_vocab.setEnabled(on)
+        self.spin_mtp_vocab.setEnabled(on)
+        self.chk_mtp_vocab_balanced.setEnabled(on)
+        self.chk_mtp_vocab_fallback.setEnabled(on)
+
+    def _on_mmproj_toggled(self) -> None:
+        self._sync_mmproj_host_row()
+        self.recompute_plan()
+
+    def _sync_mmproj_host_row(self) -> None:
+        # Only meaningful when the model ships a vision projector; enabled once Vision is checked.
+        has_mm = self.chk_mmproj.isEnabled()
+        self.row_mmproj_host.setVisible(has_mm)
+        self.chk_mmproj_host.setEnabled(has_mm and self.chk_mmproj.isChecked())
+
+    # ---- MTP draft vocabulary ----
+    def _mtp_vocab_value(self) -> int:
+        data = self.combo_mtp_vocab.currentData()
+        if data == -1:
+            return int(self.spin_mtp_vocab.value())
+        try:
+            return max(0, int(data or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _set_mtp_vocab_value(self, value: int) -> None:
+        value = max(0, min(_MAX_MTP_VOCAB, int(value or 0)))
+        idx = self.combo_mtp_vocab.findData(value) if (value == 0 or value in _MTP_VOCAB_PRESETS) else -1
+        if idx < 0:
+            idx = self.combo_mtp_vocab.findData(-1)
+            self.spin_mtp_vocab.setValue(max(1, value))
+        self.combo_mtp_vocab.setCurrentIndex(idx)
+        self._sync_mtp_vocab_ui()
+
+    def _sync_mtp_vocab_ui(self) -> None:
+        custom = self.combo_mtp_vocab.currentData() == -1
+        self.spin_mtp_vocab.setVisible(custom)
+        self._form_mtp.setRowVisible(self.row_mtp_vocab_opts, self._mtp_vocab_value() > 0)
+
+    def _on_mtp_vocab_changed(self) -> None:
+        self._sync_mtp_vocab_ui()
+        self.recompute_plan()
+
+    # ---- KV sliding window ----
+    def _kv_window_value(self) -> str:
+        data = str(self.combo_kv_window.currentData() or "")
+        if data == _CUSTOM:
+            return str(int(self.spin_kv_window.value()))
+        return data
+
+    def _set_kv_window_value(self, value: str) -> None:
+        raw = str(value or "").strip().lower()
+        idx = self.combo_kv_window.findData(raw) if raw in ("", "auto", *_KV_WINDOW_PRESETS) else -1
+        if idx < 0:
+            idx = self.combo_kv_window.findData(_CUSTOM)
+            try:
+                n = int(raw)
+            except ValueError:
+                n = 0
+            if 0 < n <= _MAX_KV_WINDOW:
+                self.spin_kv_window.setValue(n)
+            else:
+                idx = self.combo_kv_window.findData("")
+        self.combo_kv_window.setCurrentIndex(idx)
+        self._sync_kv_window_ui()
+
+    def _sync_kv_window_ui(self) -> None:
+        self.spin_kv_window.setVisible(self.combo_kv_window.currentData() == _CUSTOM)
+
+    def _on_kv_window_changed(self) -> None:
+        self._sync_kv_window_ui()
+        self.recompute_plan()
+
+    # ---- Advanced env overrides (extra_env) ----
+    def _make_env_chip(self, key: str, val: str, pr: str) -> QPushButton:
+        text = f"{key}={val}" + (f" · #{pr}" if pr else "")
+        btn = QPushButton(text)
+        btn.setProperty("variant", "chip")
+        btn.setProperty("active", "false")
+        if pr:
+            btn.setProperty("tone", "pr")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(lambda _=False, k=key, v=val: self._on_env_chip_clicked(k, v))
+        self._env_chip_buttons.append((btn, key, val, pr))
+        return btn
+
+    def _set_env_expanded(self, expanded: bool) -> None:
+        self.env_body.setVisible(bool(expanded))
+        arrow = "▼" if expanded else "►"
+        self.btn_env_toggle.setText(f"{arrow} {self._i18n.tr('editor.env.title')}")
+
+    def _add_env_row(self, key: str = "", val: str = "", *, focus: bool = False) -> _EnvRow:
+        t = self._i18n.tr
+        row_w = QWidget()
+        h = QHBoxLayout(row_w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        key_edit = QLineEdit(key)
+        key_edit.setProperty("mono", "true")
+        key_edit.setPlaceholderText(t("editor.env.key_ph"))
+        key_edit.setMinimumHeight(26)
+        eq = QLabel("=")
+        eq.setObjectName("mutedLabel")
+        val_edit = QLineEdit(val)
+        val_edit.setProperty("mono", "true")
+        val_edit.setPlaceholderText(t("editor.env.val_ph"))
+        val_edit.setMinimumHeight(26)
+        btn_rm = QPushButton("✕")
+        btn_rm.setProperty("variant", "ghost")
+        btn_rm.setFixedWidth(30)
+        btn_rm.setToolTip(t("editor.env.remove_tip"))
+        h.addWidget(key_edit, 3)
+        h.addWidget(eq)
+        h.addWidget(val_edit, 2)
+        h.addWidget(btn_rm)
+        row = _EnvRow(row_w, key_edit, val_edit, btn_rm)
+        key_edit.textChanged.connect(self._on_env_changed)
+        val_edit.textChanged.connect(self._on_env_changed)
+        btn_rm.clicked.connect(lambda _=False, r=row: self._remove_env_row(r))
+        self._env_rows.append(row)
+        self.env_rows_layout.addWidget(row_w)
+        if focus:
+            (val_edit if key else key_edit).setFocus()
+        self._on_env_changed()
+        return row
+
+    def _remove_env_row(self, row: _EnvRow) -> None:
+        if row not in self._env_rows:
+            return
+        self._env_rows.remove(row)
+        self.env_rows_layout.removeWidget(row.widget)
+        row.widget.setParent(None)
+        row.widget.deleteLater()
+        self._on_env_changed()
+
+    def _clear_env_rows(self) -> None:
+        for row in list(self._env_rows):
+            self.env_rows_layout.removeWidget(row.widget)
+            row.widget.setParent(None)
+            row.widget.deleteLater()
+        self._env_rows.clear()
+
+    def _set_env_rows(self, env: dict[str, str]) -> None:
+        prev = self._suppress_update
+        self._suppress_update = True
+        try:
+            self._clear_env_rows()
+            for k, v in (env or {}).items():
+                self._add_env_row(str(k), "" if v is None else str(v))
+        finally:
+            self._suppress_update = prev
+        self._refresh_env_status()
+
+    def _collect_extra_env(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for row in self._env_rows:
+            key = row.key_edit.text().strip()
+            if not key or not _ENV_KEY_RE.fullmatch(key):
+                continue
+            val = row.val_edit.text().strip()
+            if "\x00" in val:
+                continue
+            norm = _env_key_norm(key)
+            for existing in list(out.keys()):
+                if existing != key and _env_key_norm(existing) == norm:
+                    out.pop(existing, None)
+            out[key] = val
+        return out
+
+    def _refresh_env_status(self) -> None:
+        t = self._i18n.tr
+        blocking: list[str] = []
+        notices: list[str] = []
+        seen: dict[str, int] = {}
+        for i, row in enumerate(self._env_rows, start=1):
+            key = row.key_edit.text().strip()
+            val = row.val_edit.text()
+            bad_key = bool(key) and not _ENV_KEY_RE.fullmatch(key)
+            bad_val = "\x00" in val
+            if bad_key:
+                blocking.append(t("editor.env.err_key", row=i))
+            if bad_val:
+                blocking.append(t("editor.env.err_nul", row=i))
+            if key and not bad_key:
+                norm = _env_key_norm(key)
+                if norm in seen:
+                    notices.append(t("editor.env.err_dup", row=seen[norm]))
+                seen[norm] = i
+            for edit, invalid in ((row.key_edit, bad_key), (row.val_edit, bad_val)):
+                want = "true" if invalid else "false"
+                if edit.property("invalid") != want:
+                    edit.setProperty("invalid", want)
+                    _repolish(edit)
+        self._env_blocking_errors = blocking
+        msgs = blocking + notices
+        self.lbl_env_error.setObjectName("errorLabel" if blocking else "warningLabel")
+        _repolish(self.lbl_env_error)
+        self.lbl_env_error.setText("\n".join(msgs))
+        self.lbl_env_error.setVisible(bool(msgs))
+
+        env = self._collect_extra_env()
+        n_set = len(env)
+        if n_set > 0:
+            self.lbl_env_count.setObjectName("")
+            self.lbl_env_count.setProperty("pill", "info")
+            self.lbl_env_count.setText(t("editor.env.count", n=n_set))
+        else:
+            self.lbl_env_count.setObjectName("mutedLabel")
+            self.lbl_env_count.setProperty("pill", "")
+            self.lbl_env_count.setText(t("editor.env.none"))
+        _repolish(self.lbl_env_count)
+        present = {_env_key_norm(k) for k in env}
+        for btn, key, _val, _pr in self._env_chip_buttons:
+            want = "true" if _env_key_norm(key) in present else "false"
+            if btn.property("active") != want:
+                btn.setProperty("active", want)
+                _repolish(btn)
+
+    def _on_env_changed(self) -> None:
+        self._refresh_env_status()
+        self.recompute_plan()
+
+    def _on_env_add_clicked(self) -> None:
+        if not self.btn_env_toggle.isChecked():
+            self.btn_env_toggle.setChecked(True)
+        row = self._add_env_row(focus=True)
+        QTimer.singleShot(0, lambda: self._left_scroll.ensureWidgetVisible(row.widget))
+
+    def _on_env_chip_clicked(self, key: str, val: str) -> _EnvRow:
+        if not self.btn_env_toggle.isChecked():
+            self.btn_env_toggle.setChecked(True)
+        norm = _env_key_norm(key)
+        target: _EnvRow | None = None
+        for row in self._env_rows:
+            if _env_key_norm(row.key_edit.text().strip()) == norm:
+                target = row
+                row.val_edit.setFocus()
+                row.val_edit.selectAll()
+                break
+        if target is None:
+            for row in self._env_rows:
+                if not row.key_edit.text().strip() and not row.val_edit.text().strip():
+                    row.key_edit.setText(key)
+                    row.val_edit.setText(val)
+                    target = row
+                    break
+        if target is None:
+            target = self._add_env_row(key, val, focus=True)
+        row_widget = target.widget
+        QTimer.singleShot(0, lambda: self._left_scroll.ensureWidgetVisible(row_widget))
+        return target
 
     def _browse_heatmap_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, self._i18n.tr("run.moe.heatmap_dir"))
@@ -829,6 +1356,7 @@ class PresetEditorDialog(QDialog):
         hdir = self.edit_heatmap_dir.text().strip()
         if heatmap_mode != "off" and not hdir and self._default_heatmap_dir:
             hdir = self._default_heatmap_dir
+        moe_cache = int(self.spin_moe_cache.value())
 
         return LaunchConfig(
             model_path=model_path,
@@ -844,15 +1372,20 @@ class PresetEditorDialog(QDialog):
             moe_heatmap_dir=hdir if heatmap_mode != "off" else "",
             moe_expert_seed=seed,  # type: ignore[arg-type]
             n_cpu_moe=int(self.spin_ncmoe.value()) if moe_mode == "ncmoe" else None,
+            moe_cache_mib=moe_cache if moe_cache > 0 else None,
             use_mtp=self.chk_mtp.isChecked(),
             mtp_adaptive=self.chk_mtp_adaptive.isChecked(),
             mtp_draft_path=self.edit_mtp_path.text().strip(),
+            mtp_vocab_limit=self._mtp_vocab_value(),
+            mtp_vocab_balanced=self.chk_mtp_vocab_balanced.isChecked(),
+            mtp_vocab_fallback=self.chk_mtp_vocab_fallback.isChecked(),
             use_mmproj=self.chk_mmproj.isChecked() and bool((m and m.mmproj_path) or self._saved_mmproj_path),
             mmproj_path=(
                 (str(m.mmproj_path) if (m and m.mmproj_path) else self._saved_mmproj_path)
                 if self.chk_mmproj.isChecked()
                 else ""
             ),
+            mmproj_host_weights=self.chk_mmproj_host.isChecked(),
             context_size=int(self.spin_ctx.value()),
             kv_quant=str(self.combo_kv.currentData() or "k8v4"),  # type: ignore[arg-type]
             flash_attn=True,
@@ -861,8 +1394,10 @@ class PresetEditorDialog(QDialog):
             n_parallel=int(self.spin_np.value()),
             kv_unified=bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
             kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
+            kv_window=self._kv_window_value(),
             host=self.edit_host.text().strip() or "127.0.0.1",
             port=int(self.spin_port.value()),
+            extra_env=self._collect_extra_env(),
         )
 
     def export_config(self) -> dict[str, Any]:
@@ -877,6 +1412,7 @@ class PresetEditorDialog(QDialog):
                 effective_mmproj_path = str(m.mmproj_path)
             else:
                 effective_mmproj_path = self._saved_mmproj_path
+        moe_cache = int(self.spin_moe_cache.value())
         return normalize_preset_config({
             "model_path": effective_model_path,
             "preset": str(self._active_quick_preset),
@@ -890,13 +1426,18 @@ class PresetEditorDialog(QDialog):
             "moe_heatmap_dir": self.edit_heatmap_dir.text().strip(),
             "moe_expert_seed": str(self.combo_seed.currentData() or "auto"),
             "n_cpu_moe": int(self.spin_ncmoe.value()),
+            "moe_cache_mib": moe_cache if moe_cache > 0 else None,
             "batch_size": int(self.spin_batch.value()),
             "ubatch_size": int(self.spin_ubatch.value()),
             "use_mtp": bool(self.chk_mtp.isChecked()),
             "mtp_adaptive": bool(self.chk_mtp_adaptive.isChecked()),
             "mtp_draft_path": self.edit_mtp_path.text().strip(),
+            "mtp_vocab_limit": self._mtp_vocab_value(),
+            "mtp_vocab_balanced": bool(self.chk_mtp_vocab_balanced.isChecked()),
+            "mtp_vocab_fallback": bool(self.chk_mtp_vocab_fallback.isChecked()),
             "use_mmproj": bool(self.chk_mmproj.isChecked()),
             "mmproj_path": effective_mmproj_path,
+            "mmproj_host_weights": bool(self.chk_mmproj_host.isChecked()),
             "auto_mtp": bool(self.chk_auto_mtp.isChecked()),
             "context_size": int(self.spin_ctx.value()),
             "kv_quant": str(self.combo_kv.currentData() or "k8v4"),
@@ -904,8 +1445,10 @@ class PresetEditorDialog(QDialog):
             "n_parallel": int(self.spin_np.value()),
             "kv_unified": bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
             "kv_attendance_pool": bool(self.chk_kv_pool.isChecked() and self.chk_kv_pool.isEnabled()),
+            "kv_window": self._kv_window_value(),
             "host": self.edit_host.text().strip() or "127.0.0.1",
             "port": int(self.spin_port.value()),
+            "extra_env": self._collect_extra_env(),
         })
 
     def apply_config(self, cfg: dict[str, Any] | None) -> None:
@@ -966,6 +1509,13 @@ class PresetEditorDialog(QDialog):
             self.chk_mtp_adaptive.setChecked(norm["mtp_adaptive"])
             self.edit_mtp_path.setText(norm["mtp_draft_path"])
             self.chk_mmproj.setChecked(norm["use_mmproj"])
+            self.chk_mmproj_host.setChecked(bool(norm.get("mmproj_host_weights", False)))
+            self._set_mtp_vocab_value(int(norm.get("mtp_vocab_limit") or 0))
+            self.chk_mtp_vocab_balanced.setChecked(bool(norm.get("mtp_vocab_balanced", True)))
+            self.chk_mtp_vocab_fallback.setChecked(bool(norm.get("mtp_vocab_fallback", True)))
+            mcm = norm.get("moe_cache_mib")
+            self.spin_moe_cache.setValue(int(mcm) if mcm is not None else 0)
+            self._set_kv_window_value(str(norm.get("kv_window") or ""))
             self.chk_auto_mtp.setChecked(norm["auto_mtp"])
             _set_spin(self.spin_ctx, "context_size")
             raw_kv = str(norm["kv_quant"]).strip().lower()
@@ -983,8 +1533,12 @@ class PresetEditorDialog(QDialog):
             _set_spin(self.spin_port, "port")
         finally:
             self._suppress_update = False
+        self._set_env_rows(dict(norm.get("extra_env") or {}))
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
+        self._sync_mmproj_host_row()
+        self._sync_mtp_vocab_ui()
+        self._sync_kv_window_ui()
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
 
@@ -1057,7 +1611,7 @@ class PresetEditorDialog(QDialog):
             )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
-        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib
+        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib + b.mmproj_host_mib
         spill_gib = locked_mib / 1024.0
         lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
         ram_pct, ram_tone = compute_bar_pct_and_tone(locked_mib, ram_avail, normal_tone="info")
@@ -1115,6 +1669,8 @@ class PresetEditorDialog(QDialog):
         self.lbl_kv_live_tip.setVisible(bool(kv_tip))
         self.lbl_kv_live_totv_val.setText(f"{b.estimated_total_mib / 1024.0:.1f} / {b.usable_vram_mib / 1024.0:.1f} GiB")
         self.lbl_kv_live_totr_val.setText(f"{locked_mib / 1024.0:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
+        self._render_kv_window_hint(b.kv_pool_active)
+        self._render_moe_cache_hint(plan)
 
         is_zh = self._i18n.language == "zh"
         lines: list[str] = []
@@ -1134,6 +1690,40 @@ class PresetEditorDialog(QDialog):
         preview = ("\n".join(env_lines) + "\n\n" if env_lines else "") + cmd_str
         self.txt_cmd.setPlainText(preview)
 
+    def _render_kv_window_hint(self, pool_active: bool) -> None:
+        t = self._i18n.tr
+        kvw = self._kv_window_value()
+        msgs: list[str] = []
+        if kvw == "auto":
+            msgs.append(t("editor.kv.window_auto_warn"))
+        if kvw and pool_active:
+            msgs.append(t("editor.kv.window_pool_warn"))
+        self.lbl_kv_window_hint.setText("\n".join(msgs))
+        self._form_mtp.setRowVisible(self.lbl_kv_window_hint, bool(msgs))
+
+    def moe_cache_min_total(self) -> int:
+        active_devs, _ = normalize_devices(self._devices, self._selected_device_indices())
+        ts = self._current_plan.resolved_config.tensor_split if self._current_plan is not None else None
+        return moe_cache_min_total_mib(active_devs, ts)
+
+    def _render_moe_cache_hint(self, plan: DerivedPlan) -> None:
+        t = self._i18n.tr
+        active_devs, _ = normalize_devices(self._devices, self._selected_device_indices())
+        n_devs = max(1, len(active_devs))
+        min_total = moe_cache_min_total_mib(active_devs, plan.resolved_config.tensor_split)
+        val = int(self.spin_moe_cache.value())
+        moe_active = "-cmoe" in plan.argv or "-ncmoe" in plan.argv
+        if val > 0 and not moe_active:
+            obj, text = "warningLabel", t("editor.moe.cache_inert")
+        elif 0 < val < min_total:
+            obj, text = "errorLabel", t("editor.moe.cache_low", min=min_total)
+        else:
+            obj, text = "mutedLabel", t("editor.moe.cache_hint", n=n_devs, min=min_total)
+        if self.lbl_moe_cache_hint.objectName() != obj:
+            self.lbl_moe_cache_hint.setObjectName(obj)
+            _repolish(self.lbl_moe_cache_hint)
+        self.lbl_moe_cache_hint.setText(text)
+
     def _copy_cmd(self) -> None:
         QApplication.clipboard().setText(self.txt_cmd.toPlainText())
         self.btn_copy_cmd.setText(self._i18n.tr("common.copied"))
@@ -1144,6 +1734,12 @@ class PresetEditorDialog(QDialog):
         if not name:
             QMessageBox.warning(self, self.windowTitle(), self._i18n.tr("editor.error.no_name"))
             self.edit_name.setFocus()
+            return
+        self._refresh_env_status()
+        if self._env_blocking_errors:
+            if not self.btn_env_toggle.isChecked():
+                self.btn_env_toggle.setChecked(True)
+            QMessageBox.warning(self, self.windowTitle(), self._i18n.tr("editor.env.error_save"))
             return
         self.result_preset = LauncherPreset(
             id=self._preset_id,
@@ -1188,6 +1784,9 @@ class PresetEditorDialog(QDialog):
             ed_key = "pwiz.step1.edition_uncensored" if m.edition == "uncensored" else "pwiz.step1.edition_official"
             self.combo_model.setItemText(idx, f"{fam} · {t(ed_key)} · {q} ({size_gib:.1f} GiB)")
         self.chk_mmproj.setText(t("run.attach.mmproj"))
+        self.chk_mmproj_host.setText(t("opt.mmproj_host.label"))
+        self.chk_mmproj_host.setToolTip(t("opt.mmproj_host.tip", mib=self._mmproj_host_vram_mib))
+        self.lbl_mmproj_host_hint.setText(t("opt.mmproj_host.hint", mib=self._mmproj_host_vram_mib))
         self.chk_auto_mtp.setText(t("run.attach.mtp"))
         self.lbl_quick.setText(t("editor.quick.label"))
         for pid, key in _QUICK_PRESETS:
@@ -1228,6 +1827,10 @@ class PresetEditorDialog(QDialog):
         self.lbl_ncmoe.setText(t("run.moe.ncmoe"))
         self.lbl_batch.setText(t("run.moe.batch"))
         self.lbl_ubatch.setText(t("run.moe.ubatch"))
+        self.lbl_moe_cache.setText(t("editor.moe.cache"))
+        self.spin_moe_cache.setSpecialValueText(t("editor.moe.cache.auto"))
+        self.spin_moe_cache.setToolTip(t("editor.moe.cache_tip"))
+        self.lbl_moe_cache.setToolTip(t("editor.moe.cache_tip"))
 
         self.lbl_card_mtp.setText(t("run.card.mtp"))
         self.chk_mtp.setText(t("run.mtp.enable"))
@@ -1235,6 +1838,15 @@ class PresetEditorDialog(QDialog):
         self.lbl_mtp_path.setText(t("run.mtp.path"))
         self.edit_mtp_path.setPlaceholderText(t("run.mtp.path_ph"))
         self.btn_browse_mtp.setText(t("common.browse"))
+        self.lbl_mtp_vocab.setText(t("editor.mtp.vocab"))
+        self.lbl_mtp_vocab.setToolTip(t("editor.mtp.vocab_tip"))
+        self.combo_mtp_vocab.setToolTip(t("editor.mtp.vocab_tip"))
+        self.combo_mtp_vocab.setItemText(0, t("editor.mtp.vocab.off"))
+        self.combo_mtp_vocab.setItemText(self.combo_mtp_vocab.count() - 1, t("opt.custom"))
+        self.chk_mtp_vocab_balanced.setText(t("editor.mtp.vocab_balanced"))
+        self.chk_mtp_vocab_balanced.setToolTip(t("editor.mtp.vocab_balanced_tip"))
+        self.chk_mtp_vocab_fallback.setText(t("editor.mtp.vocab_fallback"))
+        self.chk_mtp_vocab_fallback.setToolTip(t("editor.mtp.vocab_fallback_tip"))
         self.lbl_kv_quant.setText(t("run.kv.quant"))
         kv_labels = {
             "fp16": t("pwiz.step3.kv_fp16"),
@@ -1250,6 +1862,12 @@ class PresetEditorDialog(QDialog):
         self.lbl_np.setText(t("run.kv.parallel"))
         self.chk_kv_unified.setText(t("pwiz.step3.kv_unified_label"))
         self.chk_kv_pool.setText(t("pwiz.step3.kv_pool_label"))
+        self.lbl_kv_window.setText(t("editor.kv.window"))
+        self.lbl_kv_window.setToolTip(t("editor.kv.window_tip"))
+        self.combo_kv_window.setToolTip(t("editor.kv.window_tip"))
+        self.combo_kv_window.setItemText(0, t("editor.kv.window.off"))
+        self.combo_kv_window.setItemText(1, t("editor.kv.window.auto"))
+        self.combo_kv_window.setItemText(self.combo_kv_window.count() - 1, t("opt.custom"))
         self.lbl_kv_live_vram_cap.setText(t("pwiz.step3.live_kv_vram"))
         self.lbl_kv_live_ram_cap.setText(t("pwiz.step3.live_kv_ram"))
         self.lbl_kv_live_totv_cap.setText(t("pwiz.step3.live_total_vram"))
@@ -1257,6 +1875,22 @@ class PresetEditorDialog(QDialog):
         self._sync_ctx_and_kvu_hints()
         self.lbl_host.setText(t("run.server.host"))
         self.lbl_port.setText(t("run.server.port"))
+
+        self._set_env_expanded(self.btn_env_toggle.isChecked())
+        self.lbl_env_desc.setText(t("editor.env.desc"))
+        self.btn_env_add.setText(t("editor.env.add"))
+        self.lbl_env_chips_merged.setText(t("editor.env.chips_merged"))
+        self.lbl_env_chips_pr.setText(t("editor.env.chips_pr"))
+        for btn, key, val, pr in self._env_chip_buttons:
+            if pr:
+                btn.setToolTip(t("editor.env.chip_tip_pr", name=key, val=val, pr=pr))
+            else:
+                btn.setToolTip(t("editor.env.chip_tip_merged", name=key, val=val))
+        for row in self._env_rows:
+            row.key_edit.setPlaceholderText(t("editor.env.key_ph"))
+            row.val_edit.setPlaceholderText(t("editor.env.val_ph"))
+            row.btn_remove.setToolTip(t("editor.env.remove_tip"))
+        self._refresh_env_status()
 
         self.lbl_card_budget.setText(t("run.card.budget"))
         self.lbl_b_vram.setText(t("run.budget.vram"))

@@ -2519,6 +2519,330 @@ class TestNativeGui(unittest.TestCase):
         finally:
             wiz.close()
 
+    def test_preset_editor_preserves_p0_p1_fields_and_diagnostics_argv_wiring(self) -> None:
+        from rdna_launcher.core.presets import LauncherPreset
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                devices = [
+                    HipDevice(id="ROCm0", index=0, name="R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=31000),
+                ]
+                model = _make_sample_model(tmp)
+                mm_path = str(tmp / "mmproj.gguf")
+                Path(mm_path).write_bytes(b"")
+                vr = win.view_run
+                vr.set_devices(devices)
+                vr.set_models([model])
+                vr.set_host_ram_available_mib(64 * 1024)
+
+                preset = LauncherPreset(
+                    id="p-preserve",
+                    name="Preserve All 7 Fields",
+                    config={
+                        "model_path": str(model.primary_path),
+                        "moe_offload_mode": "cmoe",
+                        "use_mtp": True,
+                        "mtp_draft_path": str(model.mtp_draft_path),
+                        "use_mmproj": True,
+                        "mmproj_path": mm_path,
+                        "extra_env": {"GGML_SCHED_PIPE_WDDM_CAP": "0", "MOE_CPU_MISS_POOL": "1"},
+                        "kv_window": "32768",
+                        "moe_cache_mib": 512,
+                        "mtp_vocab_limit": 16384,
+                        "mtp_vocab_balanced": False,
+                        "mtp_vocab_fallback": False,
+                        "mmproj_host_weights": True,
+                    },
+                )
+                dlg = vr.create_editor_dialog(preset)
+                try:
+                    exported = dlg.export_config()
+                    self.assertEqual(exported["extra_env"], {"GGML_SCHED_PIPE_WDDM_CAP": "0", "MOE_CPU_MISS_POOL": "1"})
+                    self.assertEqual(exported["kv_window"], "32768")
+                    self.assertEqual(exported["moe_cache_mib"], 512)
+                    self.assertEqual(exported["mtp_vocab_limit"], 16384)
+                    self.assertFalse(exported["mtp_vocab_balanced"])
+                    self.assertFalse(exported["mtp_vocab_fallback"])
+                    self.assertTrue(exported["mmproj_host_weights"])
+
+                    # Live preview build_config() / current_plan also preserves all 7 fields
+                    plan = dlg.current_plan
+                    self.assertIsNotNone(plan)
+                    assert plan is not None
+                    self.assertIn("--kv-window", plan.argv)
+                    self.assertIn("--moe-cache-mib", plan.argv)
+                    self.assertIn("--spec-draft-mtp-vocab", plan.argv)
+                    self.assertIn("--mmproj-host-weights", plan.argv)
+                    self.assertEqual(plan.env.get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                    self.assertEqual(plan.env.get("LLAMA_MTP_VOCAB_BALANCED"), "0")
+                    self.assertEqual(plan.env.get("LLAMA_MTP_VOCAB_FALLBACK"), "0")
+                finally:
+                    dlg.close()
+
+                # P2-1 wiring: MainWindow passes current launch_argv into diagnose_logs
+                win.server_mgr._command = ["llama-server.exe", "-m", "m.gguf", "--load-mode", "dio"]
+                self.assertEqual(win._current_launch_argv(), ["llama-server.exe", "-m", "m.gguf", "--load-mode", "dio"])
+                captured_items = []
+                orig_set = win.view_diagnostics.set_diagnosis_items
+                win.view_diagnostics.set_diagnosis_items = lambda items: (captured_items.extend(items), orig_set(items))  # type: ignore[method-assign]
+                win._diagnose_text_and_jump("")
+                self.assertIn("dio_unbounded_ple", {it.code for it in captured_items})
+            finally:
+                win.quit_application()
+
+    @staticmethod
+    def _hetero_devices() -> list[HipDevice]:
+        return [
+            HipDevice(id="ROCm0", index=0, name="R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=31000),
+            HipDevice(id="ROCm1", index=1, name="RX 7900 XTX", arch="gfx1100", vram_total_mib=24576, vram_free_mib=23800),
+        ]
+
+    @staticmethod
+    def _vision_model(tmp: Path) -> ModelEntry:
+        model = _make_sample_model(tmp)
+        mm = tmp / "mmproj-Qwen3-235B-f16.gguf"
+        mm.write_bytes(b"")
+        model.mmproj_path = mm  # type: ignore[assignment]
+        return model
+
+    def test_preset_editor_p0_p1_controls_live_widgets_validation_and_chips(self) -> None:
+        from unittest import mock
+
+        from rdna_launcher.core.presets import LauncherPreset
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            model = self._vision_model(tmp)
+            i18n = I18n("zh")
+            # Legacy JSON without any of the 7 new keys loads cleanly with defaults
+            legacy = LauncherPreset(
+                id="p-legacy",
+                name="Legacy",
+                config={
+                    "model_path": str(model.primary_path),
+                    "selected_devices": [0, 1],
+                    "split_mode": "layer",
+                    "moe_offload_mode": "cmoe",
+                    "use_mtp": True,
+                    "mtp_draft_path": str(model.mtp_draft_path),
+                },
+            )
+            dlg = PresetEditorDialog(
+                i18n, preset=legacy, models=[model], devices=self._hetero_devices(),
+                host_ram_available_mib=96 * 1024,
+            )
+            try:
+                exp = dlg.export_config()
+                self.assertIsNone(exp["moe_cache_mib"])
+                self.assertEqual(exp["mtp_vocab_limit"], 0)
+                self.assertTrue(exp["mtp_vocab_balanced"])
+                self.assertTrue(exp["mtp_vocab_fallback"])
+                self.assertFalse(exp["mmproj_host_weights"])
+                self.assertEqual(exp["kv_window"], "")
+                self.assertEqual(exp["extra_env"], {})
+                # Calm defaults: env section collapsed, vocab sub-options and KV-window hint hidden
+                self.assertFalse(dlg.env_body.isVisibleTo(dlg))
+                self.assertFalse(dlg._form_mtp.isRowVisible(dlg.row_mtp_vocab_opts))
+                self.assertFalse(dlg._form_mtp.isRowVisible(dlg.lbl_kv_window_hint))
+                self.assertIn("未设置", dlg.lbl_env_count.text())
+
+                # 1) Vision host weights: gated by Vision, feeds live budget + RAM breakdown
+                dlg.chk_mmproj.setChecked(False)
+                self.assertFalse(dlg.chk_mmproj_host.isEnabled())
+                dlg.chk_mmproj.setChecked(True)
+                self.assertTrue(dlg.chk_mmproj_host.isEnabled())
+                vram_before = dlg.current_plan.budget.estimated_total_mib
+                dlg.chk_mmproj_host.setChecked(True)
+                plan = dlg.current_plan
+                self.assertIn("--mmproj-host-weights", plan.argv)
+                self.assertGreater(plan.budget.mmproj_host_mib, 0)
+                self.assertLess(plan.budget.estimated_total_mib, vram_before)
+                self.assertIn("视觉权重", dlg.lbl_b_ram_breakdown.text())
+                self.assertTrue(dlg.export_config()["mmproj_host_weights"])
+
+                # 2) MTP vocab presets, custom value and balanced/fallback switches
+                dlg.combo_mtp_vocab.setCurrentIndex(dlg.combo_mtp_vocab.findData(65536))
+                self.assertTrue(dlg._form_mtp.isRowVisible(dlg.row_mtp_vocab_opts))
+                self.assertFalse(dlg.spin_mtp_vocab.isVisibleTo(dlg))
+                self.assertEqual(dlg.export_config()["mtp_vocab_limit"], 65536)
+                dlg.combo_mtp_vocab.setCurrentIndex(dlg.combo_mtp_vocab.findData(-1))
+                self.assertTrue(dlg.spin_mtp_vocab.isVisibleTo(dlg))
+                dlg.spin_mtp_vocab.setValue(12345)
+                dlg.chk_mtp_vocab_balanced.setChecked(False)
+                dlg.chk_mtp_vocab_fallback.setChecked(False)
+                plan = dlg.current_plan
+                self.assertEqual(plan.argv[plan.argv.index("--spec-draft-mtp-vocab") + 1], "12345")
+                self.assertEqual(plan.env.get("LLAMA_MTP_VOCAB_BALANCED"), "0")
+                self.assertEqual(plan.env.get("LLAMA_MTP_VOCAB_FALLBACK"), "0")
+                exp = dlg.export_config()
+                self.assertEqual(exp["mtp_vocab_limit"], 12345)
+                self.assertFalse(exp["mtp_vocab_balanced"])
+                self.assertFalse(exp["mtp_vocab_fallback"])
+
+                # 3) KV window: auto shows the --fit hint; custom integer round-trips
+                dlg.combo_kv_window.setCurrentIndex(dlg.combo_kv_window.findData("auto"))
+                self.assertTrue(dlg._form_mtp.isRowVisible(dlg.lbl_kv_window_hint))
+                self.assertIn("--fit", dlg.lbl_kv_window_hint.text())
+                plan = dlg.current_plan
+                self.assertEqual(plan.argv[plan.argv.index("--kv-window") + 1], "auto")
+                dlg.combo_kv_window.setCurrentIndex(dlg.combo_kv_window.findData("custom"))
+                dlg.spin_kv_window.setValue(40000)
+                self.assertFalse(dlg._form_mtp.isRowVisible(dlg.lbl_kv_window_hint))
+                self.assertEqual(dlg.export_config()["kv_window"], "40000")
+                plan = dlg.current_plan
+                self.assertEqual(plan.argv[plan.argv.index("--kv-window") + 1], "40000")
+
+                # 4) MoE cache TOTAL: split-aware minimum (32 + 24 GiB -> 150 MiB), blank = auto
+                self.assertEqual(dlg.moe_cache_min_total(), 150)
+                self.assertIn("150", dlg.lbl_moe_cache_hint.text())
+                dlg.spin_moe_cache.setValue(100)
+                self.assertEqual(dlg.lbl_moe_cache_hint.objectName(), "errorLabel")
+                self.assertNotIn("--moe-cache-mib", dlg.current_plan.argv)
+                dlg.spin_moe_cache.setValue(4096)
+                self.assertEqual(dlg.lbl_moe_cache_hint.objectName(), "mutedLabel")
+                self.assertIn("--moe-cache-mib", dlg.current_plan.argv)
+                self.assertEqual(dlg.export_config()["moe_cache_mib"], 4096)
+                dlg.spin_moe_cache.setValue(0)
+                self.assertIsNone(dlg.export_config()["moe_cache_mib"])
+                self.assertEqual(dlg.spin_moe_cache.text(), "自动")
+                dlg.spin_moe_cache.setValue(4096)
+
+                # 5) Quick-pick chip inserts a row (expanding the section) and never duplicates
+                dlg._on_env_chip_clicked("GGML_SCHED_PIPE_WDDM_CAP", "0")
+                self.assertTrue(dlg.env_body.isVisibleTo(dlg))
+                self.assertEqual(len(dlg._env_rows), 1)
+                dlg._on_env_chip_clicked("GGML_SCHED_PIPE_WDDM_CAP", "0")
+                self.assertEqual(len(dlg._env_rows), 1)
+                chip_btn = next(b for b, k, _v, _p in dlg._env_chip_buttons if k == "MOE_CPU_MISS_POOL")
+                chip_btn.click()
+                self.assertEqual(len(dlg._env_rows), 2)
+                self.assertEqual(chip_btn.property("active"), "true")
+                self.assertEqual(dlg.current_plan.env.get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                self.assertEqual(dlg.current_plan.env.get("MOE_CPU_MISS_POOL"), "1")
+                self.assertIn("2", dlg.lbl_env_count.text())
+
+                # 6) Invalid key: inline error, excluded from export, save blocked without crashing
+                bad = dlg._add_env_row("1BAD-KEY", "x")
+                self.assertEqual(bad.key_edit.property("invalid"), "true")
+                self.assertTrue(dlg.lbl_env_error.isVisibleTo(dlg))
+                self.assertEqual(dlg.lbl_env_error.objectName(), "errorLabel")
+                self.assertNotIn("1BAD-KEY", dlg.export_config()["extra_env"])
+                with mock.patch("rdna_launcher.gui.preset_editor.QMessageBox.warning") as warn:
+                    dlg._on_save_clicked()
+                    warn.assert_called_once()
+                self.assertIsNone(dlg.result_preset)
+                bad.key_edit.setText("LLAMA_FIT_DRAFT_BALANCE")
+                bad.val_edit.setText("0")
+                self.assertEqual(bad.key_edit.property("invalid"), "false")
+                self.assertFalse(dlg.lbl_env_error.isVisibleTo(dlg))
+                dlg._remove_env_row(dlg._env_rows[1])
+                self.assertEqual(len(dlg._env_rows), 2)
+
+                dlg._on_save_clicked()
+                saved = dlg.result_preset
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(
+                    saved.config["extra_env"],
+                    {"GGML_SCHED_PIPE_WDDM_CAP": "0", "LLAMA_FIT_DRAFT_BALANCE": "0"},
+                )
+                expect_saved = {
+                    "kv_window": "40000",
+                    "moe_cache_mib": 4096,
+                    "mtp_vocab_limit": 12345,
+                    "mtp_vocab_balanced": False,
+                    "mtp_vocab_fallback": False,
+                    "mmproj_host_weights": True,
+                }
+                for k, v in expect_saved.items():
+                    self.assertEqual(saved.config[k], v, k)
+            finally:
+                dlg.close()
+
+            # Round-trip: reopening the saved preset restores every live widget
+            dlg2 = PresetEditorDialog(
+                i18n, preset=saved, models=[model], devices=self._hetero_devices(),
+                host_ram_available_mib=96 * 1024,
+            )
+            try:
+                exp2 = dlg2.export_config()
+                for k in ("extra_env", *expect_saved.keys()):
+                    self.assertEqual(exp2[k], saved.config[k], k)
+                self.assertEqual(dlg2.combo_mtp_vocab.currentData(), -1)
+                self.assertEqual(dlg2.combo_kv_window.currentData(), "custom")
+                self.assertFalse(dlg2.env_body.isVisibleTo(dlg2))
+                i18n.set_language("en")
+                self.assertIn("Advanced Env Overrides", dlg2.btn_env_toggle.text())
+                self.assertIn("2 set", dlg2.lbl_env_count.text())
+                self.assertIn("TOTAL", dlg2.lbl_moe_cache.text())
+                self.assertEqual(dlg2.combo_mtp_vocab.itemText(0), "No limit")
+            finally:
+                dlg2.close()
+
+    def test_preset_wizard_mmproj_host_weights_updates_locked_ram_and_export(self) -> None:
+        from rdna_launcher.derive.budget import estimate_vram_budget
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            model = self._vision_model(tmp)
+            wiz = PresetWizardDialog(
+                I18n("zh"), models=[model], devices=self._hetero_devices(),
+                host_ram_available_mib=96 * 1024, allow_dxgi_fallback=False,
+            )
+            try:
+                wiz.select_model(model)
+                wiz.set_step(2)
+                wiz.chk_mmproj.setChecked(True)
+                self.assertTrue(wiz.row_mmproj_host.isVisibleTo(wiz))
+                self.assertFalse(wiz.chk_mmproj_host.isChecked())
+                ram_before = wiz.lbl_s3_tot_ram_val.text()
+                vram_before = wiz.lbl_s3_tot_vram_val.text()
+                wiz.chk_mmproj_host.setChecked(True)
+                self.assertNotEqual(wiz.lbl_s3_tot_ram_val.text(), ram_before)
+                self.assertNotEqual(wiz.lbl_s3_tot_vram_val.text(), vram_before)
+                self.assertTrue(wiz.export_config()["mmproj_host_weights"])
+                self.assertTrue(wiz.build_config().mmproj_host_weights)
+                devs, cfg = wiz._build_step3_budget_config()
+                assert cfg is not None
+                self.assertTrue(cfg.mmproj_host_weights)
+                # P2-R3: Step 3 locked RAM readout = KV RAM + MoE spill + mmproj host weights
+                b = estimate_vram_budget(cfg, devs, model.info, host_ram_available_mib=96 * 1024)
+                self.assertGreater(b.mmproj_host_mib, 0)
+                locked = b.kv_ram_mib + b.estimated_host_spill_mib + b.mmproj_host_mib
+                self.assertTrue(wiz.lbl_s3_tot_ram_val.text().startswith(f"{locked / 1024.0:.1f} / 96.0 GiB"))
+
+                # Unchecking Vision hides the option and drops it from export
+                wiz.chk_mmproj.setChecked(False)
+                self.assertFalse(wiz.row_mmproj_host.isVisibleTo(wiz))
+                self.assertFalse(wiz.export_config()["mmproj_host_weights"])
+                # Wizard stays beginner-focused: no extra_env / moe-cache override controls
+                self.assertFalse(hasattr(wiz, "spin_moe_cache"))
+                self.assertFalse(hasattr(wiz, "btn_env_toggle"))
+            finally:
+                wiz.close()
+
+    def test_p0_p1_i18n_keys_translated_in_both_languages(self) -> None:
+        import re as _re
+
+        from rdna_launcher.gui.i18n import STRINGS
+
+        prefixes = ("opt.", "editor.env.", "editor.mtp.vocab", "editor.kv.window", "editor.moe.cache", "pwiz.step4.ram_mmproj")
+        zh_new = {k for k in STRINGS["zh"] if k.startswith(prefixes)}
+        en_new = {k for k in STRINGS["en"] if k.startswith(prefixes)}
+        self.assertGreaterEqual(len(zh_new), 35)
+        self.assertEqual(zh_new, en_new)
+        cjk = _re.compile(r"[一-鿿]")
+        for k in sorted(en_new):
+            self.assertTrue(STRINGS["en"][k].strip(), k)
+            self.assertIsNone(cjk.search(STRINGS["en"][k]), f"untranslated EN text for {k}")
+            self.assertNotEqual(STRINGS["zh"][k], STRINGS["en"][k], f"zh not localized for {k}")
+
 
 if __name__ == "__main__":
     unittest.main()

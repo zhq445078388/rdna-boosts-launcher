@@ -181,7 +181,15 @@ def estimate_vram_budget(
     recurrent_state_mib = _estimate_recurrent_state_mib(config, model)
     scratch_mib = _estimate_compute_scratch_mib(config, c)
     mtp_mib = c.mtp_draft_default_mib if (config.use_mtp and config.mtp_draft_path) else 0
-    mmproj_mib = c.mmproj_default_mib if (config.use_mmproj and config.mmproj_path) else 0
+    mmproj_host_mib = 0
+    if config.use_mmproj and config.mmproj_path:
+        if config.mmproj_host_weights:
+            mmproj_mib = min(c.mmproj_default_mib, c.mmproj_host_weights_vram_mib) if c.mmproj_default_mib > 0 else 0
+            mmproj_host_mib = max(0, c.mmproj_default_mib - mmproj_mib)
+        else:
+            mmproj_mib = c.mmproj_default_mib
+    else:
+        mmproj_mib = 0
 
     estimated_total = model_weights_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + mmproj_mib
     headroom = usable_vram_mib - estimated_total
@@ -194,7 +202,7 @@ def estimate_vram_budget(
     moe_spill_active = False
     host_spill_mib = 0
     rec_lme_gib: int | None = None
-    ram_for_moe_mib = max(0, int(host_ram_available_mib) - kv_ram_mib)
+    ram_for_moe_mib = max(0, int(host_ram_available_mib) - kv_ram_mib - mmproj_host_mib)
 
     if total_vram_mib > 0 and estimated_total <= usable_vram_mib:
         fit_mode = "full_vram"
@@ -213,7 +221,7 @@ def estimate_vram_budget(
             host_spill_mib = max(0, estimated_total - usable_vram_mib)
             wddm_shared_risk = True
 
-    total_pinned_mib = host_spill_mib + kv_ram_mib
+    total_pinned_mib = host_spill_mib + kv_ram_mib + mmproj_host_mib
     host_ram_overflow = bool(host_ram_available_mib > 0 and total_pinned_mib > host_ram_available_mib)
     if host_ram_overflow:
         wddm_shared_risk = True
@@ -241,6 +249,7 @@ def estimate_vram_budget(
         moe_spill_active=moe_spill_active,
         recurrent_state_mib=recurrent_state_mib,
         ple_host_mib=ple_host_mib,
+        mmproj_host_mib=mmproj_host_mib,
         kv_unified=bool(config.kv_unified and max(1, int(config.n_parallel)) > 1),
         kv_vram_mib=kv_vram_mib,
         kv_ram_mib=kv_ram_mib,

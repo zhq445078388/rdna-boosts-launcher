@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import os
+import re
 
 from ..hardware.devices import HipDevice
 from ..models.gguf import GgufInfo
@@ -9,6 +11,40 @@ from .budget import estimate_vram_budget
 from .calibration import CalibrationConstants, resolve_kv_pair
 from .resolve import apply_preset, compute_tensor_split_weights, normalize_devices, recommended_split_mode
 from .types import DerivedPlan, FlagExplanation, LaunchConfig
+
+_MAX_KV_WINDOW = 2147483647
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+MOE_CACHE_MIN_MIB_PER_DEVICE = 64
+
+
+def moe_cache_min_total_mib(
+    active_devices: list[HipDevice],
+    tensor_split: list[float] | None = None,
+) -> int:
+    """Smallest `--moe-cache-mib` TOTAL that still gives every device >= 64 MiB.
+
+    Upstream divides the TOTAL proportionally to the split weights, so the
+    lightest device sets the floor: ceil(64 * sum(w) / min(w)). Falls back to
+    64 * n_devices when weights are missing, mismatched, or non-positive.
+    """
+    n_devs = max(1, len(active_devices))
+    floor_mib = MOE_CACHE_MIN_MIB_PER_DEVICE * n_devs
+    if len(active_devices) < 2:
+        return floor_mib
+    weights = tensor_split if tensor_split is not None else compute_tensor_split_weights(active_devices)
+    if not weights or len(weights) != len(active_devices):
+        weights = compute_tensor_split_weights(active_devices)
+    if not weights or len(weights) != len(active_devices):
+        return floor_mib
+    try:
+        vals = [float(w) for w in weights]
+    except (TypeError, ValueError):
+        return floor_mib
+    if any(not math.isfinite(w) or w <= 0.0 for w in vals):
+        return floor_mib
+    # Small epsilon so rounded equal weights (e.g. 0.33 x 3) do not ceil up by one MiB.
+    split_aware = math.ceil(MOE_CACHE_MIN_MIB_PER_DEVICE * sum(vals) / min(vals) - 1e-6)
+    return max(floor_mib, int(split_aware))
 
 
 def derive_launch_plan(
@@ -129,6 +165,44 @@ def derive_launch_plan(
     elif resolved.kv_attendance_pool and not budget.kv_pool_eligible:
         reason = budget.kv_pool_reason_zh or budget.kv_pool_reason_en or "not eligible"
         warnings.append(f"--kv-attendance-pool on skipped: {reason}")
+
+    # Universal sliding-window KV offload (--kv-window auto|<N>); do NOT emit Linux-only LLAMA_KV_STAGE_HSA.
+    raw_kv_window = str(resolved.kv_window or "").strip()
+    if raw_kv_window:
+        kvw_lower = raw_kv_window.lower()
+        kvw_val: str | None = None
+        if kvw_lower == "auto":
+            kvw_val = "auto"
+        elif raw_kv_window.isascii() and raw_kv_window.isdigit():
+            n_kvw = int(raw_kv_window)
+            if 0 < n_kvw <= _MAX_KV_WINDOW:
+                kvw_val = str(n_kvw)
+            else:
+                warnings.append(
+                    f"Invalid kv_window={resolved.kv_window!r} ignored; expected 'auto' or an integer in 1..{_MAX_KV_WINDOW}."
+                )
+        else:
+            warnings.append(
+                f"Invalid kv_window={resolved.kv_window!r} ignored; expected 'auto' or an integer in 1..{_MAX_KV_WINDOW}."
+            )
+        if kvw_val is not None:
+            argv += ["--kv-window", kvw_val]
+            _note(
+                "--kv-window",
+                kvw_val,
+                f"启用通用滑动窗口 KV 卸载（--kv-window {kvw_val}）。",
+                f"Enable universal sliding-window KV offload (--kv-window {kvw_val}).",
+            )
+            if kvw_val == "auto":
+                warnings.append(
+                    "--kv-window auto requires upstream --fit (which this launcher does not emit), "
+                    "so llama-server will decline 'auto' and keep KV fully resident; specify an explicit positive integer instead."
+                )
+            if budget.kv_pool_active:
+                warnings.append(
+                    "Both --kv-attendance-pool on and --kv-window are set: upstream treats them as alternatives "
+                    "and will decline one (use --kv-attendance-pool for qwen4exp sparse attention or --kv-window for universal sliding-window offload)."
+                )
 
     # YaRN RoPE extension when requested context exceeds model native context_length
     native_ctx = int(model.context_length) if (model and model.context_length and model.context_length > 0) else 0
@@ -257,14 +331,21 @@ def derive_launch_plan(
                     )
                 req_gib = int(math.floor(requested_raw))
                 kv_ram_gib = budget.kv_ram_mib / 1024.0
-                avail_for_lme_gib = max(0.0, host_ram_gib - kv_ram_gib) if host_ram_gib > 0 else 0.0
+                mmproj_host_gib = budget.mmproj_host_mib / 1024.0
+                pinned_other_gib = kv_ram_gib + mmproj_host_gib
+                avail_for_lme_gib = max(0.0, host_ram_gib - pinned_other_gib) if host_ram_gib > 0 else 0.0
                 if req_gib <= 0:
                     warnings.append("Truncated lme_gib is 0; falling back to '-lme auto'.")
                     lme_mode = "auto"
                 elif host_ram_gib > 0 and req_gib >= avail_for_lme_gib:
-                    if kv_ram_gib > 0:
+                    if pinned_other_gib > 0:
+                        pinned_label = (
+                            "pinned KV/mmproj RAM"
+                            if (kv_ram_gib > 0 and mmproj_host_gib > 0)
+                            else ("pinned mmproj RAM" if mmproj_host_gib > 0 else "pinned KV RAM")
+                        )
                         warnings.append(
-                            f"Requested -lme {req_gib} GiB + pinned KV RAM ({kv_ram_gib:.1f} GiB) >= "
+                            f"Requested -lme {req_gib} GiB + {pinned_label} ({pinned_other_gib:.1f} GiB) >= "
                             f"available host RAM ({host_ram_gib:.1f} GiB); remaining RAM for -lme is "
                             f"{avail_for_lme_gib:.1f} GiB. Falling back to '-lme auto'."
                         )
@@ -276,10 +357,15 @@ def derive_launch_plan(
                         )
                     lme_mode = "auto"
                 else:
-                    if host_ram_gib > 0 and (req_gib + kv_ram_gib) >= host_ram_gib * c.host_warn_frac:
-                        if kv_ram_gib > 0:
+                    if host_ram_gib > 0 and (req_gib + pinned_other_gib) >= host_ram_gib * c.host_warn_frac:
+                        if pinned_other_gib > 0:
+                            pinned_label = (
+                                "pinned KV/mmproj RAM"
+                                if (kv_ram_gib > 0 and mmproj_host_gib > 0)
+                                else ("pinned mmproj RAM" if mmproj_host_gib > 0 else "pinned KV RAM")
+                            )
                             warnings.append(
-                                f"Requested -lme {req_gib} GiB + pinned KV RAM ({kv_ram_gib:.1f} GiB) is >= "
+                                f"Requested -lme {req_gib} GiB + {pinned_label} ({pinned_other_gib:.1f} GiB) is >= "
                                 f"{int(c.host_warn_frac * 100)}% of available host RAM ({host_ram_gib:.1f} GiB); "
                                 "upstream accepts this with a warning."
                             )
@@ -360,6 +446,49 @@ def derive_launch_plan(
                 f"Set MoE expert cache seeding strategy to '{resolved.moe_expert_seed}'.",
             )
 
+    # Explicit TOTAL MoE expert cache budget (--moe-cache-mib, #640 / r634-r642:
+    # sets MOE_EXPERT_CACHE_MIB_TOTAL divided proportionally across host-expert devices; >= 64 MiB/device or abort)
+    if resolved.moe_cache_mib is not None:
+        cache_mib = int(resolved.moe_cache_mib)
+        if not (use_cmoe or use_ncmoe):
+            warnings.append(
+                f"moe_cache_mib={cache_mib} ignored: --moe-cache-mib is inert when MoE host-expert offload "
+                "(-cmoe / -ncmoe) is inactive."
+            )
+        else:
+            n_devs = max(1, len(active_devices))
+            min_total_mib = moe_cache_min_total_mib(active_devices, resolved.tensor_split)
+            if cache_mib < min_total_mib:
+                per_dev_mib = cache_mib / float(n_devs)
+                split_note = (
+                    " split-aware: the lightest split share must still get 64 MiB"
+                    if min_total_mib > 64 * n_devs
+                    else ""
+                )
+                warnings.append(
+                    f"moe_cache_mib={cache_mib} is a TOTAL across {n_devs} active device(s) "
+                    f"(~{per_dev_mib:.1f} MiB/device avg), below the upstream minimum of 64 MiB/device "
+                    f"(minimum total {min_total_mib} MiB for {n_devs} GPU(s){';' if split_note else ''}{split_note}; "
+                    "upstream r634+ #640 aborts instead of clamping); --moe-cache-mib not emitted."
+                )
+            else:
+                argv += ["--moe-cache-mib", str(cache_mib)]
+                per_dev_avg = cache_mib / float(n_devs)
+                if cache_mib < 2048 * n_devs:
+                    _note(
+                        "--moe-cache-mib",
+                        str(cache_mib),
+                        f"显式设置跨 {n_devs} 张宿主专家设备共享的 MoE 专家缓存总预算为 {cache_mib} MiB（按各设备宿主专家比例分配，均约 {per_dev_avg:.0f} MiB/卡，每卡须 ≥ 64 MiB；上游 r634+ #640 会优先按显式小份额调整 Slab 下限，仅当 Slab 路径仍无法承载时才回退至无 Slab 普通路径）。",
+                        f"Explicitly set TOTAL MoE expert cache budget to {cache_mib} MiB across {n_devs} active device(s) (divided proportionally across host-expert devices, ~{per_dev_avg:.0f} MiB/device; each device requires >= 64 MiB). Upstream r634+ #640 follows explicit small shares and falls back to the plain (no-slab) path only if the slab path still cannot host it.",
+                    )
+                else:
+                    _note(
+                        "--moe-cache-mib",
+                        str(cache_mib),
+                        f"显式设置跨 {n_devs} 张宿主专家设备共享的 MoE 专家缓存总预算为 {cache_mib} MiB（按各设备宿主专家比例分配，每卡须 ≥ 64 MiB）。",
+                        f"Explicitly set TOTAL MoE expert cache budget to {cache_mib} MiB across {n_devs} active device(s) (divided proportionally across host-expert devices; each device requires >= 64 MiB).",
+                    )
+
     # MTP speculative decoding
     if resolved.use_mtp and resolved.mtp_draft_path:
         spec_type = "draft-mtp-adaptive" if resolved.mtp_adaptive else "draft-mtp"
@@ -370,6 +499,31 @@ def derive_launch_plan(
             f"启用 MTP 投机解码（{spec_type}）并挂载独立草稿模型。",
             f"Enable MTP speculative decoding ({spec_type}) with standalone draft model.",
         )
+        vocab_limit = int(resolved.mtp_vocab_limit or 0)
+        if vocab_limit > 0:
+            argv += ["--spec-draft-mtp-vocab", str(vocab_limit)]
+            _note(
+                "--spec-draft-mtp-vocab",
+                str(vocab_limit),
+                f"限制 MTP 草稿头词表至多 {vocab_limit} 行（默认启用均衡子集；仅当 LLAMA_MTP_VOCAB_BALANCED=0 时退回旧版 id < {vocab_limit} 前缀规则，上游 r623+ #624）。",
+                f"Limit MTP draft head vocabulary to up to {vocab_limit} rows (script-balanced subset by default; legacy id < {vocab_limit} prefix only when LLAMA_MTP_VOCAB_BALANCED=0; upstream r623+ #624).",
+            )
+        if resolved.mtp_vocab_balanced is False:
+            env["LLAMA_MTP_VOCAB_BALANCED"] = "0"
+            _note(
+                "LLAMA_MTP_VOCAB_BALANCED",
+                "0",
+                "关闭 MTP 词表均衡分配（上游默认 1）。",
+                "Disable balanced MTP draft vocabulary partitioning (upstream default 1).",
+            )
+        if resolved.mtp_vocab_fallback is False:
+            env["LLAMA_MTP_VOCAB_FALLBACK"] = "0"
+            _note(
+                "LLAMA_MTP_VOCAB_FALLBACK",
+                "0",
+                "关闭 MTP 词表截断未命中时的完整词表回退（上游默认 1）。",
+                "Disable full-vocab fallback on MTP truncated-vocab miss (upstream default 1).",
+            )
 
     # Vision projector
     if resolved.use_mmproj and resolved.mmproj_path:
@@ -380,24 +534,115 @@ def derive_launch_plan(
             "挂载视觉投影权重（mmproj）以启用多模态输入。",
             "Attach vision projector (mmproj) for multimodal input.",
         )
+        if resolved.mmproj_host_weights:
+            argv.append("--mmproj-host-weights")
+            if budget.mmproj_overhead_mib > 0:
+                _note(
+                    "--mmproj-host-weights",
+                    "enabled",
+                    f"将视觉投影权重驻留系统内存，显存仅保留约 {budget.mmproj_overhead_mib} MiB 用于暂存/归一化与工作区（PR #647 / 上游 r641+）。",
+                    f"Keep vision projector weights in host RAM, reserving ~{budget.mmproj_overhead_mib} MiB VRAM for staging/norm/bias/workspace (PR #647 / upstream r641+).",
+                )
+            else:
+                _note(
+                    "--mmproj-host-weights",
+                    "enabled",
+                    "将视觉投影权重驻留系统内存，以降低显存占用（PR #647 / 上游 r641+）。",
+                    "Keep vision projector weights in host RAM to reduce VRAM usage (PR #647 / upstream r641+).",
+                )
 
     # Extra raw arguments
     if resolved.extra_args:
         argv.extend(str(a) for a in resolved.extra_args if str(a).strip())
 
+    # Generic extra environment variable passthrough (applied after derived env vars so user overrides win)
+    if resolved.extra_env:
+        if not isinstance(resolved.extra_env, dict):
+            warnings.append(
+                f"Invalid extra_env of type {type(resolved.extra_env).__name__} ignored; expected dict[str, str]."
+            )
+        else:
+            for raw_key, raw_val in resolved.extra_env.items():
+                key = str(raw_key).strip()
+                if not key:
+                    continue
+                if not _ENV_KEY_RE.fullmatch(key):
+                    warnings.append(
+                        f"Invalid extra_env key {key!r} ignored; must match ^[A-Za-z_][A-Za-z0-9_]*$."
+                    )
+                    continue
+                val = "" if raw_val is None else str(raw_val).strip()
+                if not val:
+                    continue
+                if "\x00" in val:
+                    warnings.append(
+                        f"Invalid extra_env value for {key!r} containing NUL byte ignored."
+                    )
+                    continue
+
+                existing_key: str | None = None
+                if key in env:
+                    existing_key = key
+                elif os.name == "nt":
+                    key_upper = key.upper()
+                    for ek in list(env.keys()):
+                        if ek.upper() == key_upper:
+                            existing_key = ek
+                            break
+
+                overridden = existing_key is not None
+                target_key = existing_key if existing_key is not None else key
+                env[target_key] = val
+
+                if overridden:
+                    notes = [
+                        FlagExplanation(
+                            flag=n.flag,
+                            value=n.value,
+                            reason_zh=f"[已被 extra_env 覆盖] {n.reason_zh}",
+                            reason_en=f"[Superseded by extra_env] {n.reason_en}",
+                        )
+                        if (n.flag == target_key or (os.name == "nt" and n.flag.upper() == target_key.upper()))
+                        else n
+                        for n in notes
+                    ]
+                    _note(
+                        target_key,
+                        val,
+                        f"用户自定义环境变量覆盖（extra_env）：将 {target_key} 设为 {val}。",
+                        f"User custom environment override (extra_env): set {target_key}={val}.",
+                    )
+                else:
+                    _note(
+                        target_key,
+                        val,
+                        f"用户自定义环境变量透传（extra_env）：设置 {target_key}={val}。",
+                        f"User custom environment passthrough (extra_env): set {target_key}={val}.",
+                    )
+
+                if target_key.upper() == "HIP_VISIBLE_DEVICES":
+                    warnings.append(
+                        f"extra_env sets HIP_VISIBLE_DEVICES={val!r}, overriding launcher GPU device selection."
+                    )
+
     # Budget warnings
-    total_pinned_mib = budget.estimated_host_spill_mib + budget.kv_ram_mib
+    total_pinned_mib = budget.estimated_host_spill_mib + budget.kv_ram_mib + budget.mmproj_host_mib
     if budget.fit_mode == "oom_risk" and budget.estimated_total_mib > budget.usable_vram_mib:
         warnings.append(
             f"Estimated VRAM requirement ({budget.estimated_total_mib} MiB) exceeds usable VRAM "
             f"({budget.usable_vram_mib} MiB). Consider enabling -cmoe + -lme auto or lowering -c."
         )
     if budget.wddm_shared_risk or (
-        budget.host_ram_available_mib > 0 and budget.kv_ram_mib > budget.host_ram_available_mib * c.host_warn_frac
+        budget.host_ram_available_mib > 0 and total_pinned_mib > budget.host_ram_available_mib * c.host_warn_frac
     ):
+        ram_parts = [
+            f"MoE spill {budget.estimated_host_spill_mib} MiB",
+            f"KV RAM {budget.kv_ram_mib} MiB",
+        ]
+        if budget.mmproj_host_mib > 0:
+            ram_parts.append(f"mmproj host {budget.mmproj_host_mib} MiB")
         warnings.append(
-            f"Estimated pinned host RAM ({total_pinned_mib} MiB: "
-            f"MoE spill {budget.estimated_host_spill_mib} MiB + KV RAM {budget.kv_ram_mib} MiB) "
+            f"Estimated pinned host RAM ({total_pinned_mib} MiB: {' + '.join(ram_parts)}) "
             f"approaches/exceeds available host RAM ({budget.host_ram_available_mib} MiB); "
             "WDDM shared memory thrashing may occur."
         )

@@ -727,6 +727,379 @@ class TestDeriveEngine(unittest.TestCase):
         auto_tensor, _ = should_auto_enable_kv_pool(b_tensor)
         self.assertFalse(auto_tensor)
 
+    def test_extra_env_passthrough_override_order_and_blank_key_skip(self) -> None:
+        cfg = LaunchConfig(
+            model_path="moe.gguf",
+            preset="single_gpu_spill",
+            moe_heatmap_mode="on",
+            use_mtp=True,
+            mtp_draft_path="mtp.gguf",
+            mtp_vocab_balanced=False,
+            extra_env={
+                "  ": "ignored",
+                "": "ignored_too",
+                "EMPTY_VAL": "   ",
+                "A=B": "bad_eq",
+                "BAD\x00KEY": "bad_nul_key",
+                "GOOD_KEY_NUL_VAL": "bad\x00val",
+                "MOE_EXPERT_HEATMAP": "0",
+                "LLAMA_MTP_VOCAB_BALANCED": "1",
+                "GGML_SCHED_PIPE_WDDM_CAP": "0",
+                "MOE_CPU_MISS_POOL": "1",
+            },
+        )
+        plan = derive_launch_plan(cfg, [_r9700(0)], _moe_model(48.0), host_ram_available_mib=64 * 1024)
+        self.assertNotIn("", plan.env)
+        self.assertNotIn("  ", plan.env)
+        self.assertNotIn("EMPTY_VAL", plan.env)
+        self.assertNotIn("A=B", plan.env)
+        self.assertNotIn("BAD\x00KEY", plan.env)
+        self.assertNotIn("GOOD_KEY_NUL_VAL", plan.env)
+        self.assertTrue(any("A=B" in w for w in plan.warnings))
+        self.assertTrue(any("NUL" in w for w in plan.warnings))
+        # extra_env runs AFTER derived env vars and overrides them
+        self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP"), "0")
+        self.assertEqual(plan.env.get("LLAMA_MTP_VOCAB_BALANCED"), "1")
+        self.assertEqual(plan.env.get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+        self.assertEqual(plan.env.get("MOE_CPU_MISS_POOL"), "1")
+        note_flags = {n.flag for n in plan.notes}
+        self.assertIn("GGML_SCHED_PIPE_WDDM_CAP", note_flags)
+        self.assertIn("MOE_CPU_MISS_POOL", note_flags)
+        # Earlier derived note for overridden var must be marked superseded
+        hm_notes = [n for n in plan.notes if n.flag == "MOE_EXPERT_HEATMAP"]
+        self.assertEqual(len(hm_notes), 2)
+        self.assertIn("Superseded by extra_env", hm_notes[0].reason_en)
+        self.assertEqual(hm_notes[1].value, "0")
+
+        # Non-dict extra_env degrades gracefully with warning instead of AttributeError
+        p_nondict = derive_launch_plan(
+            LaunchConfig(model_path="dense.gguf", extra_env=["A=1"]),  # type: ignore[arg-type]
+            [_r9700(0)],
+            _dense_model(12.0),
+        )
+        self.assertTrue(any("extra_env" in w for w in p_nondict.warnings))
+
+        # HIP_VISIBLE_DEVICES override emits explicit warning
+        p_hip = derive_launch_plan(
+            LaunchConfig(model_path="dense.gguf", selected_devices=[0], extra_env={"HIP_VISIBLE_DEVICES": "1"}),
+            [_r9700(0), _r9700(1)],
+            _dense_model(12.0),
+        )
+        self.assertEqual(p_hip.env.get("HIP_VISIBLE_DEVICES"), "1")
+        self.assertTrue(any("HIP_VISIBLE_DEVICES" in w for w in p_hip.warnings))
+
+        # Windows case-insensitive override replaces existing casing without duplicate keys
+        import os
+
+        if os.name == "nt":
+            p_ci = derive_launch_plan(
+                LaunchConfig(
+                    model_path="moe.gguf",
+                    preset="single_gpu_spill",
+                    moe_heatmap_mode="on",
+                    extra_env={"moe_expert_heatmap": "0"},
+                ),
+                [_r9700(0)],
+                _moe_model(48.0),
+                host_ram_available_mib=64 * 1024,
+            )
+            self.assertEqual(p_ci.env.get("MOE_EXPERT_HEATMAP"), "0")
+            self.assertNotIn("moe_expert_heatmap", p_ci.env)
+
+    def test_mmproj_host_weights_argv_and_vram_reduction(self) -> None:
+        from rdna_launcher.derive.calibration import CalibrationConstants
+
+        # Model sized right near usable VRAM (~31744 MiB on single R9700) so 900 MiB mmproj
+        # triggers oom_risk when on GPU, but PR #647 measured 320 MiB VRAM reserve fits in full_vram!
+        near_full = _dense_model(29.0)  # ~29696 MiB + ~1280 MiB scratch + ~104 MiB KV
+        cfg_gpu = LaunchConfig(
+            model_path="dense.gguf",
+            preset="full_vram_fast",
+            context_size=2048,
+            kv_quant="k8v4",
+            use_mmproj=True,
+            mmproj_path="mmproj.gguf",
+            mmproj_host_weights=False,
+        )
+        plan_gpu = derive_launch_plan(cfg_gpu, [_r9700(0)], near_full)
+        self.assertIn("--mmproj", plan_gpu.argv)
+        self.assertNotIn("--mmproj-host-weights", plan_gpu.argv)
+        self.assertEqual(plan_gpu.budget.mmproj_overhead_mib, 900)
+        self.assertEqual(plan_gpu.budget.mmproj_host_mib, 0)
+        self.assertEqual(plan_gpu.budget.fit_mode, "oom_risk")
+
+        cfg_host = LaunchConfig(
+            model_path="dense.gguf",
+            preset="full_vram_fast",
+            context_size=2048,
+            kv_quant="k8v4",
+            use_mmproj=True,
+            mmproj_path="mmproj.gguf",
+            mmproj_host_weights=True,
+        )
+        plan_host = derive_launch_plan(cfg_host, [_r9700(0)], near_full, host_ram_available_mib=16 * 1024)
+        self.assertIn("--mmproj", plan_host.argv)
+        self.assertIn("--mmproj-host-weights", plan_host.argv)
+        self.assertEqual(plan_host.budget.mmproj_overhead_mib, 320)
+        self.assertEqual(plan_host.budget.mmproj_host_mib, 580)
+        self.assertEqual(plan_host.budget.fit_mode, "full_vram")
+        self.assertFalse(plan_host.budget.host_ram_overflow)
+        self.assertTrue(any(n.flag == "--mmproj-host-weights" for n in plan_host.notes))
+
+        # Tight host RAM (< mmproj_host_mib=580 MiB) flips host_ram_overflow & fit_mode="oom_risk"
+        plan_tight_ram = derive_launch_plan(
+            LaunchConfig(
+                model_path="dense.gguf",
+                preset="full_vram_fast",
+                context_size=2048,
+                kv_quant="k8v4",
+                use_mmproj=True,
+                mmproj_path="mmproj.gguf",
+                mmproj_host_weights=True,
+            ),
+            [_r9700(0)],
+            _dense_model(12.0),
+            host_ram_available_mib=500,
+        )
+        self.assertEqual(plan_tight_ram.budget.mmproj_host_mib, 580)
+        self.assertTrue(plan_tight_ram.budget.host_ram_overflow)
+        self.assertTrue(plan_tight_ram.budget.wddm_shared_risk)
+        self.assertEqual(plan_tight_ram.budget.fit_mode, "oom_risk")
+        self.assertTrue(any("mmproj host 580 MiB" in w for w in plan_tight_ram.warnings))
+
+        # Tiny projector never inflates above mmproj_default_mib; zero calibration never says "~0 MiB VRAM"
+        plan_tiny = derive_launch_plan(
+            cfg_host,
+            [_r9700(0)],
+            _dense_model(12.0),
+            cal=CalibrationConstants(mmproj_default_mib=128),
+        )
+        self.assertEqual(plan_tiny.budget.mmproj_overhead_mib, 128)
+        self.assertEqual(plan_tiny.budget.mmproj_host_mib, 0)
+
+        plan_zero = derive_launch_plan(
+            cfg_host,
+            [_r9700(0)],
+            _dense_model(12.0),
+            cal=CalibrationConstants(mmproj_default_mib=0),
+        )
+        mm_note = next(n for n in plan_zero.notes if n.flag == "--mmproj-host-weights")
+        self.assertNotIn("~0 MiB", mm_note.reason_en)
+        self.assertNotIn("0 MiB", mm_note.reason_zh)
+
+    def test_kv_window_valid_auto_invalid_and_attendance_pool_warning(self) -> None:
+        # Valid integer
+        p_num = derive_launch_plan(
+            LaunchConfig(model_path="dense.gguf", kv_window="32768"),
+            [_r9700(0)],
+            _dense_model(12.0),
+        )
+        self.assertIn("--kv-window", p_num.argv)
+        self.assertEqual(p_num.argv[p_num.argv.index("--kv-window") + 1], "32768")
+        self.assertNotIn("LLAMA_KV_STAGE_HSA", p_num.env)
+
+        # Valid "auto" emits flag + warns that --fit is required by upstream
+        p_auto = derive_launch_plan(
+            LaunchConfig(model_path="dense.gguf", kv_window="AUTO"),
+            [_r9700(0)],
+            _dense_model(12.0),
+        )
+        self.assertEqual(p_auto.argv[p_auto.argv.index("--kv-window") + 1], "auto")
+        self.assertNotIn("LLAMA_KV_STAGE_HSA", p_auto.env)
+        self.assertTrue(any("--fit" in w for w in p_auto.warnings))
+
+        # Invalid values (including unicode digits & > INT32_MAX) -> warn & skip with no ValueError
+        for bad in ("0", "-1024", "abc", "12.5", "\u00b2", "2147483648"):
+            p_bad = derive_launch_plan(
+                LaunchConfig(model_path="dense.gguf", kv_window=bad),
+                [_r9700(0)],
+                _dense_model(12.0),
+            )
+            self.assertNotIn("--kv-window", p_bad.argv)
+            self.assertTrue(any("kv_window" in w for w in p_bad.warnings), f"expected warning for {bad!r}")
+
+        # Combined with active --kv-attendance-pool on -> emit alternatives warning
+        q4 = GgufInfo(
+            path=Path("q4.gguf"),
+            architecture="qwen4exp",
+            block_count=40,
+            full_attention_interval=4,
+            kv_layer_count=10,
+            context_length=1048576,
+            embedding_length=2048,
+            head_count=16,
+            head_count_kv=2,
+            key_length=256,
+            value_length=256,
+            is_moe=True,
+            compress_ratios=[4 if (i + 1) % 4 == 0 else 0 for i in range(40)],
+            indexer_top_k=2048,
+            dense_and_emb_bytes=int(3.02 * 1024 ** 3),
+            expert_bytes=int(16.88 * 1024 ** 3),
+            ple_bytes=int(10.73 * 1024 ** 3),
+            total_size_bytes=int(30.63 * 1024 ** 3),
+        )
+        p_both = derive_launch_plan(
+            LaunchConfig(
+                model_path="q4.gguf",
+                context_size=1048576,
+                kv_quant="k8v4",
+                kv_attendance_pool=True,
+                kv_window="32768",
+            ),
+            [_r9700(0)],
+            q4,
+            host_ram_available_mib=64 * 1024,
+        )
+        self.assertIn("--kv-attendance-pool", p_both.argv)
+        self.assertIn("--kv-window", p_both.argv)
+        self.assertTrue(
+            any("--kv-attendance-pool" in w and "--kv-window" in w and "alternatives" in w.lower() for w in p_both.warnings)
+        )
+
+    def test_mtp_vocab_limit_and_kill_switches(self) -> None:
+        # Default balanced=True, fallback=True, limit=0 -> no vocab flag and no env pollution
+        p_def = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", use_mtp=True, mtp_draft_path="mtp.gguf"),
+            [_r9700(0)],
+            _moe_model(20.0),
+        )
+        self.assertNotIn("--spec-draft-mtp-vocab", p_def.argv)
+        self.assertNotIn("LLAMA_MTP_VOCAB_BALANCED", p_def.env)
+        self.assertNotIn("LLAMA_MTP_VOCAB_FALLBACK", p_def.env)
+
+        # Active limit + both kill-switches disabled
+        p_custom = derive_launch_plan(
+            LaunchConfig(
+                model_path="moe.gguf",
+                use_mtp=True,
+                mtp_draft_path="mtp.gguf",
+                mtp_vocab_limit=16384,
+                mtp_vocab_balanced=False,
+                mtp_vocab_fallback=False,
+            ),
+            [_r9700(0)],
+            _moe_model(20.0),
+        )
+        self.assertEqual(p_custom.argv[p_custom.argv.index("--spec-draft-mtp-vocab") + 1], "16384")
+        self.assertEqual(p_custom.env.get("LLAMA_MTP_VOCAB_BALANCED"), "0")
+        self.assertEqual(p_custom.env.get("LLAMA_MTP_VOCAB_FALLBACK"), "0")
+        vocab_note = next(n for n in p_custom.notes if n.flag == "--spec-draft-mtp-vocab")
+        self.assertIn("rows", vocab_note.reason_en.lower())
+        self.assertIn("script-balanced", vocab_note.reason_en.lower())
+        self.assertIn("LLAMA_MTP_VOCAB_BALANCED=0", vocab_note.reason_en)
+
+    def test_moe_cache_mib_small_budget_and_validation(self) -> None:
+        # Single GPU: below 64 MiB -> warning and NOT emitted
+        p_low = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", moe_cache_mib=32),
+            [_r9700(0)],
+            _moe_model(48.0),
+        )
+        self.assertNotIn("--moe-cache-mib", p_low.argv)
+        self.assertTrue(any("64 MiB" in w and "TOTAL" in w for w in p_low.warnings))
+
+        # Single GPU: 64 MiB (sub-2048 MiB) -> emitted with TOTAL & plain (no-slab) conditional fallback note
+        p_64 = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", moe_cache_mib=64),
+            [_r9700(0)],
+            _moe_model(48.0),
+        )
+        self.assertEqual(p_64.argv[p_64.argv.index("--moe-cache-mib") + 1], "64")
+        mcm_notes = [n for n in p_64.notes if n.flag == "--moe-cache-mib"]
+        self.assertEqual(len(mcm_notes), 1)
+        self.assertIn("TOTAL", mcm_notes[0].reason_en)
+        self.assertIn("no-slab", mcm_notes[0].reason_en.lower())
+        self.assertIn("only if", mcm_notes[0].reason_en.lower())
+
+        # Single GPU: >= 2048 MiB -> emitted without no-slab fallback note
+        p_4096 = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", moe_cache_mib=4096),
+            [_r9700(0)],
+            _moe_model(48.0),
+        )
+        self.assertEqual(p_4096.argv[p_4096.argv.index("--moe-cache-mib") + 1], "4096")
+        mcm_notes_big = [n for n in p_4096.notes if n.flag == "--moe-cache-mib"]
+        self.assertEqual(len(mcm_notes_big), 1)
+        self.assertIn("TOTAL", mcm_notes_big[0].reason_en)
+        self.assertNotIn("no-slab", mcm_notes_big[0].reason_en.lower())
+
+        # 2-GPU: 64 MiB TOTAL gives 32 MiB/device (< 64) -> warns & skips; 128 MiB TOTAL emits
+        p_2gpu_low = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", preset="dual_gpu_moe", moe_offload_mode="cmoe", moe_cache_mib=64),
+            [_r9700(0), _r9700(1)],
+            _moe_model(48.0),
+            host_ram_available_mib=96 * 1024,
+        )
+        self.assertNotIn("--moe-cache-mib", p_2gpu_low.argv)
+        self.assertTrue(any("128 MiB" in w and "2 GPU" in w for w in p_2gpu_low.warnings))
+
+        p_2gpu_ok = derive_launch_plan(
+            LaunchConfig(model_path="moe.gguf", preset="dual_gpu_moe", moe_offload_mode="cmoe", moe_cache_mib=128),
+            [_r9700(0), _r9700(1)],
+            _moe_model(48.0),
+            host_ram_available_mib=96 * 1024,
+        )
+        self.assertEqual(p_2gpu_ok.argv[p_2gpu_ok.argv.index("--moe-cache-mib") + 1], "128")
+        mcm_2gpu = next(n for n in p_2gpu_ok.notes if n.flag == "--moe-cache-mib")
+        self.assertIn("TOTAL", mcm_2gpu.reason_en)
+        self.assertIn("2 active device", mcm_2gpu.reason_en)
+
+        # Dense / moe_offload_mode="none" -> flag is inert, must warn & skip emitting
+        p_dense_inert = derive_launch_plan(
+            LaunchConfig(model_path="dense.gguf", moe_offload_mode="none", moe_cache_mib=256),
+            [_r9700(0)],
+            _dense_model(12.0),
+        )
+        self.assertNotIn("--moe-cache-mib", p_dense_inert.argv)
+        self.assertTrue(any("inert" in w for w in p_dense_inert.warnings))
+
+    def test_moe_cache_mib_split_aware_minimum_heterogeneous_gpus(self) -> None:
+        from rdna_launcher.derive.rdna_derive import moe_cache_min_total_mib
+
+        gpu_24 = HipDevice(
+            id="ROCm1", index=1, name="AMD Radeon RX 7900 XTX", arch="gfx1100",
+            vram_total_mib=24576, vram_free_mib=24000,
+        )
+        hetero = [_r9700(0), gpu_24]
+        # 32 GiB + 24 GiB -> weights ~[0.571, 0.429] -> ceil(64 / 0.429) = 150 MiB TOTAL
+        self.assertEqual(moe_cache_min_total_mib(hetero), 150)
+        # Equal cards keep the simple 64 * n floor (incl. rounded 0.33 x 3 weights)
+        self.assertEqual(moe_cache_min_total_mib([_r9700(0), _r9700(1)]), 128)
+        self.assertEqual(moe_cache_min_total_mib([_r9700(0), _r9700(1), _r9700(2)]), 192)
+        self.assertEqual(moe_cache_min_total_mib([_r9700(0)]), 64)
+        # Explicit custom split is honoured; invalid / zero weights fall back to 64 * n
+        self.assertEqual(moe_cache_min_total_mib(hetero, [3.0, 1.0]), 256)
+        self.assertEqual(moe_cache_min_total_mib(hetero, [1.0, 0.0]), 128)
+
+        cfg_kwargs = dict(model_path="moe.gguf", preset="dual_gpu_moe", moe_offload_mode="cmoe")
+        p_low = derive_launch_plan(
+            LaunchConfig(**cfg_kwargs, moe_cache_mib=140),
+            hetero,
+            _moe_model(48.0),
+            host_ram_available_mib=96 * 1024,
+        )
+        self.assertNotIn("--moe-cache-mib", p_low.argv)
+        warn = next(w for w in p_low.warnings if "moe_cache_mib=140" in w)
+        self.assertIn("150 MiB", warn)
+        self.assertIn("split-aware", warn)
+
+        p_ok = derive_launch_plan(
+            LaunchConfig(**cfg_kwargs, moe_cache_mib=150),
+            hetero,
+            _moe_model(48.0),
+            host_ram_available_mib=96 * 1024,
+        )
+        self.assertEqual(p_ok.argv[p_ok.argv.index("--moe-cache-mib") + 1], "150")
+
+    def test_backward_compat_defaults_emit_no_new_flags_or_env(self) -> None:
+        p = derive_launch_plan(LaunchConfig(model_path="dense.gguf"), [_r9700(0)], _dense_model(12.0))
+        self.assertNotIn("--mmproj-host-weights", p.argv)
+        self.assertNotIn("--kv-window", p.argv)
+        self.assertNotIn("--spec-draft-mtp-vocab", p.argv)
+        self.assertNotIn("--moe-cache-mib", p.argv)
+        self.assertEqual(p.env, {})
+
 
 if __name__ == "__main__":
     unittest.main()

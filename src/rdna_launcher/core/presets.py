@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -36,6 +37,23 @@ VALID_KV_QUANTS = frozenset({
     "iq4_nl",
     "f8_e4m3",
 })
+_MAX_KV_WINDOW = 2147483647
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$", re.ASCII)
+
+
+def _safe_bool(val: Any, default: bool) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("0", "false", "no", "off", ""):
+            return False
+        if low in ("1", "true", "yes", "on"):
+            return True
+        return default
+    return bool(val)
 
 
 def default_preset_config(
@@ -57,13 +75,18 @@ def default_preset_config(
         "moe_heatmap_dir": "",
         "moe_expert_seed": "auto",
         "n_cpu_moe": 0,
+        "moe_cache_mib": None,
         "batch_size": 2048,
         "ubatch_size": 512,
         "use_mtp": False,
         "mtp_adaptive": True,
         "mtp_draft_path": "",
+        "mtp_vocab_limit": 0,
+        "mtp_vocab_balanced": True,
+        "mtp_vocab_fallback": True,
         "use_mmproj": False,
         "mmproj_path": "",
+        "mmproj_host_weights": False,
         "auto_mtp": False,
         "context_size": 32768,
         "kv_quant": "k8v4",
@@ -71,8 +94,10 @@ def default_preset_config(
         "n_parallel": 1,
         "kv_unified": False,
         "kv_attendance_pool": False,
+        "kv_window": "",
         "host": str(host or "127.0.0.1").strip() or "127.0.0.1",
         "port": int(port) if 1 <= int(port) <= 65535 else 8080,
+        "extra_env": {},
     }
 
 
@@ -134,25 +159,69 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["moe_expert_seed"] = seed if seed in VALID_SEEDS else "auto"
 
     base["n_cpu_moe"] = _safe_int(raw.get("n_cpu_moe"), 0, 0, 256)
+    raw_mcm = raw.get("moe_cache_mib")
+    if raw_mcm is None or isinstance(raw_mcm, bool) or (isinstance(raw_mcm, str) and not raw_mcm.strip()):
+        base["moe_cache_mib"] = None
+    else:
+        try:
+            mcm_val = int(raw_mcm)
+        except (TypeError, ValueError):
+            mcm_val = None
+        base["moe_cache_mib"] = max(1, min(1048576, mcm_val)) if (mcm_val is not None and mcm_val >= 1) else None
+
     base["batch_size"] = _safe_int(raw.get("batch_size"), 2048, 64, 16384)
     base["ubatch_size"] = _safe_int(raw.get("ubatch_size"), 512, 32, 4096)
 
-    base["use_mtp"] = bool(raw.get("use_mtp", False))
-    base["mtp_adaptive"] = bool(raw.get("mtp_adaptive", True))
+    base["use_mtp"] = _safe_bool(raw.get("use_mtp"), False)
+    base["mtp_adaptive"] = _safe_bool(raw.get("mtp_adaptive"), True)
     base["mtp_draft_path"] = str(raw.get("mtp_draft_path") or "").strip()
-    base["use_mmproj"] = bool(raw.get("use_mmproj", False))
+    base["mtp_vocab_limit"] = _safe_int(raw.get("mtp_vocab_limit"), 0, 0, 1000000)
+    base["mtp_vocab_balanced"] = _safe_bool(raw.get("mtp_vocab_balanced"), True)
+    base["mtp_vocab_fallback"] = _safe_bool(raw.get("mtp_vocab_fallback"), True)
+    base["use_mmproj"] = _safe_bool(raw.get("use_mmproj"), False)
     base["mmproj_path"] = str(raw.get("mmproj_path") or "").strip()
-    base["auto_mtp"] = bool(raw.get("auto_mtp", False))
+    base["mmproj_host_weights"] = _safe_bool(raw.get("mmproj_host_weights"), False)
+    base["auto_mtp"] = _safe_bool(raw.get("auto_mtp"), False)
 
     base["context_size"] = _safe_int(raw.get("context_size"), 32768, 512, 1048576)
     kvq = str(raw.get("kv_quant") or "k8v4").strip().lower()
     base["kv_quant"] = kvq if kvq in VALID_KV_QUANTS else "k8v4"
-    base["flash_attn"] = bool(raw.get("flash_attn", True))
+    base["flash_attn"] = _safe_bool(raw.get("flash_attn"), True)
     base["n_parallel"] = _safe_int(raw.get("n_parallel"), 1, 1, 32)
-    base["kv_unified"] = bool(raw.get("kv_unified", False))
-    base["kv_attendance_pool"] = bool(raw.get("kv_attendance_pool", False))
+    base["kv_unified"] = _safe_bool(raw.get("kv_unified"), False)
+    base["kv_attendance_pool"] = _safe_bool(raw.get("kv_attendance_pool"), False)
+    raw_kvw = raw.get("kv_window")
+    if isinstance(raw_kvw, bool) or raw_kvw is None:
+        base["kv_window"] = ""
+    else:
+        kvw = str(raw_kvw).strip().lower()
+        if kvw == "auto":
+            base["kv_window"] = "auto"
+        elif kvw.isascii() and kvw.isdigit():
+            n_kvw = int(kvw)
+            base["kv_window"] = str(n_kvw) if (0 < n_kvw <= _MAX_KV_WINDOW) else ""
+        else:
+            base["kv_window"] = ""
     base["host"] = str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     base["port"] = _safe_int(raw.get("port"), 8080, 1, 65535)
+
+    raw_env = raw.get("extra_env")
+    clean_env: dict[str, str] = {}
+    if isinstance(raw_env, dict):
+        for k, v in raw_env.items():
+            key = str(k).strip()
+            if not key or not _ENV_KEY_RE.fullmatch(key):
+                continue
+            val = "" if v is None else str(v).strip()
+            if "\x00" in val:
+                continue
+            if os.name == "nt":
+                key_upper = key.upper()
+                for existing in list(clean_env.keys()):
+                    if existing != key and existing.upper() == key_upper:
+                        clean_env.pop(existing, None)
+            clean_env[key] = val
+    base["extra_env"] = clean_env
     return base
 
 
@@ -253,11 +322,16 @@ def preset_to_launch_config(
         moe_heatmap_dir=hdir if heatmap_mode != "off" else "",
         moe_expert_seed=cfg["moe_expert_seed"],  # type: ignore[arg-type]
         n_cpu_moe=int(cfg["n_cpu_moe"]) if moe_mode == "ncmoe" else None,
+        moe_cache_mib=int(cfg["moe_cache_mib"]) if cfg.get("moe_cache_mib") is not None else None,
         use_mtp=use_mtp,
         mtp_adaptive=bool(cfg.get("mtp_adaptive", True)),
         mtp_draft_path=mtp_draft_path,
+        mtp_vocab_limit=int(cfg.get("mtp_vocab_limit", 0)),
+        mtp_vocab_balanced=bool(cfg.get("mtp_vocab_balanced", True)),
+        mtp_vocab_fallback=bool(cfg.get("mtp_vocab_fallback", True)),
         use_mmproj=use_mmproj,
         mmproj_path=mmproj_path if use_mmproj else "",
+        mmproj_host_weights=bool(cfg.get("mmproj_host_weights", False)),
         context_size=int(cfg["context_size"]),
         kv_quant=cfg["kv_quant"],  # type: ignore[arg-type]
         flash_attn=bool(cfg["flash_attn"]),
@@ -266,8 +340,10 @@ def preset_to_launch_config(
         n_parallel=int(cfg["n_parallel"]),
         kv_unified=bool(cfg.get("kv_unified", False)),
         kv_attendance_pool=bool(cfg.get("kv_attendance_pool", False)),
+        kv_window=str(cfg.get("kv_window") or ""),
         host=str(cfg["host"]),
         port=int(cfg["port"]),
+        extra_env=dict(cfg.get("extra_env") or {}),
     )
 
 

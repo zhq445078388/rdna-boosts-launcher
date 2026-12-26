@@ -983,8 +983,17 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, self.i18n.tr("app.title"), str(exc))
 
+    def _current_launch_argv(self) -> list[str] | None:
+        cmd = self.server_mgr.status().command
+        if cmd:
+            return list(cmd)
+        plan = self.view_run.current_plan
+        if plan is not None and plan.argv:
+            return list(plan.argv)
+        return None
+
     def _diagnose_text_and_jump(self, text: str) -> None:
-        items = diagnose_logs(text)
+        items = diagnose_logs(text, launch_argv=self._current_launch_argv())
         self.view_diagnostics.set_diagnosis_items(items)
         self.set_page(3)
 
@@ -992,6 +1001,7 @@ class MainWindow(QMainWindow):
         logs = self.server_mgr.get_logs()
         if not logs:
             logs = self.view_run.txt_logs.toPlainText().splitlines()
+        launch_argv = self._current_launch_argv()
         active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
         bin_dir_str = str(active.bin_dir) if active is not None else ""
 
@@ -1003,7 +1013,12 @@ class MainWindow(QMainWindow):
                     rt_issues = rt.to_dict()
             strays = self.server_mgr.find_stray_servers()
             stray_pids = [int(d["pid"]) for d in strays if isinstance(d, dict) and d.get("pid")]
-            return diagnose_logs(logs, runtime_issues=rt_issues, stray_pids=stray_pids or None)
+            return diagnose_logs(
+                logs,
+                runtime_issues=rt_issues,
+                stray_pids=stray_pids or None,
+                launch_argv=launch_argv,
+            )
 
         self._run_async(_collect, on_ok=self.view_diagnostics.set_diagnosis_items)
 
