@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import threading
 import time
 import urllib.error
@@ -22,6 +23,37 @@ _CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming buffer
 _NOTIFY_INTERVAL_S = 0.2
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _CONTENT_RANGE_UNSAT_RE = re.compile(r"^bytes\s+\*/(\d+)$", re.IGNORECASE)
+DISK_SPACE_MARGIN = 1.05
+
+
+def query_free_disk_bytes(path: Path | str | None) -> int | None:
+    """Return free disk space in bytes for path, walking up to the first existing ancestor."""
+    if path is None:
+        return None
+    try:
+        p = Path(path).expanduser()
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
+        cur = p
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        if not cur.exists():
+            return None
+        return int(shutil.disk_usage(cur).free)
+    except OSError:
+        return None
+
+
+def required_download_bytes(total_bytes: int) -> int:
+    """Return required disk bytes with 5% safety headroom (total_bytes * 1.05)."""
+    if total_bytes <= 0:
+        return 0
+    return int(round(total_bytes * DISK_SPACE_MARGIN))
 
 
 @dataclass(frozen=True)
