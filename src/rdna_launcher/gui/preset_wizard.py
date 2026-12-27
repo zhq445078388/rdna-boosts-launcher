@@ -98,6 +98,80 @@ def resolve_fit_badge(budget: VramBudget, tr: Callable[[str], str]) -> tuple[str
     return tr(f"run.budget.fit.{budget.fit_mode}"), tone
 
 
+def resolve_budget_verdict(budget: VramBudget, tr: Callable[[str], str]) -> tuple[str, str, str]:
+    """Return plain-language ``(title, advice, tone)`` consistent with ``resolve_fit_badge``."""
+    ram_over = bool(budget.host_ram_overflow)
+    if ram_over or budget.fit_mode == "oom_risk":
+        return tr("budget.verdict.oom.title"), tr("budget.verdict.oom.advice"), "error"
+    if budget.wddm_shared_risk:
+        return tr("budget.verdict.ram_tight.title"), tr("budget.verdict.ram_tight.advice"), "warn"
+    if budget.fit_mode == "moe_spill" or budget.moe_spill_active or budget.estimated_host_spill_mib > 0:
+        return tr("budget.verdict.moe_spill.title"), tr("budget.verdict.moe_spill.advice"), "warn"
+    return tr("budget.verdict.full_vram.title"), tr("budget.verdict.full_vram.advice"), "ok"
+
+
+def compute_quant_recommendations(
+    quant_gpu_bytes: dict[str, int],
+    total_vram_mib: int,
+) -> dict[str, tuple[str, bool]]:
+    """Roughly classify quant options against available GPU VRAM.
+
+    This is an intentional rough estimate (GPU weight size * 1.15 + 1 GiB headroom
+    for KV cache, compute scratch, and per-card reserve) used only for Step 1 quick
+    badges. Detailed per-layer / KV / RAM budgeting happens in Steps 3 and 4.
+
+    Returns ``{quant_key: (speed_tag, is_recommended)}`` where ``speed_tag`` is
+    ``"fast"`` (fits in VRAM) or ``"ram"`` (needs host RAM spill). Returns ``{}``
+    when ``total_vram_mib <= 0`` (GPU VRAM unavailable).
+    """
+    if total_vram_mib <= 0 or not quant_gpu_bytes:
+        return {}
+    fitting: list[tuple[str, int]] = []
+    all_items: list[tuple[str, int]] = []
+    status: dict[str, str] = {}
+    for q, gbytes in quant_gpu_bytes.items():
+        size_bytes = max(0, int(gbytes))
+        est_mib = (size_bytes / (1024.0 ** 2)) * 1.15 + 1024.0
+        fits = est_mib <= float(total_vram_mib)
+        status[q] = "fast" if fits else "ram"
+        all_items.append((q, size_bytes))
+        if fits:
+            fitting.append((q, size_bytes))
+    if fitting:
+        rec_key = max(fitting, key=lambda kv: kv[1])[0]
+    else:
+        rec_key = min(all_items, key=lambda kv: kv[1])[0]
+    return {q: (status[q], q == rec_key) for q in quant_gpu_bytes}
+
+
+class BudgetVerdictBanner(QFrame):
+    """Reusable plain-language conclusion banner shared by PresetWizard & PresetEditor."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("verdictBanner", "ok")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(2)
+        self.lbl_title = QLabel()
+        self.lbl_title.setObjectName("verdictTitle")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_advice = QLabel()
+        self.lbl_advice.setObjectName("verdictAdvice")
+        self.lbl_advice.setWordWrap(True)
+        lay.addWidget(self.lbl_title)
+        lay.addWidget(self.lbl_advice)
+
+    def update_verdict(self, budget: VramBudget, tr: Callable[[str], str]) -> tuple[str, str, str]:
+        title, advice, tone = resolve_budget_verdict(budget, tr)
+        self.lbl_title.setText(title)
+        self.lbl_advice.setText(advice)
+        self.lbl_advice.setVisible(bool(advice))
+        self.setProperty("verdictBanner", tone)
+        _repolish(self)
+        return title, advice, tone
+
+
 def compute_bar_pct_and_tone(used_mib: int, avail_mib: int, *, normal_tone: str = "ok") -> tuple[int, str]:
     """Return ``(clamped_0_100_value, tone)`` derived from the UNCLAMPED percentage."""
     denom = max(1, int(avail_mib))
@@ -149,14 +223,14 @@ def format_kv_live_readout(
                     if is_zh:
                         prefix = "内存超限：" if budget.host_ram_overflow else "提示："
                         tip = (
-                            f"{prefix}当前 {slots} 槽各自独享 {ctx_tag} 上下文，完整 KV 共占 {tot_ram_str} 系统内存；"
-                            f"勾选上方「复用一个槽位」让 {slots} 槽共享 1 份池，KV 内存可立即降至 {per_slot_str}。"
+                            f"{prefix}当前 {slots} 个对话各自独享 {ctx_tag} 上下文，完整上下文共占 {tot_ram_str} 系统内存；"
+                            f"勾选上方「多个对话共享同一份上下文内存（省显存）」可立即降至 {per_slot_str}。"
                         )
                     else:
                         prefix = "RAM OOM: " if budget.host_ram_overflow else "Tip: "
                         tip = (
-                            f"{prefix}{slots} dedicated {ctx_tag} slots require {tot_ram_str} pinned host RAM; "
-                            f'check "Share one KV pool across slots (-kvu)" above to drop KV RAM to {per_slot_str}.'
+                            f"{prefix}{slots} dedicated {ctx_tag} chats require {tot_ram_str} pinned host RAM; "
+                            f'check "Share one context memory pool across chats (saves VRAM)" above to drop KV RAM to {per_slot_str}.'
                         )
         else:
             kv_ram = _fmt_mib(budget.kv_ram_mib)
@@ -174,17 +248,17 @@ def format_kv_live_readout(
         if budget.kv_vram_mib >= 16384:
             if budget.kv_pool_eligible and pool_hot_vram_mib > 0:
                 tip = (
-                    f"提示：当前 {slots} 槽各自独享完整上下文；勾选上方「复用一个槽位」可降至 {per_slot_str}，"
-                    f"开启「KV 内存分页」显存可降至 ~{int(pool_hot_vram_mib)} MiB"
+                    f"提示：当前 {slots} 个对话各自独享完整上下文；勾选上方「多个对话共享同一份上下文内存（省显存）」可降至 {per_slot_str}，"
+                    f"开启「把上下文放到内存里（省显存）」显存可降至 ~{int(pool_hot_vram_mib)} MiB"
                     if is_zh
-                    else f"Tip: {slots} dedicated slots each reserve full context; check 'Share one KV pool' "
-                    f"to drop to {per_slot_str}, or enable 'KV Host Paging' to drop VRAM to ~{int(pool_hot_vram_mib)} MiB"
+                    else f"Tip: {slots} dedicated chats each reserve full context; check 'Share one context memory pool' "
+                    f"to drop to {per_slot_str}, or enable 'Keep context in system RAM' to drop VRAM to ~{int(pool_hot_vram_mib)} MiB"
                 )
             else:
                 tip = (
-                    f"提示：当前 {slots} 槽各自独享完整上下文；勾选上方「复用一个槽位」可降至 {per_slot_str}"
+                    f"提示：当前 {slots} 个对话各自独享完整上下文；勾选上方「多个对话共享同一份上下文内存（省显存）」可降至 {per_slot_str}"
                     if is_zh
-                    else f"Tip: {slots} dedicated slots each reserve full context; check 'Share one KV pool' "
+                    else f"Tip: {slots} dedicated chats each reserve full context; check 'Share one context memory pool' "
                     f"to drop to {per_slot_str}"
                 )
         return kv_vram, kv_ram, tip
@@ -517,6 +591,7 @@ class PresetWizardDialog(QDialog):
             self._using_dxgi_fallback = True
             self._using_placeholder_gpu = False
         self._rebuild_gpu_checkboxes(preselect=prev or None)
+        self._rebuild_quant_buttons()
         self._sync_parallel_mode_ui()
         self._refresh_moe_notice()
         if self._step == 3:
@@ -530,6 +605,7 @@ class PresetWizardDialog(QDialog):
             self._using_dxgi_fallback = True
             self._using_placeholder_gpu = False
             self._rebuild_gpu_checkboxes(preselect=prev or None)
+            self._rebuild_quant_buttons()
             self._sync_parallel_mode_ui()
             self._refresh_moe_notice()
         if self._step == 3:
@@ -1100,6 +1176,8 @@ class PresetWizardDialog(QDialog):
         lvl = QVBoxLayout(live_card)
         lvl.setContentsMargins(14, 10, 14, 10)
         lvl.setSpacing(6)
+        self.s3_verdict_banner = BudgetVerdictBanner()
+        lvl.addWidget(self.s3_verdict_banner)
         lv_hdr = QHBoxLayout()
         self.lbl_s3_live_title = QLabel()
         self.lbl_s3_live_title.setObjectName("accentLabel")
@@ -1252,6 +1330,8 @@ class PresetWizardDialog(QDialog):
         bl = QVBoxLayout(bud_card)
         bl.setContentsMargins(14, 12, 14, 12)
         bl.setSpacing(8)
+        self.s4_verdict_banner = BudgetVerdictBanner()
+        bl.addWidget(self.s4_verdict_banner)
         bhdr = QHBoxLayout()
         self.lbl_budget_title = QLabel()
         self.lbl_budget_title.setObjectName("accentLabel")
@@ -1512,11 +1592,23 @@ class PresetWizardDialog(QDialog):
         self._rebuild_quant_buttons()
         self._apply_selected_hierarchy_model()
 
+    def _available_vram_mib_for_quant_badges(self) -> int:
+        """Return total VRAM MiB of selected/detected GPUs, or 0 when using placeholder."""
+        if self._using_placeholder_gpu:
+            return 0
+        chosen = set(self.selected_device_indices())
+        devs = [d for d in self._hip_devices if d.index in chosen] if chosen else list(self._hip_devices)
+        return sum(max(0, int(d.vram_total_mib or 0)) for d in devs)
+
     def _rebuild_quant_buttons(self) -> None:
         while self.quant_grid_layout.count():
             item = self.quant_grid_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                # Hide + detach immediately so stale buttons never overlap the new row
+                # before the deferred delete runs.
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._quant_buttons.clear()
 
@@ -1528,10 +1620,26 @@ class PresetWizardDialog(QDialog):
         if self._selected_quant not in qmap:
             self._selected_quant = quants[0]
 
+        t = self._i18n.tr
+        avail_vram_mib = self._available_vram_mib_for_quant_badges()
+        recs = compute_quant_recommendations(
+            {q: _gpu_weight_bytes(qmap[q]) for q in quants},
+            avail_vram_mib,
+        )
+
         for idx, q in enumerate(quants):
             sample = qmap[q]
             gw_gib = _gpu_weight_bytes(sample) / (1024.0 ** 3)
-            btn = QPushButton(f"{q} ({gw_gib:.1f} GiB)")
+            label = f"{q} ({gw_gib:.1f} GiB)"
+            rec_info = recs.get(q)
+            if rec_info is not None:
+                speed_tag, is_rec = rec_info
+                badges: list[str] = []
+                if is_rec:
+                    badges.append(t("pwiz.step1.quant_rec"))
+                badges.append(t("pwiz.step1.quant_fast" if speed_tag == "fast" else "pwiz.step1.quant_ram"))
+                label = f"{label} · {' · '.join(badges)}"
+            btn = QPushButton(label)
             btn.setProperty("variant", "segment")
             btn.setProperty("active", "true" if q == self._selected_quant else "false")
             btn.setMinimumWidth(120)
@@ -1700,6 +1808,7 @@ class PresetWizardDialog(QDialog):
     def _on_gpu_selection_changed(self, _checked: bool) -> None:
         if not self._suppress_sync:
             self._user_toggled_kv_pool = False
+        self._rebuild_quant_buttons()
         self._sync_parallel_mode_ui()
         self._refresh_step3_live_budget()
         self._update_next_enabled()
@@ -1863,6 +1972,7 @@ class PresetWizardDialog(QDialog):
             reason = budget.kv_pool_reason_zh if is_zh else budget.kv_pool_reason_en
             self.lbl_kv_pool_hint.setText(reason or t("pwiz.step3.kv_pool_hint"))
 
+        self.s3_verdict_banner.update_verdict(budget, t)
         fit_txt, fit_tone = resolve_fit_badge(budget, t)
         self.badge_s3_fit.setText(fit_txt)
         self.badge_s3_fit.setProperty("pill", fit_tone)
@@ -2112,6 +2222,7 @@ class PresetWizardDialog(QDialog):
         self._current_plan = plan
         b = plan.budget
         is_zh = self._i18n.language != "en"
+        self.s4_verdict_banner.update_verdict(b, t)
         fit_txt, fit_tone = resolve_fit_badge(b, t)
         self.badge_fit.setText(fit_txt)
         self.badge_fit.setProperty("pill", fit_tone)
@@ -2244,18 +2355,22 @@ class PresetWizardDialog(QDialog):
         self.lbl_quant_group.setText(t("pwiz.step1.quant_group"))
         self.lbl_edition_group.setText(t("pwiz.step1.edition_group"))
         self.radio_edition_official.setText(t("pwiz.step1.edition_official"))
+        self.radio_edition_official.setToolTip(t("wizard.step2.edition.official_tip"))
         self.radio_edition_uncensored.setText(t("pwiz.step1.edition_uncensored"))
+        self.radio_edition_uncensored.setToolTip(t("wizard.step2.edition.uncensored_tip"))
         self.lbl_selected_model_cap.setText(t("pwiz.step1.selected_title"))
         self.lbl_no_models_title.setText(t("pwiz.step1.empty_title"))
         self.lbl_no_models_desc.setText(t("pwiz.step1.empty_desc"))
         self._update_family_meta_labels()
         self._sync_edition_radios()
+        self._rebuild_quant_buttons()
         self._update_selected_model_card()
 
         # Step 2
         self.s2_title.setText(t("pwiz.step2.title"))
         self.s2_desc.setText(t("pwiz.step2.desc"))
         self.btn_refresh_gpu.setText(t("run.gpu.refresh"))
+        self.btn_refresh_gpu.setToolTip(t("editor.tip.refresh_gpu"))
         self.lbl_gpu_group.setText(t("pwiz.step2.gpu_group"))
         self.lbl_no_gpu_warn.setText(t("pwiz.step2.no_gpu_warn"))
         self.lbl_parallel_group.setText(t("pwiz.step2.parallel_group"))
@@ -2266,13 +2381,18 @@ class PresetWizardDialog(QDialog):
         self.radio_sm_layer.setText(t("pwiz.step2.sm_layer_title"))
         self.lbl_sm_layer_desc.setText(t("pwiz.step2.sm_layer_desc"))
         self.lbl_moe_auto_notice.setText(t("pwiz.step2.moe_auto_notice"))
+        self.lbl_moe_auto_notice.setToolTip(t("pwiz.step2.moe_auto_notice.tip"))
+        self.box_moe_notice.setToolTip(t("pwiz.step2.moe_auto_notice.tip"))
         self._update_gpu_fallback_note()
 
         # Step 3
         self.s3_title.setText(t("pwiz.step3.title"))
         self.s3_desc.setText(t("pwiz.step3.desc"))
         self.lbl_ctx_group.setText(t("pwiz.step3.ctx_group"))
-        self.lbl_kv_quant.setText(t("run.kv.quant"))
+        self.lbl_ctx_group.setToolTip(t("pwiz.step3.ctx_group.tip"))
+        self.spin_ctx.setToolTip(t("pwiz.step3.ctx_group.tip"))
+        self.lbl_kv_quant.setText(t("pwiz.step3.kv_quant_label"))
+        self.combo_kv.setToolTip(t("pwiz.step3.kv_quant.tip"))
         kv_labels = {
             "fp16": t("pwiz.step3.kv_fp16"),
             "k8v8": t("pwiz.step3.kv_k8v8"),
@@ -2282,11 +2402,16 @@ class PresetWizardDialog(QDialog):
         for idx, q in enumerate(_KV_QUANTS):
             self.combo_kv.setItemText(idx, kv_labels.get(q, q))
         self.lbl_slot_group.setText(t("pwiz.step3.slot_group"))
+        self.lbl_slot_group.setToolTip(t("pwiz.step3.slot_group.tip"))
+        self.spin_np.setToolTip(t("pwiz.step3.slot_group.tip"))
         for n, btn in self._slot_buttons.items():
             key = "pwiz.step3.slot_btn_1" if n == 1 else "pwiz.step3.slot_btn"
             btn.setText(t(key, n=n))
+            btn.setToolTip(t("pwiz.step3.slot_group.tip"))
         self.chk_kv_unified.setText(t("pwiz.step3.kv_unified_label"))
+        self.chk_kv_unified.setToolTip(t("pwiz.step3.kv_unified.tip"))
         self.chk_kv_pool.setText(t("pwiz.step3.kv_pool_label"))
+        self.chk_kv_pool.setToolTip(t("pwiz.step3.kv_pool.tip"))
         self.lbl_s3_live_title.setText(t("pwiz.step3.live_card_title"))
         self.lbl_s3_kv_vram_cap.setText(t("pwiz.step3.live_kv_vram"))
         self.lbl_s3_kv_ram_cap.setText(t("pwiz.step3.live_kv_ram"))
@@ -2294,7 +2419,9 @@ class PresetWizardDialog(QDialog):
         self.lbl_s3_tot_ram_cap.setText(t("pwiz.step3.live_total_ram"))
         self.lbl_feat_group.setText(t("pwiz.step3.feat_group"))
         self.chk_mtp.setText(t("pwiz.step3.mtp_label"))
+        self.chk_mtp.setToolTip(t("pwiz.step3.mtp.tip"))
         self.chk_mmproj.setText(t("pwiz.step3.mmproj_label"))
+        self.chk_mmproj.setToolTip(t("pwiz.step3.mmproj.tip"))
         mmh_mib = CalibrationConstants().mmproj_host_weights_vram_mib
         self.chk_mmproj_host.setText(t("opt.mmproj_host.label"))
         self.chk_mmproj_host.setToolTip(t("opt.mmproj_host.tip", mib=mmh_mib))

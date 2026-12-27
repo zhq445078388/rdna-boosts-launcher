@@ -451,7 +451,7 @@ def format_preset_summary(
     model_name, quant = _model_name_and_quant(preset, models)
     edition_suffix = ""
     if matched is not None and matched.edition == "uncensored":
-        edition_suffix = " · 去审核版" if is_zh else " · Uncensored"
+        edition_suffix = " · 无审查版" if is_zh else " · Uncensored"
     model_line = (f"{model_name} ({quant})" if quant else model_name) + edition_suffix
     gpu_line = _format_gpu_line(list(cfg["selected_devices"]), devices, detected_gpus)
 
@@ -467,7 +467,7 @@ def format_preset_summary(
     ctx_txt = _format_ctx_k(ctx_val)
     kv_txt = normalize_kv_tier_code(str(cfg["kv_quant"]))
     np_val = int(cfg["n_parallel"])
-    slot_txt = f"{np_val} 槽" if is_zh else (f"{np_val} slot" if np_val == 1 else f"{np_val} slots")
+    slot_txt = f"{np_val} 个对话" if is_zh else (f"{np_val} chat" if np_val == 1 else f"{np_val} chats")
     native_ctx = int(matched.info.context_length) if (matched and matched.info and matched.info.context_length) else 0
     if native_ctx > 0 and ctx_val > native_ctx:
         factor_str = f"{ctx_val / float(native_ctx):g}"
@@ -478,17 +478,17 @@ def format_preset_summary(
 
     tags: list[str] = []
     if cfg.get("kv_attendance_pool"):
-        tags.append("KV内存分页" if is_zh else "KV Host Paging")
+        tags.append("上下文在内存" if is_zh else "Context in RAM")
     if cfg.get("kv_unified") and np_val > 1:
-        tags.append("KV槽位共享" if is_zh else "Shared KV Pool")
+        tags.append("共享上下文内存" if is_zh else "Shared Context Memory")
     if cfg["moe_offload_mode"] == "cmoe":
-        tags.append("MoE内存卸载" if is_zh else "MoE Offload")
+        tags.append("部分模型在内存" if is_zh else "Partial RAM Offload")
     elif cfg["moe_offload_mode"] == "ncmoe" and int(cfg["n_cpu_moe"]) > 0:
-        tags.append(f"MoE卸载{cfg['n_cpu_moe']}层" if is_zh else f"MoE Offload {cfg['n_cpu_moe']}")
+        tags.append(f"部分模型在内存({cfg['n_cpu_moe']}层)" if is_zh else f"Partial RAM Offload ({cfg['n_cpu_moe']})")
     if cfg.get("use_mtp"):
-        tags.append("启用MTP" if is_zh else "MTP Enabled")
+        tags.append("加速生成" if is_zh else "Fast Gen (MTP)")
     if cfg.get("use_mmproj"):
-        tags.append("启用视觉" if is_zh else "Vision Enabled")
+        tags.append("识图" if is_zh else "Vision")
 
     return {
         "model_line": model_line,

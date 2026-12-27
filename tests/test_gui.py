@@ -730,11 +730,11 @@ class TestNativeGui(unittest.TestCase):
                 i18n = I18n("zh")
                 wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
                 try:
-                    self.assertIn("必带", wiz.lbl_mtp_bundle.text())
+                    self.assertIn("附带", wiz.lbl_mtp_bundle.text())
                     i18n.set_language("en")
                     wiz._apply_texts()
-                    self.assertIn("Required", wiz.lbl_mtp_bundle.text())
-                    self.assertIn("Required", wiz.lbl_mmproj_bundle.text())
+                    self.assertIn("Includes", wiz.lbl_mtp_bundle.text())
+                    self.assertIn("Includes", wiz.lbl_mmproj_bundle.text())
 
                     rec_1150 = recommend_build_targets(
                         [DetectedAmdGpu(0, "AMD Radeon 890M", 0x1002, 0x150E, 0, 512 * 1024 ** 2, "gfx1150", "RDNA 3.5")],
@@ -1390,9 +1390,9 @@ class TestNativeGui(unittest.TestCase):
                 )
                 i18n_live.set_language("en")
                 self.assertEqual(wiz_live.windowTitle(), "Preset Creation Wizard")
-                self.assertEqual(wiz_live._slot_buttons[1].text(), "1 slot")
-                self.assertEqual(wiz_live._slot_buttons[2].text(), "2 slots")
-                self.assertEqual(wiz_live._slot_buttons[4].text(), "4 slots")
+                self.assertEqual(wiz_live._slot_buttons[1].text(), "1 chat")
+                self.assertEqual(wiz_live._slot_buttons[2].text(), "2 chats")
+                self.assertEqual(wiz_live._slot_buttons[4].text(), "4 chats")
                 wiz_live.close()
 
                 # P1-2: 52 GiB dual-GPU MoE fits in 64 GiB -> NO -cmoe, NO -lme; 120 GiB -> notice + -cmoe + -lme
@@ -2043,7 +2043,7 @@ class TestNativeGui(unittest.TestCase):
             try:
                 self.assertFalse(hasattr(ed, "chk_fa"))
                 ed_off = "官方版" if lang == "zh" else "Official"
-                ed_unc = "去审核版" if lang == "zh" else "Uncensored"
+                ed_unc = "无审查版" if lang == "zh" else "Uncensored"
                 self.assertTrue(ed.combo_model.itemText(0).startswith(f"Qwen4-35B-A3B · {ed_off} · Q4_K_M"))
                 self.assertTrue(ed.combo_model.itemText(4).startswith(f"Qwen3.8-27B · {ed_unc} · Q8_0"))
                 ed.apply_config({
@@ -2171,7 +2171,7 @@ class TestNativeGui(unittest.TestCase):
                 self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
                 self.assertEqual(wiz.lbl_s3_kv_tip.objectName(), "errorLabel")
                 self.assertIn(
-                    "复用一个槽位" if lang == "zh" else "Share one KV pool",
+                    "多个对话共享同一份上下文内存" if lang == "zh" else "Share one context memory pool",
                     wiz.lbl_s3_kv_tip.text(),
                 )
                 self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
@@ -2533,9 +2533,9 @@ class TestNativeGui(unittest.TestCase):
             self.assertFalse(wiz.lbl_kv_unified_hint.wordWrap())
             wiz._slot_buttons[4].click()
             wiz.chk_kv_unified.setChecked(False)
-            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个槽位单独使用显存/内存")
+            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个对话独享完整上下文空间")
             wiz.chk_kv_unified.setChecked(True)
-            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个槽位共享一份显存/内存")
+            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "所有对话共用一份上下文空间，省显存但总长度按对话分摊")
         finally:
             wiz.close()
 
@@ -3261,6 +3261,322 @@ class TestNativeGui(unittest.TestCase):
             self.assertTrue(vb.callout_missing_env.isHidden())
         finally:
             vb.close()
+
+    def test_batch_c_budget_verdict_banner_and_quant_badges(self) -> None:
+        from rdna_launcher.derive.types import VramBudget
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import (
+            BudgetVerdictBanner,
+            PresetWizardDialog,
+            compute_quant_recommendations,
+            resolve_budget_verdict,
+        )
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+        from rdna_launcher.models.library import ModelEntry
+
+        def _mk_budget(**kw: object) -> VramBudget:
+            defaults: dict[str, object] = dict(
+                total_vram_mib=32768,
+                usable_vram_mib=30000,
+                per_card_reserve_mib=1024,
+                model_weights_mib=18000,
+                kv_cache_mib=2000,
+                compute_scratch_mib=1000,
+                mtp_overhead_mib=0,
+                mmproj_overhead_mib=0,
+                estimated_total_mib=21000,
+                headroom_mib=9000,
+                host_ram_available_mib=65536,
+                estimated_host_spill_mib=0,
+                fit_mode="full_vram",
+            )
+            defaults.update(kw)
+            return VramBudget(**defaults)  # type: ignore[arg-type]
+
+        # 1. Pure resolve_budget_verdict across all 4 states (zh & en)
+        for lang in ("zh", "en"):
+            i18n = I18n(lang)
+            t = i18n.tr
+            title_ok, advice_ok, tone_ok = resolve_budget_verdict(
+                _mk_budget(fit_mode="full_vram"),
+                t,
+            )
+            self.assertEqual(tone_ok, "ok")
+            self.assertTrue(title_ok.strip())
+            self.assertTrue(advice_ok.strip())
+
+            title_spill, advice_spill, tone_spill = resolve_budget_verdict(
+                _mk_budget(
+                    fit_mode="moe_spill",
+                    moe_spill_active=True,
+                    estimated_host_spill_mib=12 * 1024,
+                ),
+                t,
+            )
+            self.assertEqual(tone_spill, "warn")
+            self.assertTrue(title_spill.strip())
+            self.assertTrue(advice_spill.strip())
+
+            title_tight, advice_tight, tone_tight = resolve_budget_verdict(
+                _mk_budget(fit_mode="full_vram", wddm_shared_risk=True),
+                t,
+            )
+            self.assertEqual(tone_tight, "warn")
+            self.assertTrue(title_tight.strip())
+            self.assertTrue(advice_tight.strip())
+
+            title_oom, advice_oom, tone_oom = resolve_budget_verdict(
+                _mk_budget(fit_mode="oom_risk", host_ram_overflow=True),
+                t,
+            )
+            self.assertEqual(tone_oom, "error")
+            self.assertTrue(title_oom.strip())
+            self.assertTrue(advice_oom.strip())
+
+            banner = BudgetVerdictBanner()
+            try:
+                banner.update_verdict(_mk_budget(fit_mode="oom_risk"), t)
+                self.assertEqual(banner.property("verdictBanner"), "error")
+                self.assertFalse(banner.lbl_advice.isHidden())
+                banner.update_verdict(_mk_budget(fit_mode="full_vram"), t)
+                self.assertEqual(banner.property("verdictBanner"), "ok")
+                self.assertFalse(banner.lbl_advice.isHidden())
+            finally:
+                banner.close()
+
+        # 2. Pure compute_quant_recommendations
+        # 32 GiB VRAM (~27.2 GiB 85% threshold): Q4 (18 GiB) & Q6 (24 GiB) fit, Q8 (35 GiB) spills -> Q6 recommended
+        recs = compute_quant_recommendations(
+            {
+                "Q4_K_M": int(18 * 1024 ** 3),
+                "Q6_K": int(24 * 1024 ** 3),
+                "Q8_0": int(35 * 1024 ** 3),
+            },
+            32768,
+        )
+        self.assertEqual(recs["Q4_K_M"], ("fast", False))
+        self.assertEqual(recs["Q6_K"], ("fast", True))
+        self.assertEqual(recs["Q8_0"], ("ram", False))
+
+        # None fit -> smallest gets recommended
+        recs_none = compute_quant_recommendations(
+            {"Q4_K_M": int(20 * 1024 ** 3), "Q8_0": int(36 * 1024 ** 3)},
+            16384,
+        )
+        self.assertEqual(recs_none["Q4_K_M"], ("ram", True))
+        self.assertEqual(recs_none["Q8_0"], ("ram", False))
+
+        # Unavailable / 0 VRAM -> empty dict
+        self.assertEqual(compute_quant_recommendations({"Q4_K_M": 10 * 1024 ** 3}, 0), {})
+
+        # 3. Step 1 quant badges + Step 3/4 & PresetEditor shared BudgetVerdictBanner
+        def _mk_entry(quant: str, gb: float) -> ModelEntry:
+            p = Path(f"/models/Fam/Fam-{quant}.gguf")
+            b = int(gb * 1024 ** 3)
+            info = GgufInfo(
+                path=p,
+                architecture="qwen3moe",
+                block_count=40,
+                context_length=262144,
+                embedding_length=2048,
+                head_count=16,
+                head_count_kv=2,
+                key_length=128,
+                value_length=128,
+                is_moe=True,
+                quant_label=quant,
+                dense_and_emb_bytes=int(gb * 0.2 * 1024 ** 3),
+                expert_bytes=int(gb * 0.8 * 1024 ** 3),
+                total_size_bytes=b,
+            )
+            return ModelEntry(
+                model_id=f"m-{quant}",
+                display_name="TestFam",
+                family_name="TestFam",
+                edition="official",
+                quant_label=quant,
+                primary_path=p,
+                directory=p.parent,
+                shards=[p],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=b,
+                info=info,
+                tags=["moe"],
+            )
+
+        models = [_mk_entry("Q4_K_M", 18.0), _mk_entry("Q6_K", 24.0), _mk_entry("Q8_0", 35.0)]
+        devs = [HipDevice(id="ROCm0", index=0, name="R9700", arch="gfx1201", vram_total_mib=32768, vram_free_mib=31000)]
+
+        wiz = PresetWizardDialog(
+            I18n("zh"), models=models, devices=devs, host_ram_available_mib=128 * 1024, allow_dxgi_fallback=False,
+        )
+        try:
+            self.assertIn("速度最快", wiz._quant_buttons["Q4_K_M"].text())
+            self.assertIn("推荐", wiz._quant_buttons["Q6_K"].text())
+            self.assertIn("速度最快", wiz._quant_buttons["Q6_K"].text())
+            self.assertIn("需借用内存", wiz._quant_buttons["Q8_0"].text())
+            self.assertNotIn("推荐", wiz._quant_buttons["Q8_0"].text())
+
+            wiz.set_step(2)
+            self.assertIsInstance(wiz.s3_verdict_banner, BudgetVerdictBanner)
+            self.assertTrue(wiz.s3_verdict_banner.lbl_title.text().strip())
+            wiz.set_step(3)
+            self.assertIsInstance(wiz.s4_verdict_banner, BudgetVerdictBanner)
+            self.assertTrue(wiz.s4_verdict_banner.lbl_title.text().strip())
+        finally:
+            wiz.close()
+
+        # Placeholder/no devices -> no quant badges shown
+        wiz_no_gpu = PresetWizardDialog(
+            I18n("zh"), models=models, devices=[], host_ram_available_mib=128 * 1024, allow_dxgi_fallback=False,
+        )
+        try:
+            for btn in wiz_no_gpu._quant_buttons.values():
+                self.assertNotIn("速度最快", btn.text())
+                self.assertNotIn("需借用内存", btn.text())
+                self.assertNotIn("推荐", btn.text())
+        finally:
+            wiz_no_gpu.close()
+
+        ed = PresetEditorDialog(I18n("zh"), models=models, devices=devs, host_ram_available_mib=128 * 1024)
+        try:
+            self.assertIsInstance(ed.verdict_banner, BudgetVerdictBanner)
+            self.assertTrue(ed.verdict_banner.lbl_title.text().strip())
+        finally:
+            ed.close()
+
+    def test_batch_c_diagnostics_initial_state_and_loading(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.view_diagnostics import DiagnosticsView
+
+        i18n = I18n("zh")
+        vd = DiagnosticsView(i18n)
+        try:
+            # Before diagnostics run: must show diag.not_run, NOT diag.no_issues
+            self.assertEqual(vd.txt_diag.toPlainText(), i18n.tr("diag.not_run"))
+            self.assertNotEqual(vd.txt_diag.toPlainText(), i18n.tr("diag.no_issues"))
+            self.assertEqual(vd.lbl_ram_val.text(), i18n.tr("diag.loading"))
+            self.assertEqual(vd.lbl_host_info.text(), i18n.tr("diag.loading"))
+
+            # Switching language updates initial placeholders cleanly
+            i18n.set_language("en")
+            self.assertEqual(vd.txt_diag.toPlainText(), i18n.tr("diag.not_run"))
+            self.assertEqual(vd.lbl_ram_val.text(), i18n.tr("diag.loading"))
+            self.assertEqual(vd.lbl_host_info.text(), i18n.tr("diag.loading"))
+
+            # After explicitly running diagnostics with empty items -> diag.no_issues
+            vd.set_diagnosis_items([])
+            self.assertEqual(vd.txt_diag.toPlainText(), i18n.tr("diag.no_issues"))
+            i18n.set_language("zh")
+            self.assertEqual(vd.txt_diag.toPlainText(), i18n.tr("diag.no_issues"))
+        finally:
+            vd.close()
+
+    def test_batch_c_tooltips_and_settings_advanced_card(self) -> None:
+        from rdna_launcher.core.presets import LauncherPreset
+        from rdna_launcher.gui.i18n import STRINGS, I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.wizard import FirstRunWizard
+
+        # No leftover '构建快照' in i18n
+        for k, v in STRINGS["zh"].items():
+            self.assertNotIn("构建快照", v, f"Leftover 构建快照 in {k}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                # MainWindow nav & top bar tooltips
+                for btn in win.nav_buttons:
+                    self.assertTrue(btn.toolTip().strip())
+                self.assertTrue(win.btn_lang.toolTip().strip())
+                self.assertTrue(win.btn_theme.toolTip().strip())
+                self.assertIn("专用显存", win.mini_bar_ded.toolTip())
+                self.assertIn("专用显存", win.mini_bar_shared.toolTip())
+
+                # RunConsole tooltips
+                vr = win.view_run
+                model = _make_sample_model(tmp)
+                vr.set_models([model])
+                p1 = LauncherPreset(id="p1", name="P1", config={"model_path": str(model.primary_path)})
+                vr.set_presets([p1])
+                for w in (vr.btn_new_preset, vr.btn_copy_api, vr.btn_diag_logs, vr.btn_clear_logs):
+                    self.assertTrue(w.toolTip().strip())
+                rw = vr._row_widgets["p1"]
+                self.assertTrue(rw.btn_start_stop.toolTip().strip())
+                self.assertTrue(rw.btn_edit.toolTip().strip())
+
+                # ModelLibrary tooltips
+                vm = win.view_models
+                for w in (
+                    vm.btn_ed_official, vm.btn_ed_uncensored, vm.combo_mirror,
+                    vm.btn_start_dl, vm.btn_fetch_repo, vm.btn_add_root,
+                    vm.btn_remove_root, vm.btn_rescan, vm.btn_load,
+                ):
+                    self.assertTrue(w.toolTip().strip())
+                self.assertIn("Heretic", vm.btn_ed_uncensored.toolTip())
+
+                # Diagnostics tooltips
+                vd = win.view_diagnostics
+                self.assertTrue(vd.btn_diag.toolTip().strip())
+                self.assertIn("llama-server.exe", vd.btn_sweep.toolTip())
+
+                # Settings tooltips + bottom Advanced card with muted note
+                vs = win.view_settings
+                self.assertEqual(vs.lbl_c_tc.text(), "高级")
+                self.assertEqual(vs.lbl_tc_note.text(), "一般不需要修改")
+                for w in (
+                    vs.btn_open_data, vs.combo_theme, vs.combo_lang,
+                    vs.chk_min_tray, vs.chk_start_min, vs.chk_proxy,
+                    vs.edit_proxy_url, vs.edit_rocm_py, vs.btn_reopen_wiz,
+                ):
+                    self.assertTrue(w.toolTip().strip())
+
+                # Language switch zh -> en refreshes tooltips across views
+                zh_nav0 = win.nav_buttons[0].toolTip()
+                zh_diag_tip = vd.btn_diag.toolTip()
+                zh_settings_note = vs.lbl_tc_note.text()
+                win.i18n.set_language("en")
+                self.assertNotEqual(win.nav_buttons[0].toolTip(), zh_nav0)
+                self.assertNotEqual(vd.btn_diag.toolTip(), zh_diag_tip)
+                self.assertNotEqual(vs.lbl_tc_note.text(), zh_settings_note)
+                self.assertEqual(vs.lbl_c_tc.text(), "Advanced")
+                self.assertIn("VRAM", win.mini_bar_ded.toolTip())
+            finally:
+                win.quit_application()
+
+            # FirstRunWizard & PresetEditor tooltips
+            wiz = FirstRunWizard(I18n("zh"), probe_toolchain=False)
+            try:
+                for w in (
+                    wiz.combo_lang, wiz.combo_theme, wiz.chk_tray,
+                    wiz.radio_self_build, wiz.chk_auto_start_build,
+                    wiz.btn_toggle_import, wiz.btn_browse_bin,
+                    wiz.radio_download, wiz.combo_family, wiz.combo_variant,
+                    wiz.combo_quant, wiz.combo_mirror, wiz.chk_start_now,
+                    wiz.radio_external,
+                ):
+                    self.assertTrue(w.toolTip().strip())
+            finally:
+                wiz.close()
+
+            ed = PresetEditorDialog(I18n("zh"), models=[], devices=[])
+            try:
+                for w in (
+                    ed.edit_name, ed.combo_model, ed.chk_mmproj, ed.btn_refresh_gpu,
+                    ed.combo_split_mode, ed.edit_tensor_split, ed.combo_moe_mode,
+                    ed.combo_lme_mode, ed.spin_lme_gib, ed.combo_heatmap,
+                    ed.combo_seed, ed.spin_ncmoe, ed.spin_batch, ed.spin_ubatch,
+                    ed.chk_mtp, ed.chk_mtp_adaptive, ed.combo_kv, ed.spin_ctx,
+                    ed.spin_np, ed.chk_kv_unified, ed.chk_kv_pool, ed.edit_host, ed.spin_port,
+                ):
+                    self.assertTrue(w.toolTip().strip())
+            finally:
+                ed.close()
 
 
 if __name__ == "__main__":

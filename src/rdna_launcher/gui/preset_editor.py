@@ -48,6 +48,7 @@ from ..models.library import ModelEntry
 from .i18n import I18n
 from .icon import create_app_icon
 from .preset_wizard import (
+    BudgetVerdictBanner,
     compute_bar_pct_and_tone,
     format_budget_breakdowns,
     format_kv_live_readout,
@@ -796,6 +797,8 @@ class PresetEditorDialog(QDialog):
         bhdr.addWidget(self.badge_fit)
         lay_budget.removeWidget(self.lbl_card_budget)
         lay_budget.insertLayout(0, bhdr)
+        self.verdict_banner = BudgetVerdictBanner()
+        lay_budget.insertWidget(1, self.verdict_banner)
 
         grid_b = QGridLayout()
         grid_b.setHorizontalSpacing(10)
@@ -925,6 +928,7 @@ class PresetEditorDialog(QDialog):
                     f"[{dev.index}] {dev.id} · {dev.name} ({dev.arch or 'hip'}) — {free_gib:.1f}/{vram_gib:.1f} GiB"
                 )
                 chk.setMinimumHeight(24)
+                chk.setToolTip(self._i18n.tr("editor.tip.gpu_check"))
                 checked = True if prev_checked is None else (dev.index in prev_checked)
                 if checked:
                     any_matched = True
@@ -1595,6 +1599,7 @@ class PresetEditorDialog(QDialog):
         self.badge_fit.setText(fit_txt)
         self.badge_fit.setProperty("pill", fit_tone)
         _repolish(self.badge_fit)
+        self.verdict_banner.update_verdict(b, t)
 
         usable_v = max(1, b.usable_vram_mib if b.usable_vram_mib > 0 else b.total_vram_mib)
         vram_pct, vram_tone = compute_bar_pct_and_tone(b.estimated_total_mib, usable_v, normal_tone="ok")
@@ -1901,6 +1906,38 @@ class PresetEditorDialog(QDialog):
         self.btn_delete.setText(t("editor.btn.delete"))
         self.btn_cancel.setText(t("editor.btn.cancel"))
         self.btn_save.setText(t("editor.btn.save"))
+
+        # Bilingual parameter tooltips
+        self.edit_name.setToolTip(t("editor.tip.name"))
+        for btn in self.preset_buttons.values():
+            btn.setToolTip(t("editor.tip.preset"))
+        self.combo_model.setToolTip(t("editor.tip.model"))
+        self.chk_mmproj.setToolTip(t("editor.tip.mmproj"))
+        self.chk_auto_mtp.setToolTip(t("editor.tip.auto_mtp"))
+        self.btn_refresh_gpu.setToolTip(t("editor.tip.refresh_gpu"))
+        for chk in self._device_checks:
+            chk.setToolTip(t("editor.tip.gpu_check"))
+        self.combo_split_mode.setToolTip(t("editor.tip.split_mode"))
+        self.edit_tensor_split.setToolTip(t("editor.tip.tensor_split"))
+        self.combo_moe_mode.setToolTip(t("editor.tip.moe_mode"))
+        self.combo_lme_mode.setToolTip(t("editor.tip.lme_mode"))
+        self.spin_lme_gib.setToolTip(t("editor.tip.lme_gib"))
+        self.combo_heatmap.setToolTip(t("editor.tip.heatmap"))
+        self.edit_heatmap_dir.setToolTip(t("editor.tip.heatmap_dir"))
+        self.combo_seed.setToolTip(t("editor.tip.seed"))
+        self.spin_ncmoe.setToolTip(t("editor.tip.ncmoe"))
+        self.spin_batch.setToolTip(t("editor.tip.batch"))
+        self.spin_ubatch.setToolTip(t("editor.tip.ubatch"))
+        self.chk_mtp.setToolTip(t("editor.tip.mtp_enable"))
+        self.chk_mtp_adaptive.setToolTip(t("editor.tip.mtp_adaptive"))
+        self.edit_mtp_path.setToolTip(t("editor.tip.mtp_path"))
+        self.combo_kv.setToolTip(t("editor.tip.kv_quant"))
+        self.spin_ctx.setToolTip(t("editor.tip.ctx"))
+        self.spin_np.setToolTip(t("editor.tip.np"))
+        self.chk_kv_unified.setToolTip(t("editor.tip.kv_unified"))
+        self.chk_kv_pool.setToolTip(t("editor.tip.kv_pool"))
+        self.edit_host.setToolTip(t("editor.tip.host"))
+        self.spin_port.setToolTip(t("editor.tip.port"))
 
         if self._current_plan is not None:
             self._render_plan(self._current_plan)

@@ -1128,11 +1128,15 @@ class ModelLibraryView(QWidget):
         self.lbl_family.setText(t("models.dl.family"))
         self.lbl_edition.setText(t("models.dl.edition"))
         self.btn_ed_official.setText(t("models.dl.edition.official"))
+        self.btn_ed_official.setToolTip(t("wizard.step2.edition.official_tip"))
         self.btn_ed_uncensored.setText(t("models.dl.edition.uncensored"))
+        self.btn_ed_uncensored.setToolTip(t("wizard.step2.edition.uncensored_tip"))
         self.lbl_variant.setText(t("models.dl.variant"))
         self.lbl_no_attach.setText(t("models.dl.attach.none"))
         self.lbl_mirror.setText(t("models.dl.mirror"))
+        self.combo_mirror.setToolTip(t("models.dl.mirror.tip"))
         self.btn_start_dl.setText(t("models.dl.start_btn"))
+        self.btn_start_dl.setToolTip(t("models.dl.start.tip"))
         self.quant_table.setHorizontalHeaderLabels([
             t("models.dl.col.quant"),
             t("models.dl.col.files"),
@@ -1143,10 +1147,12 @@ class ModelLibraryView(QWidget):
         self.lbl_custom_title.setText(t("models.dl.custom_card"))
         self.edit_custom_repo.setPlaceholderText(t("models.dl.custom_ph"))
         self.btn_fetch_repo.setText(t("models.dl.custom_fetch"))
+        self.btn_fetch_repo.setToolTip(t("models.dl.custom_fetch.tip"))
         if not self.lbl_custom_status.text() or self.lbl_custom_status.objectName() == "mutedLabel":
             if not self._custom_edition:
                 self.lbl_custom_status.setText(t("models.dl.custom_hint"))
         self.btn_custom_dl.setText(t("models.dl.start_btn"))
+        self.btn_custom_dl.setToolTip(t("models.dl.start.tip"))
 
         self.lbl_queue_title.setText(t("models.dl.queue_card"))
         self.lbl_queue_empty.setText(t("models.dl.queue_empty"))
@@ -1212,8 +1218,11 @@ class ModelLibraryView(QWidget):
             t("models.ext.default_dir_note", path=str(self._models_dir))
         )
         self.btn_add_root.setText(t("models.add_root"))
+        self.btn_add_root.setToolTip(t("models.add_root.tip"))
         self.btn_remove_root.setText(t("models.remove_root"))
+        self.btn_remove_root.setToolTip(t("models.remove_root.tip"))
         self.btn_rescan.setText(t("models.rescan"))
+        self.btn_rescan.setToolTip(t("models.rescan.tip"))
         self.edit_search.setPlaceholderText(t("models.search_ph"))
         self.table.setHorizontalHeaderLabels([
             t("models.col.name"),
@@ -1226,4 +1235,5 @@ class ModelLibraryView(QWidget):
             t("models.col.root"),
         ])
         self.btn_load.setText(t("models.load_btn"))
+        self.btn_load.setToolTip(t("models.load_btn.tip"))
         self._populate_table()

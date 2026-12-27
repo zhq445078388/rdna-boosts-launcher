@@ -116,12 +116,12 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
             self.assertIn("GPU 0 + GPU 1", s_zh["gpu_line"])
             self.assertIn("2× R9700", s_zh["gpu_line"])
             self.assertIn("-sm tensor", s_zh["parallel_line"])
-            self.assertIn("256K (k8v8) × 1 槽", s_zh["ctx_line"])
-            self.assertEqual(set(s_zh["tags"]), {"MoE内存卸载", "启用MTP", "启用视觉"})
+            self.assertIn("256K (k8v8) × 1 个对话", s_zh["ctx_line"])
+            self.assertEqual(set(s_zh["tags"]), {"部分模型在内存", "加速生成", "识图"})
 
             s_en = format_preset_summary(p1, [model], devs, lang="en")
-            self.assertIn("256K (k8v8) × 1 slot", s_en["ctx_line"])
-            self.assertEqual(set(s_en["tags"]), {"MoE Offload", "MTP Enabled", "Vision Enabled"})
+            self.assertIn("256K (k8v8) × 1 chat", s_en["ctx_line"])
+            self.assertEqual(set(s_en["tags"]), {"Partial RAM Offload", "Fast Gen (MTP)", "Vision"})
 
             # Verify default kv_unified=False and 1M YaRN extension + uncensored label formatting
             self.assertFalse(p1.config["kv_unified"])
@@ -158,14 +158,14 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
                 },
             ).normalized()
             sx_zh = format_preset_summary(p_ext, [m_256], devs, lang="zh")
-            self.assertIn("去审核版", sx_zh["model_line"])
-            self.assertIn("1M (扩展4倍 · k8v4) × 16 槽", sx_zh["ctx_line"])
-            self.assertIn("KV槽位共享", sx_zh["tags"])
+            self.assertIn("无审查版", sx_zh["model_line"])
+            self.assertIn("1M (扩展4倍 · k8v4) × 16 个对话", sx_zh["ctx_line"])
+            self.assertIn("共享上下文内存", sx_zh["tags"])
             self.assertNotIn("-kvu", sx_zh["tags"])
             sx_en = format_preset_summary(p_ext, [m_256], devs, lang="en")
             self.assertIn("Uncensored", sx_en["model_line"])
-            self.assertIn("1M (4x ext · k8v4) × 16 slots", sx_en["ctx_line"])
-            self.assertIn("Shared KV Pool", sx_en["tags"])
+            self.assertIn("1M (4x ext · k8v4) × 16 chats", sx_en["ctx_line"])
+            self.assertIn("Shared Context Memory", sx_en["tags"])
 
             # Auto-generate starter presets
             gen = generate_recommended_presets([model], devices=devs)

@@ -863,6 +863,35 @@ QFrame[readyBanner="true"] {{
     border-radius: 8px;
 }}
 
+QFrame[verdictBanner="ok"] {{
+    background-color: {p["ok_soft"]};
+    border: 1px solid {p["ok"]};
+    border-radius: 8px;
+}}
+
+QFrame[verdictBanner="warn"] {{
+    background-color: {p["warn_soft"]};
+    border: 1px solid {p["warn"]};
+    border-radius: 8px;
+}}
+
+QFrame[verdictBanner="error"] {{
+    background-color: {p["error_soft"]};
+    border: 1px solid {p["error"]};
+    border-radius: 8px;
+}}
+
+QLabel#verdictTitle {{
+    font-size: 14px;
+    font-weight: 700;
+    color: {p["text"]};
+}}
+
+QLabel#verdictAdvice {{
+    font-size: 12px;
+    color: {p["text_secondary"]};
+}}
+
 QFrame[onboardingRow="done"] {{
     background-color: {p["card_alt"]};
     border: 1px solid {p["border"]};

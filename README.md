@@ -4,6 +4,29 @@
 
 Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero WebUI) and pure-stdlib Python 3.11+ core backend dedicated to self-compiled **RDNA-Boosts** (`stew675/llama-cpp-rdna-boosts`, Windows ROCm/HIP `llama.cpp`).
 
+## 3-Step Quick Start (First Time)
+
+1. **Double-click `start.bat`**: no pre-installed Python is needed. The first launch downloads a private embedded Python runtime and the UI components, so it needs an internet connection and may take a few minutes.
+2. **Follow the First-time setup wizard**: pick language and appearance → prepare the engine (One-Click Auto-Build is recommended; the first build can take tens of minutes, and if build tools are missing the Build Center lists each one with a download link) → pick a model to download, or add a folder of GGUF models you already have.
+3. **Finish the home-page Get-started checklist**: on the Run Console click **New Preset**, follow the 4-step wizard (it tells you plainly whether the model fits in your VRAM and RAM), then click **Start** on the preset card. When the top status shows **Ready**, click **Open Chat in Browser**, or use **Copy OpenAI API URL** in any OpenAI-compatible chat app.
+
+## Quick FAQ
+
+- **What software do I need to build the engine?**
+  CMake, Ninja, Git, Visual Studio 2022 Build Tools (with the Windows SDK), and the AMD ROCm (TheRock) Python SDK. The launcher detects them automatically; anything missing is listed in the Build Center with its official download page, then click "I've installed them, re-check". See [docs/WINDOWS-BUILD.md](docs/WINDOWS-BUILD.md) for details.
+- **I already have a compiled `llama-server.exe`.**
+  Choose **Import Local Engine Folder** in the setup wizard's engine step or in the Build Center and point it at the folder that contains `llama-server.exe`. No rebuild needed.
+- **I already have GGUF model files.**
+  Add their folder as an external model directory in the setup wizard or under Model Library. The launcher only reads them; it never moves, edits, or deletes your files.
+- **How do I pick a quantization (Q4 / Q6 / Q8)?**
+  Higher numbers are closer to the original quality but need more VRAM. Step 1 of the preset wizard labels each option for your GPU; picking the one marked **Recommended** is a safe choice.
+- **Official vs. Uncensored?**
+  Official keeps the vendor's safety behavior. Uncensored (Heretic / Abliterated, etc.) are community variants with refusals removed. Both automatically download the vision and acceleration companions.
+- **Can I run a model that is bigger than my VRAM?**
+  For MoE models, yes: the part that does not fit is placed in system RAM, which is slower. The preset wizard tells you whether it fits fully, runs but slower, or will not fit at all.
+- **How do I fully quit?**
+  Closing the main window minimizes to the system tray by default. Use **Quit Application** in the tray menu to exit; run `stop.bat` to force-stop any leftover inference server.
+
 ## Highlights
 
 - **Self-Contained Embedded Python 3.11.9 Auto-Bootstrapper**: `start.bat` provisions an isolated Windows embedded Python 3.11.9 runtime under `<DataDir>\runtime\python\` and installs `PySide6-Essentials` automatically with zero system Python dependency.
