@@ -592,6 +592,32 @@ def _is_allowed_rocm_python(
     return target_key == _norm_path_key(toolchain_python_exe(data_dir))
 
 
+def _toolchain_python_error(py_exe: Path) -> str | None:
+    """Return a short diagnostic on failure, or None when imports work."""
+    if not py_exe.is_file():
+        return "executable not found"
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 10.0,
+        "stdin": subprocess.DEVNULL,
+        "env": _toolchain_subprocess_env(),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    try:
+        res = subprocess.run([str(py_exe), "-c", "import pip, setuptools"], **kwargs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _redact_credentials(str(exc))[-400:]
+    if res.returncode == 0:
+        return None
+    stderr = _redact_credentials((res.stderr or "").strip())[-400:]
+    reason = f"`import pip, setuptools` failed (exit {res.returncode})"
+    return f"{reason}; stderr: {stderr}" if stderr else reason
+
+
 def is_component_usable(
     component_id: ComponentId,
     data_dir: Path | str,
@@ -607,22 +633,7 @@ def is_component_usable(
         tc = report if report is not None else detect_toolchain(data_dir=dd)
         return bool(tc.git)
     if component_id == "toolchain_python":
-        py_exe = toolchain_python_exe(dd)
-        if not py_exe.is_file():
-            return False
-        kwargs: dict[str, Any] = {
-            "capture_output": True,
-            "text": True,
-            "timeout": 10.0,
-            "stdin": subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = _CREATE_NO_WINDOW
-        try:
-            res = subprocess.run([str(py_exe), "-c", "import pip, setuptools"], **kwargs)
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+        return _toolchain_python_error(toolchain_python_exe(dd)) is None
     if component_id == "cmake_ninja":
         scripts_dir = toolchain_python_dir(dd) / "Scripts"
         cmake_name = "cmake.exe" if os.name == "nt" else "cmake"
@@ -1594,6 +1605,20 @@ def _enable_embed_python_site(py_dir: Path) -> Path | None:
 # Subprocess Helper (cancellable + streaming logs)
 # ---------------------------------------------------------------------------
 
+def _toolchain_subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for processes using the embedded toolchain Python.
+
+    The Windows embeddable Python ships the legacy stdlib ``distutils`` inside
+    ``python3xx.zip``; recent setuptools' ``_distutils_hack`` then fails its
+    ``ensure_local_distutils`` assertion on ``import setuptools`` (also inside
+    pip's isolated sdist builds, e.g. the ``rocm`` meta package). Selecting the
+    stdlib distutils keeps setuptools importable there. Callers may override it.
+    """
+    env = dict(os.environ if base is None else base)
+    env.setdefault("SETUPTOOLS_USE_DISTUTILS", "stdlib")
+    return env
+
+
 def _run_subprocess(
     cmd: list[str],
     *,
@@ -1607,7 +1632,7 @@ def _run_subprocess(
     _check_cancel(cancel_event)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
-        "env": env,
+        "env": _toolchain_subprocess_env(env),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "text": True,
@@ -2636,10 +2661,9 @@ def _install_toolchain_python(
             f"Failed installing setuptools/wheel in toolchain Python (exit {rc2}): {out2[-400:]}"
         )
 
-    if not is_component_usable("toolchain_python", data_dir):
-        raise ToolchainInstallError(
-            f"Toolchain Python post-install verification failed: {py_exe} not found"
-        )
+    error = _toolchain_python_error(py_exe)
+    if error is not None:
+        raise ToolchainInstallError(f"Toolchain Python post-install verification failed: {py_exe}: {error}")
     _mark_component_completed(data_dir, "toolchain_python")
     _emit_progress(
         progress_cb,

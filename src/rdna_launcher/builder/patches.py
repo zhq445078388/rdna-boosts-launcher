@@ -266,7 +266,7 @@ def _run_git(
     git_exe: str = "git",
 ) -> tuple[int, str, str]:
     """Run a git command with in-flight cancel polling, timeout, and credential redaction."""
-    cmd: list[str] = [git_exe]
+    cmd: list[str] = [git_exe, "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
     proxy = (proxy_url or "").strip()
     if proxy:
         cmd.extend(["-c", f"http.proxy={proxy}"])
@@ -353,6 +353,104 @@ def _run_git(
     return proc.returncode or 0, stdout_text, stderr_text
 
 
+def _sync_existing_checkout(
+    name: str,
+    target: Path,
+    *,
+    log_cb: LogCallback | None,
+    cancel_event: threading.Event | None,
+    timeout: float | None,
+    git_exe: str,
+) -> None:
+    def run(args: list[str], *, log: bool = False) -> tuple[int, str, str]:
+        return _run_git(
+            args, cwd=target, log_cb=log_cb if log else None,
+            cancel_event=cancel_event, timeout=timeout, git_exe=git_exe,
+        )
+
+    def checked(args: list[str], *, log: bool = False) -> str:
+        rc, out, err = run(args, log=log)
+        if rc != 0:
+            raise PatchError(f"git {' '.join(args[:3])} failed for {name}: {_redact_credentials(err.strip())}")
+        return out
+
+    rc, ref_out, _ = run(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    default_ref = ref_out.strip() if rc == 0 else ""
+    # A symbolic ref may still point to a branch that fetch --prune just removed.
+    for candidate in dict.fromkeys((default_ref, "origin/main", "origin/master")):
+        if candidate and run(["show-ref", "--verify", "--quiet", f"refs/remotes/{candidate}"])[0] == 0:
+            default_ref = candidate
+            break
+    else:
+        raise PatchError(
+            f"Could not determine the default remote branch for {name}: "
+            "origin/HEAD does not resolve to a fetched branch and neither origin/main nor origin/master exists."
+        )
+
+    # reset --hard can remove untracked files in the way of a tracked path. Check
+    # both path directions first, including ignored directories, so sync never
+    # clobbers them. `--directory` keeps large ignored trees as one directory
+    # entry instead of expanding every file. Build all incoming path prefixes
+    # once, then each local path is an O(depth) set lookup.
+    untracked = checked(
+        ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    ).split("\0")
+    if any(untracked):
+        tree_paths = checked(["ls-tree", "-r", "--name-only", "-z", f"refs/remotes/{default_ref}"])
+        incoming_prefixes: set[str] = set()
+        for raw_path in tree_paths.split("\0"):
+            path = os.path.normcase(raw_path.replace("\\", "/")).replace("\\", "/").rstrip("/")
+            if not path:
+                continue
+            parts = path.split("/")
+            incoming_prefixes.update("/".join(parts[:idx]) for idx in range(1, len(parts) + 1))
+        for raw_path in filter(None, untracked):
+            path = raw_path.rstrip("/")
+            key = os.path.normcase(path.replace("\\", "/")).replace("\\", "/").rstrip("/")
+            if key in incoming_prefixes:
+                raise PatchError(f"Cannot sync {name}: untracked path {raw_path!r} conflicts with {default_ref}.")
+
+    if log_cb:
+        log_cb(
+            f"[sync] {name}: updating to {default_ref}; sync resets local changes "
+            "to tracked files in this managed repository. Untracked files are not affected."
+        )
+    checked(["config", "--local", "core.autocrlf", "false"])
+    checked(["config", "--local", "core.eol", "lf"])
+
+    reset = ["reset", "--hard", f"refs/remotes/{default_ref}"]
+    checked(reset, log=True)
+
+    # Git's stat cache can mask CRLF conversions even with autocrlf disabled.
+    # ls-files --eol inspects the actual bytes; explicit eol=crlf is intentional.
+    # Remove only the stale tracked files, not index entries. If interrupted after
+    # unlinking a file, the next reset restores it instead of mistaking it for an
+    # untracked file. Checking after reset also accounts for upstream deletions.
+    stale_paths: list[str] = []
+    for row in checked(["ls-files", "--eol", "-z"]).split("\0"):
+        modes, _, path = row.partition("\t")
+        fields = modes.split()
+        attrs = {token.removeprefix("attr/") for token in fields[2:]}
+        if (
+            path
+            and fields[:2] in (["i/lf", "w/crlf"], ["i/lf", "w/mixed"])
+            and "eol=crlf" not in attrs
+            and "-text" not in attrs
+        ):
+            stale_paths.append(path)
+    if stale_paths:
+        if log_cb:
+            log_cb(f"[sync] Re-checking out {len(stale_paths)} tracked LF files in {name} with stale CRLF endings.")
+        for path in stale_paths:
+            if cancel_event is not None and cancel_event.is_set():
+                raise PatchError("Operation cancelled")
+            try:
+                (target / path).unlink(missing_ok=True)
+            except OSError as exc:
+                raise PatchError(f"Could not refresh tracked file {path!r} in {name}: {exc}") from exc
+        checked(reset, log=True)
+
+
 def sync_repositories(
     repos_dir: Path,
     *,
@@ -364,10 +462,12 @@ def sync_repositories(
     timeout: float | None = DEFAULT_GIT_TIMEOUT_SEC,
     git_exe: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    """Clone or fetch `llama.cpp` and `llama-cpp-rdna-boosts` into `repos_dir`.
+    """Clone or refresh `llama.cpp` and `llama-cpp-rdna-boosts` in `repos_dir`.
 
-    Passes `-c http.proxy=...` to git ONLY when `proxy_url` is explicitly non-empty.
-    Redacts any credentials embedded in URLs or stderr before logging/raising.
+    Existing managed checkouts reset tracked local changes to the fetched branch.
+
+    Passes line-ending configuration and `-c http.proxy=...` to git only when
+    `proxy_url` is explicitly non-empty. Redacts credentials in URLs/errors.
     """
     resolved_git = str(git_exe).strip() if git_exe and str(git_exe).strip() else "git"
     root = Path(repos_dir)
@@ -395,11 +495,15 @@ def sync_repositories(
             )
             if rc != 0:
                 raise PatchError(f"git fetch failed for {name}: {_redact_credentials(err.strip())}")
+            _sync_existing_checkout(
+                name, target, log_cb=log_cb, cancel_event=cancel_event,
+                timeout=timeout, git_exe=resolved_git,
+            )
         else:
             if log_cb:
                 log_cb(f"[sync] Cloning {name} from {_redact_credentials(url)}...")
             rc, _out, err = _run_git(
-                ["clone", url, str(target)],
+                ["clone", "--config", "core.autocrlf=false", "--config", "core.eol=lf", "--", url, str(target)],
                 cwd=root,
                 proxy_url=proxy_url,
                 log_cb=log_cb,

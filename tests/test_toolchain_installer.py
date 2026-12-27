@@ -924,6 +924,26 @@ class TestP1AndP2Regressions(unittest.TestCase):
 
 
 class TestRound2ReviewRegressions(unittest.TestCase):
+    def test_r2_setup_tools_distutils_env_is_default_and_overridable(self) -> None:
+        with mock.patch.dict(os.environ, {"SETUPTOOLS_USE_DISTUTILS": "caller"}, clear=False):
+            self.assertEqual(ti._toolchain_subprocess_env()["SETUPTOOLS_USE_DISTUTILS"], "caller")
+        self.assertEqual(
+            ti._toolchain_subprocess_env({"SETUPTOOLS_USE_DISTUTILS": "override"})["SETUPTOOLS_USE_DISTUTILS"],
+            "override",
+        )
+        self.assertEqual(ti._toolchain_subprocess_env({})["SETUPTOOLS_USE_DISTUTILS"], "stdlib")
+
+        captured: dict[str, object] = {}
+        class _Proc:
+            stdout = None
+            pid = 1
+            returncode = 0
+            def poll(self): return 0
+            def wait(self, **kwargs): return 0
+        with mock.patch.object(ti.subprocess, "Popen", side_effect=lambda *a, **kw: (captured.update(kw) or _Proc())):
+            ti._run_subprocess(["fake"], env={"SETUPTOOLS_USE_DISTUTILS": "run-override"})
+        self.assertEqual(captured["env"]["SETUPTOOLS_USE_DISTUTILS"], "run-override")
+
     def test_r2_p2_pep503_trailing_zero_normalization_order_independent(self) -> None:
         links = [
             '<a href="rocm-10.0.tar.gz">rocm-10.0.tar.gz</a>',
@@ -966,10 +986,12 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 cmd = mock_run.call_args[0][0]
                 self.assertEqual(cmd, [str(py_exe), "-c", "import pip, setuptools"])
                 self.assertGreater(mock_run.call_args[1].get("timeout", 0), 0)
+                self.assertEqual(mock_run.call_args[1]["env"]["SETUPTOOLS_USE_DISTUTILS"], "stdlib")
 
             fail_proc = subprocess.CompletedProcess(args=[str(py_exe)], returncode=1, stdout="", stderr="No module")
             with mock.patch.object(ti.subprocess, "run", return_value=fail_proc):
                 self.assertFalse(ti.is_component_usable("toolchain_python", dd))
+                self.assertIn("No module", ti._toolchain_python_error(py_exe) or "")
 
             with mock.patch.object(
                 ti.subprocess,

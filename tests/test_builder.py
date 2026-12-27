@@ -37,7 +37,7 @@ from rdna_launcher.builder import (
     sync_repositories,
     verify_patch_sha256,
 )
-from rdna_launcher.builder.patches import _redact_credentials, _run_git
+from rdna_launcher.builder.patches import _redact_credentials, _run_git, PatchError
 from rdna_launcher.core.settings import LauncherSettings, load_settings
 from rdna_launcher.hardware.rocm_runtime import CORE_ROCM_DLLS, copy_rocm_runtime, sha256_file
 from rdna_launcher.main import main as cli_main
@@ -300,7 +300,7 @@ class TestPatchesPipeline(unittest.TestCase):
 
         def fake_run_git(args, **kwargs):
             proxy_url = kwargs.get("proxy_url", "")
-            cmd = ["git"]
+            cmd = ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
             if proxy_url:
                 cmd.extend(["-c", f"http.proxy={proxy_url}"])
             cmd.extend(args)
@@ -319,10 +319,15 @@ class TestPatchesPipeline(unittest.TestCase):
                     proxy_url="http://user:pw123@proxy.example:8080",
                     log_cb=logs.append,
                 )
+        for cmd in recorded_cmds:
+            self.assertIn("core.autocrlf=false", cmd)
+            self.assertIn("core.eol=lf", cmd)
         self.assertFalse(any("http.proxy=" in part for part in recorded_cmds[0]))
         self.assertFalse(any("http.proxy=" in part for part in recorded_cmds[1]))
         self.assertIn("http.proxy=http://user:pw123@proxy.example:8080", recorded_cmds[2])
         self.assertIn("http.proxy=http://user:pw123@proxy.example:8080", recorded_cmds[3])
+        self.assertIn("--config", recorded_cmds[2])
+        self.assertIn("core.autocrlf=false", recorded_cmds[2])
         combined_logs = "\n".join(logs)
         self.assertNotIn("supersecret", combined_logs)
         self.assertIn("https://***@example.com/llama.cpp.git", combined_logs)
@@ -331,35 +336,197 @@ class TestPatchesPipeline(unittest.TestCase):
             "fatal: proxy http://***@proxy.example:8080 failed",
         )
 
-    def test_run_git_cancel_and_timeout(self) -> None:
-        # In-flight cancel interrupts a sleeping subprocess promptly
-        ev = threading.Event()
-        t_cancel = threading.Timer(0.25, ev.set)
-        t_cancel.start()
-        t0 = time.monotonic()
-        try:
-            with self.assertRaises(PatchError) as ctx:
-                _run_git(
-                    ["-c", "import time; time.sleep(20)"],
-                    git_exe=sys.executable,
-                    cancel_event=ev,
-                    timeout=10.0,
-                )
-        finally:
-            t_cancel.cancel()
-        self.assertIn("cancelled", str(ctx.exception).lower())
-        self.assertLess(time.monotonic() - t0, 5.0)
+    def test_sync_repositories_only_refreshes_stale_line_endings(self) -> None:
+        commands: list[list[str]] = []
 
-        # Timeout interrupts a hanging subprocess
-        t1 = time.monotonic()
-        with self.assertRaises(PatchError) as ctx_to:
-            _run_git(
-                ["-c", "import time; time.sleep(20)"],
-                git_exe=sys.executable,
-                timeout=0.3,
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_lf_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                (root / name / ".git").mkdir(parents=True)
+            def fake_run_git2(args, **kwargs):
+                commands.append(list(args))
+                if args[0] == "symbolic-ref": return 0, "origin/main\n", ""
+                if args[0] == "show-ref": return 0, "", ""
+                if args[0] == "ls-files" and "--eol" in args: return 0, "", ""
+                if args[0] == "ls-files" and "--others" in args: return 0, "", ""
+                if args[0] == "ls-tree": return 0, "", ""
+                return 0, "", ""
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git2):
+                sync_repositories(root, proxy_url="")
+
+        self.assertEqual(commands.count(["config", "--local", "core.autocrlf", "false"]), 2)
+        self.assertEqual(commands.count(["config", "--local", "core.eol", "lf"]), 2)
+        self.assertFalse(any(cmd[:2] == ["rm", "-r"] for cmd in commands))
+        self.assertEqual(commands.count(["reset", "--hard", "refs/remotes/origin/main"]), 2)
+
+    def test_sync_repositories_refreshes_crlf_and_mixed_tracked_files(self) -> None:
+        commands: list[list[str]] = []
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_eol_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                target = root / name
+                (target / ".git").mkdir(parents=True)
+                (target / "patches").mkdir()
+                (target / "patches" / "crlf.patch").write_bytes(b"crlf")
+                (target / "patches" / "mixed.patch").write_bytes(b"mixed")
+
+            def fake_run_git(args, **kwargs):
+                commands.append(list(args))
+                if args[0] == "symbolic-ref": return 0, "origin/main\n", ""
+                if args[0] == "show-ref": return 0, "", ""
+                if args[0] == "ls-files" and "--others" in args: return 0, "", ""
+                if args[0] == "ls-tree": return 0, "", ""
+                if args[0] == "ls-files" and "--eol" in args:
+                    return 0, "i/lf w/crlf attr/\tpatches/crlf.patch\0i/lf w/mixed attr/\tpatches/mixed.patch\0", ""
+                return 0, "", ""
+
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                sync_repositories(root)
+        self.assertEqual(commands.count(["reset", "--hard", "refs/remotes/origin/main"]), 4)
+        self.assertEqual(commands.count(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]), 2)
+
+    def test_sync_repositories_skips_eol_crlf_and_text_disabled_attributes(self) -> None:
+        commands: list[list[str]] = []
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_attrs_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                target = root / name
+                (target / ".git").mkdir(parents=True)
+                (target / "crlf.txt").write_bytes(b"crlf")
+                (target / "binary.txt").write_bytes(b"binary")
+
+            def fake_run_git(args, **kwargs):
+                commands.append(list(args))
+                if args[0] == "symbolic-ref": return 0, "origin/main\n", ""
+                if args[0] == "show-ref": return 0, "", ""
+                if args[0] == "ls-files" and "--others" in args: return 0, "", ""
+                if args[0] == "ls-tree": return 0, "", ""
+                if args[0] == "ls-files" and "--eol" in args:
+                    return 0, "i/lf w/crlf attr/eol=crlf attr/foo\tcrlf.txt\0i/lf w/mixed attr/-text\tbinary.txt\0", ""
+                return 0, "", ""
+
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                sync_repositories(root)
+            self.assertEqual(commands.count(["reset", "--hard", "refs/remotes/origin/main"]), 2)
+            self.assertTrue(any(cmd[:2] == ["reset", "--hard"] for cmd in commands))
+            self.assertTrue((root / "llama.cpp" / "crlf.txt").exists())
+            self.assertTrue((root / "llama.cpp" / "binary.txt").exists())
+
+    def test_sync_repositories_rejects_untracked_ignored_path_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_conflict_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                (root / name / ".git").mkdir(parents=True)
+
+            def fake_run_git(args, **kwargs):
+                if args[0] == "symbolic-ref": return 0, "origin/main\n", ""
+                if args[0] == "show-ref": return 0, "", ""
+                if args[0] == "ls-files" and "--others" in args: return 0, "build/\0", ""
+                if args[0] == "ls-tree": return 0, "build/output.exe\0", ""
+                return 0, "", ""
+
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                with self.assertRaises(PatchError) as ctx:
+                    sync_repositories(root)
+        self.assertIn("untracked path", str(ctx.exception))
+
+    def test_sync_repositories_errors_when_all_default_refs_are_missing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_no_ref_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                (root / name / ".git").mkdir(parents=True)
+
+            def fake_run_git(args, **kwargs):
+                if args[0] == "symbolic-ref": return 1, "", "missing HEAD"
+                if args[0] == "show-ref": return 1, "", "missing ref"
+                return 0, "", ""
+
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                with self.assertRaises(PatchError) as ctx:
+                    sync_repositories(root)
+        self.assertIn("origin/main", str(ctx.exception))
+        self.assertIn("origin/master", str(ctx.exception))
+
+    def test_sync_repositories_falls_back_when_origin_head_was_pruned(self) -> None:
+        commands: list[list[str]] = []
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_pruned_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                (root / name / ".git").mkdir(parents=True)
+
+            def fake_run_git(args, **kwargs):
+                commands.append(list(args))
+                if args[0] == "symbolic-ref": return 0, "origin/removed\n", ""
+                if args[0] == "show-ref":
+                    return (0, "", "") if args[-1].endswith("origin/main") else (1, "", "")
+                if args[0] == "ls-files" and "--others" in args: return 0, "", ""
+                if args[0] == "ls-tree": return 0, "", ""
+                return 0, "", ""
+
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                sync_repositories(root)
+        self.assertEqual(commands.count(["reset", "--hard", "refs/remotes/origin/main"]), 2)
+
+    def test_sync_repositories_falls_back_when_origin_head_missing(self) -> None:
+        commands: list[list[str]] = []
+        def fake_run_git(args, **kwargs):
+            commands.append(list(args))
+            if args[0] == "symbolic-ref": return 1, "", "missing HEAD"
+            if args[0] == "show-ref": return (0, "", "") if args[-1].endswith("origin/main") else (1, "", "")
+            if args[0] == "ls-files": return 0, "", ""
+            if args[0] == "ls-tree": return 0, "", ""
+            return 0, "", ""
+        with tempfile.TemporaryDirectory(prefix="rdna_sync_fallback_") as tmp:
+            root = Path(tmp)
+            for name in ("llama.cpp", "llama-cpp-rdna-boosts"):
+                (root / name / ".git").mkdir(parents=True)
+            with mock.patch("rdna_launcher.builder.patches._run_git", side_effect=fake_run_git):
+                sync_repositories(root)
+        self.assertEqual(commands.count(["reset", "--hard", "refs/remotes/origin/main"]), 2)
+
+    def test_run_git_injects_line_ending_options_on_command_line(self) -> None:
+        class _Proc:
+            pid = 1
+            returncode = 0
+            stdout = None
+            stderr = None
+            def poll(self): return 0
+            def wait(self, **kwargs): return 0
+        captured: dict[str, object] = {}
+        with mock.patch("rdna_launcher.builder.patches.subprocess.Popen", side_effect=lambda cmd, **kw: (captured.update({"cmd": cmd, "env": kw["env"]}) or _Proc())):
+            _run_git(["status"], proxy_url="http://proxy.invalid:7890")
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[1:5], ["-c", "core.autocrlf=false", "-c", "core.eol=lf"])
+        self.assertIn("-c", cmd)
+        self.assertIn("http.proxy=http://proxy.invalid:7890", cmd)
+        self.assertNotIn("GIT_CONFIG_COUNT", captured["env"])
+
+    @unittest.skipUnless(os.name == "nt", "uses a Windows .cmd fake git")
+    def test_run_git_cancel_and_timeout(self) -> None:
+        # In-flight cancel interrupts a sleeping fake git while preserving -c options.
+        with tempfile.TemporaryDirectory(prefix="rdna_fake_git_") as td:
+            fake = Path(td) / "fake_git.cmd"
+            fake.write_text(
+                f'@echo off\r\n"{sys.executable}" -c "import time; time.sleep(20)"\r\n',
+                encoding="utf-8",
             )
-        self.assertIn("timed out", str(ctx_to.exception).lower())
-        self.assertLess(time.monotonic() - t1, 5.0)
+            ev = threading.Event()
+            t_cancel = threading.Timer(0.25, ev.set)
+            t_cancel.start()
+            t0 = time.monotonic()
+            try:
+                with self.assertRaises(PatchError) as ctx:
+                    _run_git(["--sleep"], git_exe=str(fake), cancel_event=ev, timeout=10.0)
+            finally:
+                t_cancel.cancel()
+            self.assertIn("cancelled", str(ctx.exception).lower())
+            self.assertLess(time.monotonic() - t0, 5.0)
+
+            t1 = time.monotonic()
+            with self.assertRaises(PatchError) as ctx_to:
+                _run_git(["--sleep"], git_exe=str(fake), timeout=0.3)
+            self.assertIn("timed out", str(ctx_to.exception).lower())
+            self.assertLess(time.monotonic() - t1, 5.0)
 
 
 class TestCompilerAndPackager(unittest.TestCase):
@@ -383,10 +550,13 @@ class TestCompilerAndPackager(unittest.TestCase):
         opts_a = BuildOptions(gpu_targets=["gfx1201"], hip_graphs=True, hip_mmq_mfma=True, hip_no_vmm=True, hip_rccl=False)
         self.assertEqual(resolve_build_shape(opts_a), "shape_a")
         cmd_a = generate_cmake_configure_cmd(Path("src"), Path("build"), tc, opts_a)
+        self.assertIn("-DCMAKE_C_COMPILER=C:/mock/llvm/bin/clang.exe", cmd_a)
+        self.assertIn("-DCMAKE_CXX_COMPILER=C:/mock/llvm/bin/clang++.exe", cmd_a)
+        self.assertIn("-DCMAKE_RC_COMPILER=C:/mock/winsdk/x64/rc.exe", cmd_a)
         for flag in (
             "-G", "Ninja",
             "-DCMAKE_BUILD_TYPE=Release",
-            r"-DCMAKE_PREFIX_PATH=C:\mock\rocm\devel;C:\mock\rocm\libs;C:\mock\rocm\core",
+            "-DCMAKE_PREFIX_PATH=C:/mock/rocm/devel;C:/mock/rocm/libs;C:/mock/rocm/core",
             "-DGPU_TARGETS=gfx1201",
             "-DAMDGPU_TARGETS=gfx1201",
             "-DGGML_HIP=ON",
