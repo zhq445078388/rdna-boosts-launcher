@@ -3602,81 +3602,158 @@ class TestNativeGui(unittest.TestCase):
                 win.view_run.set_presets([p_a, p_b], selected_id="p-a")
                 win.view_run.set_active_preset_id("p-a")
 
-                # 1) A's probe hangs -> A stopped -> B running -> A's stale OK arrives
+                # 1) A's probe hangs -> A stopped -> B running -> single in-flight probe enforced,
+                #    then A's stale OK arrives -> does NOT mark B ready and immediately schedules B
                 entered_a = threading.Event()
                 release_a = threading.Event()
                 entered_b = threading.Event()
                 release_b = threading.Event()
+                lock_1 = threading.Lock()
                 call_idx = 0
+                active_1 = 0
+                max_concurrent_1 = 0
 
                 def _fake_probe(host: str, port: int) -> dict[str, object]:
-                    nonlocal call_idx
-                    call_idx += 1
-                    if call_idx == 1:
-                        entered_a.set()
-                        release_a.wait(timeout=3.0)
+                    nonlocal call_idx, active_1, max_concurrent_1
+                    with lock_1:
+                        call_idx += 1
+                        idx = call_idx
+                        active_1 += 1
+                        if active_1 > max_concurrent_1:
+                            max_concurrent_1 = active_1
+                    try:
+                        if idx == 1:
+                            entered_a.set()
+                            release_a.wait(timeout=3.0)
+                            return {"ok": True, "status": 200}
+                        entered_b.set()
+                        release_b.wait(timeout=3.0)
                         return {"ok": True, "status": 200}
-                    entered_b.set()
-                    release_b.wait(timeout=3.0)
-                    return {"ok": True, "status": 200}
+                    finally:
+                        with lock_1:
+                            active_1 -= 1
 
                 with mock.patch(
                     "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
                     side_effect=_fake_probe,
                 ):
-                    win._on_server_state_changed("running")
-                    self.assertTrue(entered_a.wait(timeout=2.0))
-                    # Server A stops, Server B starts and enters running
-                    win._on_server_state_changed("stopped")
-                    win._on_server_state_changed("running")
-                    self.assertTrue(entered_b.wait(timeout=2.0))
-                    self.assertTrue(win._health_probe_in_flight)
+                    try:
+                        win._on_server_state_changed("running")
+                        self.assertTrue(entered_a.wait(timeout=2.0))
+                        # Server A stops, Server B starts and enters running while Probe A is still blocked
+                        win._on_server_state_changed("stopped")
+                        win._on_server_state_changed("running")
+                        win._health_probe_timer.setInterval(60_000)
+                        for _ in range(10):
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        # Physical single-flight: Probe B must not start until Probe A returns
+                        self.assertFalse(entered_b.is_set())
+                        self.assertEqual(max_concurrent_1, 1)
 
-                    # Release stale Probe A -> must NOT mark B ready or clear B's in-flight flag
-                    release_a.set()
-                    for _ in range(25):
-                        self.app.processEvents()
-                        time.sleep(0.01)
-                    self.assertFalse(win._server_ready)
-                    self.assertTrue(win._health_probe_timer.isActive())
-                    self.assertTrue(win._health_probe_in_flight)
+                        # Release stale Probe A -> must NOT mark B ready, and must immediately schedule Probe B
+                        release_a.set()
+                        deadline = time.monotonic() + 2.0
+                        while not entered_b.is_set() and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertTrue(entered_b.is_set())
+                        self.assertFalse(win._server_ready)
+                        self.assertTrue(win._health_probe_timer.isActive())
+                        self.assertTrue(win._health_probe_in_flight)
+                        self.assertEqual(max_concurrent_1, 1)
 
-                    # Release Probe B -> now B becomes ready
-                    release_b.set()
-                    deadline = time.monotonic() + 3.0
-                    while not win._server_ready and time.monotonic() < deadline:
-                        self.app.processEvents()
-                        time.sleep(0.01)
-                    self.assertTrue(win._server_ready)
-                    self.assertFalse(win._health_probe_timer.isActive())
+                        # Release Probe B -> now B becomes ready
+                        release_b.set()
+                        deadline = time.monotonic() + 3.0
+                        while not win._server_ready and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertTrue(win._server_ready)
+                        self.assertFalse(win._health_probe_timer.isActive())
+                        self.assertEqual(max_concurrent_1, 1)
+                    finally:
+                        release_a.set()
+                        release_b.set()
 
-                # 2) Preset switch changes host/port while probe is in flight
+                # 2) Preset switch changes port 8091 -> 8092 while 8091 probe is blocked:
+                #    no 2nd concurrent probe, then releasing 8091 immediately probes 8092 and 8092 marks ready
                 win._on_server_state_changed("stopped")
                 win.view_run.set_active_preset_id("p-a")
-                entered_port_a = threading.Event()
-                release_port_a = threading.Event()
+                entered_8091 = threading.Event()
+                release_8091 = threading.Event()
+                entered_8092 = threading.Event()
+                release_8092 = threading.Event()
+                lock_2 = threading.Lock()
+                calls_2: list[tuple[str, int]] = []
+                active_2 = 0
+                max_concurrent_2 = 0
 
                 def _fake_probe_port(host: str, port: int) -> dict[str, object]:
-                    if port == 8091:
-                        entered_port_a.set()
-                        release_port_a.wait(timeout=3.0)
-                        return {"ok": True, "status": 200}
-                    return {"ok": False, "status": 503}
+                    nonlocal active_2, max_concurrent_2
+                    with lock_2:
+                        calls_2.append((host, port))
+                        active_2 += 1
+                        if active_2 > max_concurrent_2:
+                            max_concurrent_2 = active_2
+                    try:
+                        if port == 8091:
+                            entered_8091.set()
+                            release_8091.wait(timeout=3.0)
+                            return {"ok": True, "status": 200}
+                        if port == 8092:
+                            entered_8092.set()
+                            release_8092.wait(timeout=3.0)
+                            return {"ok": True, "status": 200}
+                        return {"ok": False, "status": 503}
+                    finally:
+                        with lock_2:
+                            active_2 -= 1
 
                 with mock.patch(
                     "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
                     side_effect=_fake_probe_port,
                 ):
-                    win._on_server_state_changed("running")
-                    self.assertTrue(entered_port_a.wait(timeout=2.0))
-                    # Switch active preset to port 8092 before 8091 probe returns
-                    win.view_run.set_active_preset_id("p-b")
-                    release_port_a.set()
-                    for _ in range(25):
-                        self.app.processEvents()
-                        time.sleep(0.01)
-                    self.assertFalse(win._server_ready)
-                    self.assertTrue(win._health_probe_timer.isActive())
+                    try:
+                        win._on_server_state_changed("running")
+                        win._health_probe_timer.setInterval(60_000)
+                        self.assertTrue(entered_8091.wait(timeout=2.0))
+
+                        # Switch active preset to port 8092 and explicitly poll while 8091 is blocked
+                        win.view_run.set_active_preset_id("p-b")
+                        win._poll_server_health()
+                        for _ in range(10):
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertFalse(entered_8092.is_set())
+                        self.assertEqual(max_concurrent_2, 1)
+                        self.assertEqual(calls_2, [("127.0.0.1", 8091)])
+
+                        # Release 8091 -> its OK result must NOT mark ready; 8092 must be probed immediately
+                        release_8091.set()
+                        deadline = time.monotonic() + 2.0
+                        while not entered_8092.is_set() and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertTrue(entered_8092.is_set())
+                        self.assertIn(("127.0.0.1", 8092), calls_2)
+                        self.assertFalse(win._server_ready)
+                        self.assertTrue(win._health_probe_timer.isActive())
+                        self.assertEqual(max_concurrent_2, 1)
+
+                        # Release 8092 -> now new port marks server ready
+                        release_8092.set()
+                        deadline = time.monotonic() + 3.0
+                        while not win._server_ready and time.monotonic() < deadline:
+                            self.app.processEvents()
+                            time.sleep(0.01)
+                        self.assertTrue(win._server_ready)
+                        self.assertFalse(win._health_probe_timer.isActive())
+                        self.assertEqual(max_concurrent_2, 1)
+                        self.assertEqual(calls_2, [("127.0.0.1", 8091), ("127.0.0.1", 8092)])
+                    finally:
+                        release_8091.set()
+                        release_8092.set()
             finally:
                 win.quit_application()
 
@@ -3895,8 +3972,11 @@ class TestNativeGui(unittest.TestCase):
                     wiz.close()
 
     def test_revise1_p2_3_copy_install_command_safe_after_card_rebuild(self) -> None:
+        import sys
         import time
 
+        import shiboken6
+        from PySide6.QtCore import QCoreApplication, QEvent
         from PySide6.QtWidgets import QPushButton
 
         from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
@@ -3905,7 +3985,14 @@ class TestNativeGui(unittest.TestCase):
 
         i18n = I18n("zh")
         view = BuildCenterView(i18n)
-        view._COPY_RESET_MS = 30
+        view._COPY_RESET_MS = 10
+        uncaught: list[BaseException] = []
+        prev_excepthook = sys.excepthook
+
+        def _capture_exc(exc_type: type[BaseException], exc_val: BaseException, exc_tb: object) -> None:
+            uncaught.append(exc_val)
+
+        sys.excepthook = _capture_exc
         try:
             report = ToolchainReport(
                 ready=False,
@@ -3918,22 +4005,35 @@ class TestNativeGui(unittest.TestCase):
             row = view._missing_item_rows[0]
             copy_btns = [b for b in row.findChildren(QPushButton) if "复制" in b.text()]
             self.assertEqual(len(copy_btns), 1)
-            btn = copy_btns[0]
+            old_btn = copy_btns[0]
 
-            # Click copy -> text changes to "已复制", timer armed
-            btn.click()
-            self.assertEqual(btn.text(), i18n.tr("common.copied"))
+            # 1) Normal path: click copy -> text changes to "已复制", then resets after _COPY_RESET_MS
+            old_btn.click()
+            self.assertEqual(old_btn.text(), i18n.tr("common.copied"))
+            deadline = time.monotonic() + 0.5
+            while old_btn.text() != i18n.tr("builder.guide.copy_cmd") and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(old_btn.text(), i18n.tr("builder.guide.copy_cmd"))
+            self.assertEqual(uncaught, [])
 
-            # Rebuild guide cards before the reset timer fires (both via set_toolchain and language switch)
+            # 2) Rebuild guide cards before the reset timer fires, and force DeferredDelete
+            old_btn.click()
+            self.assertEqual(old_btn.text(), i18n.tr("common.copied"))
             view.set_toolchain(report)
             i18n.set_language("en")
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.app.processEvents()
+            self.assertFalse(shiboken6.isValid(old_btn))
 
             # Wait past _COPY_RESET_MS and pump events -> must NOT raise RuntimeError on deleted QPushButton
-            deadline = time.monotonic() + 0.12
+            deadline = time.monotonic() + 0.08
             while time.monotonic() < deadline:
                 self.app.processEvents()
-                time.sleep(0.01)
+                time.sleep(0.005)
+            self.assertEqual(uncaught, [])
         finally:
+            sys.excepthook = prev_excepthook
             view.close()
 
 
