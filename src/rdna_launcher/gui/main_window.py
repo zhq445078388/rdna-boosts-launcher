@@ -104,6 +104,7 @@ class MainWindow(QMainWindow):
         self._health_probe_gen = 0
         self._health_probe_in_flight_gen: int | None = None
         self._health_probe_in_flight_target: tuple[str, int] | None = None
+        self._health_probe_active = False
         self._building = False
         self._build_preparing = False
         self._build_packaging = False
@@ -558,6 +559,8 @@ class MainWindow(QMainWindow):
     def _poll_server_health(self) -> None:
         if self._server_state != "running" or self._server_ready:
             return
+        if self._health_probe_active:
+            return
         host, port = self._current_probe_host_port()
         target = (host, port)
         if (
@@ -568,6 +571,7 @@ class MainWindow(QMainWindow):
         gen = self._health_probe_gen
         self._health_probe_in_flight_gen = gen
         self._health_probe_in_flight_target = target
+        self._health_probe_active = True
         self._run_async(
             lambda h=host, p=port: LlamaServerManager.probe_health(h, p),
             on_ok=lambda res, g=gen, tgt=target: self._on_health_probe_result(res, g, tgt),
@@ -580,6 +584,7 @@ class MainWindow(QMainWindow):
         probe_gen: int | None = None,
         probe_target: tuple[str, int] | None = None,
     ) -> None:
+        self._health_probe_active = False
         if probe_gen is None or (
             probe_gen == self._health_probe_in_flight_gen
             and (probe_target is None or probe_target == self._health_probe_in_flight_target)
@@ -588,9 +593,11 @@ class MainWindow(QMainWindow):
             self._health_probe_in_flight_target = None
         if self._server_state != "running":
             return
-        if probe_gen is not None and probe_gen != self._health_probe_gen:
-            return
-        if probe_target is not None and probe_target != self._current_probe_host_port():
+        is_stale_gen = probe_gen is not None and probe_gen != self._health_probe_gen
+        is_stale_target = probe_target is not None and probe_target != self._current_probe_host_port()
+        if is_stale_gen or is_stale_target:
+            if not self._server_ready:
+                self._poll_server_health()
             return
         if isinstance(res, dict) and res.get("ok"):
             self._server_ready = True
@@ -604,12 +611,19 @@ class MainWindow(QMainWindow):
         probe_gen: int | None = None,
         probe_target: tuple[str, int] | None = None,
     ) -> None:
+        self._health_probe_active = False
         if probe_gen is None or (
             probe_gen == self._health_probe_in_flight_gen
             and (probe_target is None or probe_target == self._health_probe_in_flight_target)
         ):
             self._health_probe_in_flight_gen = None
             self._health_probe_in_flight_target = None
+        if self._server_state != "running" or self._server_ready:
+            return
+        is_stale_gen = probe_gen is not None and probe_gen != self._health_probe_gen
+        is_stale_target = probe_target is not None and probe_target != self._current_probe_host_port()
+        if is_stale_gen or is_stale_target:
+            self._poll_server_health()
 
     def open_chat_in_browser(self) -> None:
         self.view_run.open_chat_in_browser()
