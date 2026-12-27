@@ -306,7 +306,7 @@ class MainWindow(QMainWindow):
             initial_mirror=self.settings.download_mirror,
         )
         self.view_models.set_proxy_url(self.settings.effective_proxy())
-        self.view_builder = BuildCenterView(self.i18n)
+        self.view_builder = BuildCenterView(self.i18n, repo_root=self.paths.repo_root)
         self.view_diagnostics = DiagnosticsView(self.i18n)
         self.view_settings = SettingsView(self.i18n, self.paths.data_dir)
 
@@ -1201,6 +1201,7 @@ class MainWindow(QMainWindow):
             initial_minimize_to_tray=self.settings.minimize_to_tray,
             initial_mirror=self.settings.download_mirror,
             existing_model_count=existing_models,
+            models_dir=self.paths.models_dir,
             parent=self,
         )
         self._open_wizard = dlg

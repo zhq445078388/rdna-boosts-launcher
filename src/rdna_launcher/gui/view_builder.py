@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -77,39 +78,88 @@ def format_gpu_summary(rec: ArchRecommendation) -> str:
 
 
 _FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
+    "rocm_sdk": "ROCm（TheRock）Python SDK",
+    "rocm_sdk_libraries": "ROCm 运行库（libraries）",
     "_rocm_sdk_core": "ROCm 运行库",
     "_rocm_sdk_devel": "ROCm 编译工具",
-    "clang++": "ROCm 编译器",
-    "clang": "ROCm 编译器",
+    "clang": "ROCm 编译器（clang）",
+    "clang++": "ROCm 编译器（clang）",
     "cmake": "CMake 构建工具",
     "ninja": "Ninja 构建工具",
     "git": "Git 源码工具",
-    "mt.exe": "Windows SDK",
-    "rc.exe": "Windows SDK",
+    "vs_buildtools": "Visual Studio 生成工具",
     "vswhere": "Visual Studio 生成工具",
     "vcvars64": "Visual Studio 生成工具",
+    "windows_sdk_mt_rc": "Windows SDK",
+    "mt.exe": "Windows SDK",
+    "rc.exe": "Windows SDK",
 }
 
 _FRIENDLY_TOOL_NAMES_EN: dict[str, str] = {
+    "rocm_sdk": "ROCm (TheRock) Python SDK",
+    "rocm_sdk_libraries": "ROCm Libraries Package",
     "_rocm_sdk_core": "ROCm Runtime",
     "_rocm_sdk_devel": "ROCm Build Tools",
-    "clang++": "ROCm Compiler",
-    "clang": "ROCm Compiler",
+    "clang": "ROCm Compiler (clang)",
+    "clang++": "ROCm Compiler (clang)",
     "cmake": "CMake",
     "ninja": "Ninja",
     "git": "Git",
-    "mt.exe": "Windows SDK",
-    "rc.exe": "Windows SDK",
+    "vs_buildtools": "Visual Studio Build Tools",
     "vswhere": "Visual Studio Build Tools",
     "vcvars64": "Visual Studio Build Tools",
+    "windows_sdk_mt_rc": "Windows SDK",
+    "mt.exe": "Windows SDK",
+    "rc.exe": "Windows SDK",
+}
+
+TOOLCHAIN_DOWNLOAD_URLS: dict[str, str] = {
+    "cmake": "https://cmake.org/download/",
+    "ninja": "https://github.com/ninja-build/ninja/releases",
+    "git": "https://git-scm.com/download/win",
+    "vs_buildtools": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "vswhere": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "vcvars64": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "windows_sdk_mt_rc": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "mt.exe": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "rc.exe": "https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+    "rocm_sdk": "https://github.com/ROCm/TheRock",
+    "rocm_sdk_libraries": "https://github.com/ROCm/TheRock",
+    "_rocm_sdk_core": "https://github.com/ROCm/TheRock",
+    "_rocm_sdk_devel": "https://github.com/ROCm/TheRock",
+    "clang": "https://github.com/ROCm/TheRock",
+    "clang++": "https://github.com/ROCm/TheRock",
+}
+
+TOOLCHAIN_INSTALL_COMMANDS: dict[str, str] = {
+    "cmake": "pip install cmake",
+    "ninja": "pip install ninja",
+}
+
+_TOOL_ROLE_I18N_KEYS: dict[str, str] = {
+    "rocm_sdk": "builder.tool.role.rocm_sdk",
+    "_rocm_sdk_core": "builder.tool.role.rocm_sdk",
+    "_rocm_sdk_devel": "builder.tool.role.rocm_sdk",
+    "rocm_sdk_libraries": "builder.tool.role.rocm_sdk_libraries",
+    "clang": "builder.tool.role.clang",
+    "clang++": "builder.tool.role.clang",
+    "cmake": "builder.tool.role.cmake",
+    "ninja": "builder.tool.role.ninja",
+    "git": "builder.tool.role.git",
+    "vs_buildtools": "builder.tool.role.vs_buildtools",
+    "vswhere": "builder.tool.role.vs_buildtools",
+    "vcvars64": "builder.tool.role.vs_buildtools",
+    "windows_sdk_mt_rc": "builder.tool.role.windows_sdk_mt_rc",
+    "mt.exe": "builder.tool.role.windows_sdk_mt_rc",
+    "rc.exe": "builder.tool.role.windows_sdk_mt_rc",
 }
 
 
-def format_missing_toolchain_items(report: ToolchainReport, *, is_zh: bool) -> list[tuple[str, str]]:
-    """Deduplicate missing toolchain items into (friendly_name, 1-line fix) pairs."""
+def format_missing_toolchain_details(report: ToolchainReport, *, is_zh: bool) -> list[dict[str, str]]:
+    """Deduplicate missing toolchain items into structured dicts for guidance cards."""
     name_map = _FRIENDLY_TOOL_NAMES_ZH if is_zh else _FRIENDLY_TOOL_NAMES_EN
     seen: set[str] = set()
-    out: list[tuple[str, str]] = []
+    out: list[dict[str, str]] = []
     for item in report.items:
         if item.status != "missing":
             continue
@@ -119,8 +169,59 @@ def format_missing_toolchain_items(report: ToolchainReport, *, is_zh: bool) -> l
             continue
         seen.add(friendly)
         fix = (item.fix_zh if is_zh else item.fix_en) or (item.detail_zh if is_zh else item.detail_en) or ""
-        out.append((friendly, fix.strip()))
+        out.append({
+            "key": key,
+            "name": friendly,
+            "role_key": _TOOL_ROLE_I18N_KEYS.get(key, ""),
+            "fix": fix.strip(),
+            "url": TOOLCHAIN_DOWNLOAD_URLS.get(key, ""),
+            "install_cmd": TOOLCHAIN_INSTALL_COMMANDS.get(key, ""),
+        })
     return out
+
+
+def format_missing_toolchain_items(report: ToolchainReport, *, is_zh: bool) -> list[tuple[str, str]]:
+    """Deduplicate missing toolchain items into (friendly_name, 1-line fix) pairs."""
+    return [(d["name"], d["fix"]) for d in format_missing_toolchain_details(report, is_zh=is_zh)]
+
+
+class _MissingEnvGuideBox(QFrame):
+    """Container for per-item missing toolchain cards + re-check / docs footer."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._summary_text = ""
+        self._rows_layout = QVBoxLayout()
+        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setSpacing(6)
+
+        self.footer_row = QHBoxLayout()
+        self.footer_row.setContentsMargins(0, 4, 0, 0)
+        self.footer_row.setSpacing(8)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 4, 0, 0)
+        outer.setSpacing(6)
+        outer.addLayout(self._rows_layout)
+        outer.addLayout(self.footer_row)
+
+    def clear_rows(self) -> None:
+        self._summary_text = ""
+        while self._rows_layout.count():
+            item = self._rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def add_row_widget(self, widget: QWidget) -> None:
+        self._rows_layout.addWidget(widget)
+
+    def set_summary_text(self, text: str) -> None:
+        self._summary_text = text
+
+    def text(self) -> str:
+        return self._summary_text
 
 
 class BuildCenterView(QWidget):
@@ -135,9 +236,16 @@ class BuildCenterView(QWidget):
     activate_snapshot_requested = Signal(str)
     delete_snapshot_requested = Signal(str, bool)  # (snapshot_id, delete_files)
 
-    def __init__(self, i18n: I18n, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        i18n: I18n,
+        *,
+        repo_root: Path | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._i18n = i18n
+        self._repo_root: Path | None = Path(repo_root) if repo_root is not None else None
         self._snapshots: list[BuildSnapshot] = []
         self._active_build_id: str = ""
         self._manifest: ReleaseManifest | None = None
@@ -146,6 +254,7 @@ class BuildCenterView(QWidget):
         self._building = False
         self._build_state = "idle"
         self._local_patches: list[str] = []
+        self._missing_item_rows: list[QFrame] = []
 
         self._build_ui()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
@@ -219,10 +328,17 @@ class BuildCenterView(QWidget):
         env_row.addWidget(self.lbl_hero_env, 1)
         hs_lay.addLayout(env_row)
 
-        # Plain-language missing-tools callout (hidden when environment is ready)
-        self.callout_missing_env = QLabel()
-        self.callout_missing_env.setObjectName("warningLabel")
-        self.callout_missing_env.setWordWrap(True)
+        # Per-item missing-tools install guide (hidden when environment is ready)
+        self.callout_missing_env = _MissingEnvGuideBox()
+        self.btn_recheck_done = QPushButton()
+        self.btn_recheck_done.setProperty("variant", "secondary")
+        self.btn_recheck_done.clicked.connect(self.recheck_toolchain_requested.emit)
+        self.btn_open_build_docs = QPushButton()
+        self.btn_open_build_docs.setProperty("variant", "ghost")
+        self.btn_open_build_docs.clicked.connect(self._open_build_docs)
+        self.callout_missing_env.footer_row.addWidget(self.btn_recheck_done)
+        self.callout_missing_env.footer_row.addWidget(self.btn_open_build_docs)
+        self.callout_missing_env.footer_row.addStretch(1)
         self.callout_missing_env.setVisible(False)
         hs_lay.addWidget(self.callout_missing_env)
 
@@ -251,6 +367,12 @@ class BuildCenterView(QWidget):
         prog_col.addWidget(self.bar_build)
         act_row.addLayout(prog_col, 1)
         l_hero.addLayout(act_row)
+
+        self.lbl_build_blocked_hint = QLabel()
+        self.lbl_build_blocked_hint.setObjectName("warningLabel")
+        self.lbl_build_blocked_hint.setWordWrap(True)
+        self.lbl_build_blocked_hint.setVisible(False)
+        l_hero.addWidget(self.lbl_build_blocked_hint)
 
         # Compact log drawer toggle (collapsed when idle; auto-expands on build/error)
         log_hdr = QHBoxLayout()
@@ -566,39 +688,123 @@ class BuildCenterView(QWidget):
             self.badge_shape.setProperty("pill", "info")
         _repolish(self.badge_shape)
 
+    def _build_docs_path(self) -> Path | None:
+        if self._repo_root is None:
+            return None
+        cand = self._repo_root / "docs" / "WINDOWS-BUILD.md"
+        return cand if cand.is_file() else None
+
+    def _open_build_docs(self) -> None:
+        doc_path = self._build_docs_path()
+        if doc_path is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(doc_path.resolve())))
+
+    def _copy_install_command(self, cmd: str, btn: QPushButton) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(cmd)
+        orig = self._i18n.tr("builder.guide.copy_cmd")
+        btn.setText(self._i18n.tr("common.copied"))
+        QTimer.singleShot(1500, lambda b=btn, txt=orig: b.setText(txt) if b is not None else None)
+
     def set_toolchain(self, report: ToolchainReport) -> None:
         self._toolchain = report
         self._render_toolchain()
 
     def _render_toolchain(self) -> None:
         t = self._i18n.tr
+        self.btn_recheck_done.setText(t("builder.guide.recheck_done"))
+        self.btn_open_build_docs.setText(t("builder.guide.open_docs"))
+        self.btn_open_build_docs.setVisible(self._build_docs_path() is not None)
+
         if self._toolchain is None:
             self.lbl_hero_env.setText(t("builder.hero.env_checking"))
             self.lbl_hero_env.setObjectName("mutedLabel")
+            self.callout_missing_env.clear_rows()
+            self._missing_item_rows.clear()
             self.callout_missing_env.setVisible(False)
             _repolish(self.lbl_hero_env)
+            self._refresh_hero_button()
             return
 
         report = self._toolchain
         is_zh = self._i18n.language == "zh"
 
-        # Plain-language Hero status
+        # Plain-language Hero status + per-item install guidance rows
+        self.callout_missing_env.clear_rows()
+        self._missing_item_rows.clear()
         if report.ready:
             self.lbl_hero_env.setText(t("builder.hero.env_ready"))
             self.lbl_hero_env.setObjectName("okLabel")
             self.callout_missing_env.setVisible(False)
         else:
-            missing_pairs = format_missing_toolchain_items(report, is_zh=is_zh)
-            names = ("、" if is_zh else ", ").join(name for name, _ in missing_pairs) or "-"
+            details = format_missing_toolchain_details(report, is_zh=is_zh)
+            names = ("、" if is_zh else ", ").join(d["name"] for d in details) or "-"
             self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
             self.lbl_hero_env.setObjectName("warningLabel")
-            lines = [f"• {name}：{fix}" if is_zh and fix else (f"• {name}: {fix}" if fix else f"• {name}") for name, fix in missing_pairs]
-            if lines:
-                self.callout_missing_env.setText("\n".join(lines))
+            summary_lines: list[str] = []
+            for d in details:
+                name = d["name"]
+                fix = d["fix"]
+                role = t(d["role_key"]) if d["role_key"] else ""
+                url = d["url"]
+                cmd = d["install_cmd"]
+                summary_lines.append(
+                    f"• {name}：{fix}" if is_zh and fix else (f"• {name}: {fix}" if fix else f"• {name}")
+                )
+
+                row_card = QFrame()
+                row_card.setProperty("subcard", "true")
+                rl = QHBoxLayout(row_card)
+                rl.setContentsMargins(10, 8, 10, 8)
+                rl.setSpacing(10)
+
+                info_col = QVBoxLayout()
+                info_col.setContentsMargins(0, 0, 0, 0)
+                info_col.setSpacing(2)
+                lbl_name = QLabel(name)
+                lbl_name.setObjectName("cardTitle")
+                lbl_name.setWordWrap(True)
+                info_col.addWidget(lbl_name)
+                if role:
+                    lbl_role = QLabel(role)
+                    lbl_role.setObjectName("mutedLabel")
+                    lbl_role.setWordWrap(True)
+                    info_col.addWidget(lbl_role)
+                if fix:
+                    lbl_fix = QLabel(fix)
+                    lbl_fix.setWordWrap(True)
+                    info_col.addWidget(lbl_fix)
+                rl.addLayout(info_col, 1)
+
+                btn_col = QVBoxLayout()
+                btn_col.setContentsMargins(0, 0, 0, 0)
+                btn_col.setSpacing(6)
+                if url:
+                    btn_dl = QPushButton(t("builder.guide.open_download"))
+                    btn_dl.setProperty("variant", "secondary")
+                    btn_dl.setToolTip(url)
+                    btn_dl.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+                    btn_col.addWidget(btn_dl)
+                if cmd:
+                    btn_cmd = QPushButton(t("builder.guide.copy_cmd"))
+                    btn_cmd.setProperty("variant", "secondary")
+                    btn_cmd.setToolTip(cmd)
+                    btn_cmd.clicked.connect(lambda _=False, c=cmd, b=btn_cmd: self._copy_install_command(c, b))
+                    btn_col.addWidget(btn_cmd)
+                btn_col.addStretch(1)
+                rl.addLayout(btn_col)
+
+                self.callout_missing_env.add_row_widget(row_card)
+                self._missing_item_rows.append(row_card)
+
+            if summary_lines:
+                self.callout_missing_env.set_summary_text("\n".join(summary_lines))
                 self.callout_missing_env.setVisible(True)
             else:
                 self.callout_missing_env.setVisible(False)
         _repolish(self.lbl_hero_env)
+        self._refresh_hero_button()
 
         # Detailed 7+ row table inside collapsed Advanced panel
         self.badge_tc.setText(t("common.ready") if report.ready else t("common.missing"))
@@ -723,10 +929,20 @@ class BuildCenterView(QWidget):
         if self._building:
             self.btn_start_build.setText(t("builder.cancel"))
             self.btn_start_build.setProperty("variant", "danger")
+            self.btn_start_build.setEnabled(True)
+            self.lbl_build_blocked_hint.setVisible(False)
         else:
             self.btn_start_build.setText(t("builder.start"))
             self.btn_start_build.setProperty("variant", "primary")
-        self.btn_start_build.setEnabled(True)
+            env_incomplete = self._toolchain is not None and not self._toolchain.ready
+            self.btn_start_build.setEnabled(not env_incomplete)
+            if env_incomplete:
+                is_zh = self._i18n.language == "zh"
+                missing_cnt = max(1, len(format_missing_toolchain_details(self._toolchain, is_zh=is_zh)))
+                self.lbl_build_blocked_hint.setText(t("builder.hero.build_blocked", count=missing_cnt))
+                self.lbl_build_blocked_hint.setVisible(True)
+            else:
+                self.lbl_build_blocked_hint.setVisible(False)
         _repolish(self.btn_start_build)
 
     def set_build_state(self, state: str) -> None:

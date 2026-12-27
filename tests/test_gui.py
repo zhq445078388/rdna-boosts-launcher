@@ -219,12 +219,18 @@ class TestNativeGui(unittest.TestCase):
         i18n = I18n("zh")
         wiz = FirstRunWizard(i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
         try:
+            # Step 0 is Language & Appearance
             self.assertEqual(wiz.stack.currentIndex(), 0)
-            # Step 1 MUST default to zero-jargon One-Click Auto-Build (NO gfx* checkboxes, import hidden)
+            self.assertEqual(wiz.combo_theme.itemText(0), "深色")
+            self.assertEqual(wiz.combo_theme.itemText(1), "浅色")
+
+            # Step 1 is Prepare Engine (zero-jargon One-Click Auto-Build, default checked)
+            wiz._next_step()
+            self.assertEqual(wiz.stack.currentIndex(), 1)
             self.assertTrue(wiz.radio_self_build.isChecked())
             self.assertFalse(wiz.radio_import.isChecked())
             self.assertEqual(wiz.selected_engine_mode, "self_build")
-            self.assertFalse(wiz.chk_auto_start_build.isChecked())
+            self.assertTrue(wiz.chk_auto_start_build.isChecked())
             self.assertFalse(hasattr(wiz, "arch_checks"))
             self.assertTrue(wiz.box_import.isHidden())
             self.assertFalse(wiz.import_panel.isVisible())
@@ -237,7 +243,7 @@ class TestNativeGui(unittest.TestCase):
             self.assertTrue(wiz.box_import.isHidden())
             self.assertTrue(wiz.radio_self_build.isChecked())
 
-            # Step 1 auto-detect populates selected_gpu_archs silently while showing plain-language summary
+            # Engine step auto-detect populates selected_gpu_archs silently while showing plain-language summary
             from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
 
             rec = recommend_build_targets(
@@ -254,9 +260,9 @@ class TestNativeGui(unittest.TestCase):
             self.assertNotIn("gfx1201", wiz.lbl_gpu_summary.text())
             self.assertNotIn("gfx1101", wiz.lbl_gpu_summary.text())
 
+            # Step 2 is Prepare Models
             wiz._next_step()
-            self.assertEqual(wiz.stack.currentIndex(), 1)
-            # Step 2 (no existing models) defaults to Download Model with Official vs Uncensored toggle + mandatory MTP/mmproj
+            self.assertEqual(wiz.stack.currentIndex(), 2)
             self.assertTrue(wiz.banner_existing_models.isHidden())
             self.assertTrue(wiz.chk_start_now.isChecked())
             self.assertTrue(wiz.radio_download.isChecked())
@@ -278,10 +284,10 @@ class TestNativeGui(unittest.TestCase):
             self.assertTrue(any(fn.startswith("mtp-") for fn in filenames))
             self.assertTrue(any(fn.startswith("mmproj-") for fn in filenames))
 
-            wiz._next_step()
-            self.assertEqual(wiz.stack.currentIndex(), 2)
             wiz._prev_step()
             self.assertEqual(wiz.stack.currentIndex(), 1)
+            wiz._prev_step()
+            self.assertEqual(wiz.stack.currentIndex(), 0)
         finally:
             wiz.close()
 
@@ -782,10 +788,12 @@ class TestNativeGui(unittest.TestCase):
         from rdna_launcher.gui.wizard import FirstRunWizard
         from rdna_launcher.hardware.gpu_detect import DetectedAmdGpu, recommend_build_targets
 
-        # Wizard Step 2 detects already-present local models, hides download form, and does NOT queue download
+        # Wizard Step 3 (index 2) detects already-present local models, hides download form, and does NOT queue download
         wiz = FirstRunWizard(I18n("zh"), existing_model_count=4, probe_toolchain=False)
         try:
             wiz._next_step()
+            wiz._next_step()
+            self.assertEqual(wiz.stack.currentIndex(), 2)
             self.assertFalse(wiz.banner_existing_models.isHidden())
             self.assertFalse(wiz.btn_toggle_step2_more.isHidden())
             self.assertTrue(wiz.step2_actions_container.isHidden())
@@ -3058,6 +3066,201 @@ class TestNativeGui(unittest.TestCase):
                 self.assertTrue(vr.btn_toggle_logs.isChecked())
             finally:
                 win.quit_application()
+
+    def test_wizard_batch_b_order_i18n_autobuild_and_disk_check(self) -> None:
+        from unittest import mock
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.view_models import ModelLibraryView
+        from rdna_launcher.gui.wizard import FirstRunWizard
+        from rdna_launcher.models.downloader import query_free_disk_bytes
+
+        # 1. Step 0 is language/theme; switching language translates wizard immediately without mutating main I18n
+        main_i18n = I18n("zh")
+        wiz = FirstRunWizard(main_i18n, initial_language="zh", initial_theme="dark", probe_toolchain=False)
+        try:
+            self.assertEqual(wiz.stack.currentIndex(), 0)
+            self.assertEqual(wiz.step_pills[0].text(), "1 · 语言与外观")
+            self.assertEqual(wiz.combo_theme.itemText(0), "深色")
+            self.assertEqual(wiz.combo_theme.itemText(1), "浅色")
+            self.assertEqual(wiz.btn_ed_official.text(), "官方版")
+            self.assertEqual(wiz.btn_ed_uncensored.text(), "无审查版")
+            self.assertIn("Heretic", wiz.btn_ed_uncensored.toolTip())
+            self.assertTrue(wiz.ext_body.isHidden())
+            self.assertTrue(wiz.ext_guide.isHidden())
+
+            # Switch language to English inside wizard
+            wiz.combo_lang.setCurrentIndex(wiz.combo_lang.findData("en"))
+            self.assertEqual(wiz.selected_language, "en")
+            self.assertEqual(wiz.step_pills[0].text(), "1 · Language & Theme")
+            self.assertEqual(wiz.combo_theme.itemText(0), "Dark")
+            self.assertEqual(wiz.combo_theme.itemText(1), "Light")
+            self.assertEqual(wiz.btn_ed_official.text(), "Official")
+            self.assertEqual(wiz.btn_ed_uncensored.text(), "Uncensored")
+            # Cancel must NOT leak language change to main I18n
+            wiz.reject()
+            self.assertEqual(main_i18n.language, "zh")
+        finally:
+            wiz.close()
+
+        # 2. Initial external model roots auto-expands external folder block
+        wiz_ext = FirstRunWizard(
+            I18n("zh"),
+            initial_model_roots=[r"D:\MyModels"],
+            probe_toolchain=False,
+        )
+        try:
+            self.assertFalse(wiz_ext.ext_body.isHidden())
+            self.assertTrue(wiz_ext.ext_guide.isHidden())
+        finally:
+            wiz_ext.close()
+
+        # 3. Auto-build defaults to True; incomplete toolchain unchecks & disables it; ready restores it
+        wiz_tc = FirstRunWizard(I18n("zh"), probe_toolchain=False)
+        try:
+            self.assertTrue(wiz_tc.chk_auto_start_build.isChecked())
+            self.assertTrue(wiz_tc.chk_auto_start_build.isEnabled())
+            tc_incomplete = ToolchainReport(
+                ready=False,
+                items=[
+                    ToolStatus("cmake", "missing", fix_zh="pip install cmake"),
+                    ToolStatus("windows_sdk_mt_rc", "missing", fix_zh="安装 Windows SDK"),
+                ],
+            )
+            wiz_tc.apply_toolchain_report(tc_incomplete)
+            self.assertFalse(wiz_tc.chk_auto_start_build.isChecked())
+            self.assertFalse(wiz_tc.chk_auto_start_build.isEnabled())
+            self.assertIn("2", wiz_tc.lbl_auto_build_hint.text())
+            self.assertIn("自编译中心", wiz_tc.lbl_tc_status.text())
+
+            # When toolchain becomes ready again (and user hasn't manually unchecked), it restores checked
+            tc_ready = ToolchainReport(ready=True, items=[ToolStatus("cmake", "ok")])
+            wiz_tc.apply_toolchain_report(tc_ready)
+            self.assertTrue(wiz_tc.chk_auto_start_build.isEnabled())
+            self.assertTrue(wiz_tc.chk_auto_start_build.isChecked())
+
+            # If user manually unchecks, a subsequent ready report preserves user choice
+            wiz_tc.chk_auto_start_build.click()
+            self.assertFalse(wiz_tc.chk_auto_start_build.isChecked())
+            wiz_tc.apply_toolchain_report(tc_ready)
+            self.assertFalse(wiz_tc.chk_auto_start_build.isChecked())
+        finally:
+            wiz_tc.close()
+
+        # 4. Disk space check in wizard: insufficient space shows red warning and blocks finish
+        with tempfile.TemporaryDirectory() as td:
+            nonexistent_sub = Path(td) / "a" / "b" / "models"
+            self.assertIsNotNone(query_free_disk_bytes(nonexistent_sub))
+            wiz_disk = FirstRunWizard(I18n("zh"), models_dir=None, probe_toolchain=False)
+            try:
+                wiz_disk._next_step()
+                wiz_disk._next_step()
+                self.assertEqual(wiz_disk.stack.currentIndex(), 2)
+                self.assertEqual(wiz_disk.btn_next.text(), "开始准备")
+                self.assertIn("完成后将会", wiz_disk.lbl_summary_title.text())
+
+                # Simulate only 5 GiB free for a ~30+ GiB model
+                wiz_disk.apply_free_disk_bytes(5 * 1024 ** 3)
+                self.assertFalse(wiz_disk.lbl_disk_free.isHidden())
+                self.assertFalse(wiz_disk.lbl_disk_warn.isHidden())
+                self.assertIn("磁盘空间不足", wiz_disk.lbl_disk_warn.text())
+                self.assertFalse(wiz_disk.btn_next.isEnabled())
+                with mock.patch.object(wiz_disk, "accept") as mock_acc:
+                    wiz_disk._next_step()
+                    self.assertEqual(mock_acc.call_count, 0)
+
+                # Unchecking start_now unblocks finish
+                wiz_disk.chk_start_now.setChecked(False)
+                self.assertTrue(wiz_disk.btn_next.isEnabled())
+                with mock.patch.object(wiz_disk, "accept") as mock_acc:
+                    wiz_disk._next_step()
+                    self.assertEqual(mock_acc.call_count, 1)
+            finally:
+                wiz_disk.close()
+
+            # 5. ModelLibraryView disk space warning confirmation (No cancels, Yes proceeds)
+            vm = ModelLibraryView(I18n("zh"), models_dir=nonexistent_sub)
+            try:
+                emitted: list[object] = []
+                vm.download_requested.connect(emitted.append)
+                with (
+                    mock.patch("rdna_launcher.gui.view_models.query_free_disk_bytes", return_value=2 * 1024 ** 3),
+                    mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as m_no,
+                ):
+                    vm._emit_catalog_download()
+                    self.assertEqual(m_no.call_count, 1)
+                    self.assertEqual(len(emitted), 0)
+
+                with (
+                    mock.patch("rdna_launcher.gui.view_models.query_free_disk_bytes", return_value=2 * 1024 ** 3),
+                    mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes) as m_yes,
+                ):
+                    vm._emit_catalog_download()
+                    self.assertEqual(m_yes.call_count, 1)
+                    self.assertEqual(len(emitted), 1)
+            finally:
+                vm.close()
+
+    def test_builder_batch_b_friendly_names_guide_cards_and_disable_button(self) -> None:
+        from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.view_builder import BuildCenterView, format_missing_toolchain_items
+
+        # 1. Real toolchain.py check item names map to friendly ZH & EN names
+        real_items = [
+            ToolStatus("rocm_sdk", "missing", fix_zh="安装 ROCm SDK", fix_en="Install ROCm SDK"),
+            ToolStatus("rocm_sdk_libraries", "missing", fix_zh="安装 libraries", fix_en="Install libraries"),
+            ToolStatus("clang", "missing", fix_zh="检查 clang", fix_en="Check clang"),
+            ToolStatus("cmake", "missing", fix_zh="pip install cmake", fix_en="pip install cmake"),
+            ToolStatus("ninja", "missing", fix_zh="pip install ninja", fix_en="pip install ninja"),
+            ToolStatus("git", "missing", fix_zh="安装 Git", fix_en="Install Git"),
+            ToolStatus("vs_buildtools", "missing", fix_zh="安装 VS", fix_en="Install VS"),
+            ToolStatus("windows_sdk_mt_rc", "missing", fix_zh="安装 Windows SDK", fix_en="Install Windows SDK"),
+        ]
+        rep = ToolchainReport(ready=False, items=real_items)
+        zh_names = [n for n, _ in format_missing_toolchain_items(rep, is_zh=True)]
+        en_names = [n for n, _ in format_missing_toolchain_items(rep, is_zh=False)]
+        for raw_key in ("rocm_sdk", "rocm_sdk_libraries", "vs_buildtools", "windows_sdk_mt_rc"):
+            self.assertNotIn(raw_key, zh_names)
+            self.assertNotIn(raw_key, en_names)
+        self.assertIn("ROCm（TheRock）Python SDK", zh_names)
+        self.assertIn("Windows SDK", zh_names)
+        self.assertIn("CMake", en_names)
+        self.assertIn("Visual Studio Build Tools", en_names)
+
+        # 2. BuildCenterView disables build button when incomplete, enables when ready or probing
+        repo_root = Path(__file__).resolve().parents[1]
+        vb = BuildCenterView(I18n("zh"), repo_root=repo_root)
+        try:
+            # Before toolchain report arrives, button remains clickable
+            self.assertTrue(vb.btn_start_build.isEnabled())
+            self.assertTrue(vb.lbl_build_blocked_hint.isHidden())
+
+            tc_miss = ToolchainReport(
+                ready=False,
+                items=[
+                    ToolStatus("cmake", "missing", fix_zh="pip install cmake"),
+                    ToolStatus("windows_sdk_mt_rc", "missing", fix_zh="安装 Windows SDK"),
+                ],
+            )
+            vb.set_toolchain(tc_miss)
+            self.assertFalse(vb.btn_start_build.isEnabled())
+            self.assertFalse(vb.lbl_build_blocked_hint.isHidden())
+            self.assertIn("2", vb.lbl_build_blocked_hint.text())
+            self.assertFalse(vb.callout_missing_env.isHidden())
+            self.assertEqual(len(vb._missing_item_rows), 2)
+            self.assertFalse(vb.btn_open_build_docs.isHidden())
+
+            # Ready restores build button and hides guide & blocked hint
+            vb.set_toolchain(ToolchainReport(ready=True, items=[ToolStatus("cmake", "ok")]))
+            self.assertTrue(vb.btn_start_build.isEnabled())
+            self.assertTrue(vb.lbl_build_blocked_hint.isHidden())
+            self.assertTrue(vb.callout_missing_env.isHidden())
+        finally:
+            vb.close()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -40,7 +41,7 @@ from ..models.catalog import (
     fetch_hf_repo_edition,
     list_catalog_families,
 )
-from ..models.downloader import DownloadJobStatus
+from ..models.downloader import DownloadJobStatus, query_free_disk_bytes, required_download_bytes
 from ..models.library import ModelEntry
 from .i18n import I18n
 from .workers import GenericAsyncTask
@@ -716,12 +717,31 @@ class ModelLibraryView(QWidget):
             mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
         )
 
+    def _confirm_disk_space_for_spec(self, spec: dict[str, Any]) -> bool:
+        total_bytes = int(spec.get("total_bytes") or 0)
+        needed = required_download_bytes(total_bytes)
+        if needed <= 0:
+            return True
+        free_bytes = query_free_disk_bytes(self._models_dir)
+        if free_bytes is None or needed <= free_bytes:
+            return True
+        reply = QMessageBox.warning(
+            self,
+            self._i18n.tr("models.dl.disk_warn_title"),
+            self._i18n.tr("models.dl.disk_warn_body", needed=_fmt_gib(needed), free=_fmt_gib(free_bytes)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def _emit_catalog_download(self) -> None:
         ed = self._current_edition
         q = self._selected_quant()
         if ed is None or q is None:
             return
         spec = build_download_spec(ed, q, self._selected_attachments(), self._mirror)
+        if not self._confirm_disk_space_for_spec(spec):
+            return
         self.download_requested.emit(spec)
 
     def _fetch_custom_repo(self) -> None:
@@ -878,6 +898,8 @@ class ModelLibraryView(QWidget):
         if ed is None or not isinstance(q, QuantVariant):
             return
         spec = build_download_spec(ed, q, self._selected_custom_attachments(), self._mirror)
+        if not self._confirm_disk_space_for_spec(spec):
+            return
         self.download_requested.emit(spec)
 
     def upsert_download_job(self, status: DownloadJobStatus) -> None:
