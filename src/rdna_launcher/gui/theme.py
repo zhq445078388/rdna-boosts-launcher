@@ -301,8 +301,8 @@ QLabel#accentLabel {{
     font-weight: 600;
 }}
 
-/* Pill badges */
-QLabel[pill="true"] {{
+/* Pill badges (both QLabel and clickable top-bar QPushButton) */
+QLabel[pill="true"], QPushButton[pill="true"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -312,7 +312,7 @@ QLabel[pill="true"] {{
     color: {p["text_secondary"]};
 }}
 
-QLabel[pill="ok"] {{
+QLabel[pill="ok"], QPushButton[pill="ok"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -322,7 +322,7 @@ QLabel[pill="ok"] {{
     color: {p["ok"]};
 }}
 
-QLabel[pill="warn"] {{
+QLabel[pill="warn"], QPushButton[pill="warn"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -332,7 +332,7 @@ QLabel[pill="warn"] {{
     color: {p["warn"]};
 }}
 
-QLabel[pill="error"] {{
+QLabel[pill="error"], QPushButton[pill="error"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -342,7 +342,7 @@ QLabel[pill="error"] {{
     color: {p["error"]};
 }}
 
-QLabel[pill="info"] {{
+QLabel[pill="info"], QPushButton[pill="info"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -352,7 +352,7 @@ QLabel[pill="info"] {{
     color: {p["secondary"]};
 }}
 
-QLabel[pill="accent"] {{
+QLabel[pill="accent"], QPushButton[pill="accent"] {{
     border-radius: 10px;
     padding: 3px 10px;
     font-size: 11px;
@@ -360,6 +360,11 @@ QLabel[pill="accent"] {{
     border: 1px solid {p["accent"]};
     background-color: {p["accent_soft"]};
     color: {p["accent"]};
+}}
+
+QPushButton[pill="true"]:hover, QPushButton[pill="ok"]:hover, QPushButton[pill="warn"]:hover,
+QPushButton[pill="error"]:hover, QPushButton[pill="info"]:hover, QPushButton[pill="accent"]:hover {{
+    border-color: {p["text"]};
 }}
 
 /* Buttons */
@@ -850,6 +855,48 @@ QFrame[banner="true"] {{
     background-color: {p["card_alt"]};
     border: 1px solid {p["accent"]};
     border-radius: 8px;
+}}
+
+QFrame[readyBanner="true"] {{
+    background-color: {p["ok_soft"]};
+    border: 1px solid {p["ok"]};
+    border-radius: 8px;
+}}
+
+QFrame[onboardingRow="done"] {{
+    background-color: {p["card_alt"]};
+    border: 1px solid {p["border"]};
+    border-radius: 8px;
+}}
+
+QFrame[onboardingRow="current"] {{
+    background-color: {p["accent_soft"]};
+    border: 1px solid {p["accent"]};
+    border-radius: 8px;
+}}
+
+QFrame[onboardingRow="pending"] {{
+    background-color: {p["card_alt"]};
+    border: 1px solid {p["border"]};
+    border-radius: 8px;
+}}
+
+QLabel[stepState="done"] {{
+    color: {p["ok"]};
+    font-size: 14px;
+    font-weight: 700;
+}}
+
+QLabel[stepState="current"] {{
+    color: {p["accent"]};
+    font-size: 14px;
+    font-weight: 700;
+}}
+
+QLabel[stepState="pending"] {{
+    color: {p["muted"]};
+    font-size: 14px;
+    font-weight: 600;
 }}
 
 QFrame[subcard="guide"] {{

@@ -177,16 +177,24 @@ class TestNativeGui(unittest.TestCase):
             try:
                 tc = win.tray_controller
                 texts = [a.text() for a in tc.menu.actions() if not a.isSeparator()]
-                self.assertEqual(len(texts), 6)
+                self.assertEqual(len(texts), 7)
+                self.assertFalse(tc.act_open_chat.isEnabled())
+
+                tc.set_status("starting", "127.0.0.1:8080")
+                self.assertFalse(tc.act_start.isEnabled())
+                self.assertTrue(tc.act_stop.isEnabled())
+                self.assertFalse(tc.act_open_chat.isEnabled())
 
                 tc.set_status("running", "127.0.0.1:8080")
                 self.assertFalse(tc.act_start.isEnabled())
                 self.assertTrue(tc.act_stop.isEnabled())
+                self.assertTrue(tc.act_open_chat.isEnabled())
                 self.assertIn("127.0.0.1:8080", tc.tray.toolTip())
 
                 tc.set_status("idle")
                 self.assertTrue(tc.act_start.isEnabled())
                 self.assertFalse(tc.act_stop.isEnabled())
+                self.assertFalse(tc.act_open_chat.isEnabled())
 
                 # Simulate closeEvent minimizing to tray when tray is visible
                 win.show()
@@ -1062,7 +1070,9 @@ class TestNativeGui(unittest.TestCase):
 
                 vr = win.view_run
                 self.assertFalse(hasattr(vr, "btn_auto_gen"))
-                self.assertTrue(vr.btn_empty_new_wizard.isVisibleTo(vr))
+                # The onboarding checklist (step 3) replaces the duplicate empty-state card.
+                self.assertTrue(vr.onboarding_card.isVisibleTo(vr))
+                self.assertTrue(vr._onboarding_rows[2].btn_action.isVisibleTo(vr))
                 self.assertEqual(len(vr.presets), 0)
 
                 with mock.patch.object(win.scanner, "scan", return_value=[model]):
@@ -1071,7 +1081,9 @@ class TestNativeGui(unittest.TestCase):
                         self.app.processEvents()
                 # Still 0 presets after discovering local models!
                 self.assertEqual(len(vr.presets), 0)
-                self.assertTrue(vr.btn_empty_new_wizard.isVisibleTo(vr))
+                # The onboarding checklist (step 3) replaces the duplicate empty-state card.
+                self.assertTrue(vr.onboarding_card.isVisibleTo(vr))
+                self.assertTrue(vr._onboarding_rows[2].btn_action.isVisibleTo(vr))
 
                 # 3. Empty model list disables Next and shows clear guidance
                 empty_wiz = PresetWizardDialog(
@@ -2842,6 +2854,210 @@ class TestNativeGui(unittest.TestCase):
             self.assertTrue(STRINGS["en"][k].strip(), k)
             self.assertIsNone(cjk.search(STRINGS["en"][k]), f"untranslated EN text for {k}")
             self.assertNotEqual(STRINGS["zh"][k], STRINGS["en"][k], f"zh not localized for {k}")
+
+    def test_batch_a_onboarding_checklist_and_no_models_guard(self) -> None:
+        from unittest import mock
+
+        from rdna_launcher.core.presets import LauncherPreset
+        from rdna_launcher.models.downloader import DownloadJobStatus
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, paths = self._make_window(tmp)
+            try:
+                vr = win.view_run
+                # Initial state: no engine, no models, no presets -> checklist visible, step 1 highlighted
+                self.assertFalse(vr.onboarding_card.isHidden())
+                self.assertEqual(vr._onboarding_rows[0].frame.property("onboardingRow"), "current")
+                self.assertEqual(vr._onboarding_rows[0].lbl_icon.text(), "●")
+                self.assertEqual(vr._onboarding_rows[0].btn_action.property("variant"), "primary")
+                self.assertEqual(vr._onboarding_rows[1].lbl_icon.text(), "○")
+                self.assertEqual(vr._onboarding_rows[2].lbl_icon.text(), "○")
+                self.assertTrue(vr._onboarding_rows[3].btn_action.isHidden())
+                # Old orange warning label stays hidden
+                self.assertTrue(vr.lbl_build_warn.isHidden())
+
+                # Build progress & download progress update checklist status text
+                win._on_build_runner_progress(1, 4, 45.0, "[stage]")
+                self.assertIn("45%", vr._onboarding_rows[0].lbl_status.text())
+                st_dl = DownloadJobStatus(
+                    job_id="dl1",
+                    label="Model",
+                    repo_id="org/model",
+                    target_dir=paths.models_dir / "m",
+                    state="downloading",
+                    files_total=1,
+                    files_done=0,
+                    current_file="m.gguf",
+                    bytes_downloaded=370,
+                    bytes_total=1000,
+                    speed_bps=100.0,
+                    error="",
+                    created_at="2026-01-01T00:00:00Z",
+                )
+                win._on_download_job_updated(st_dl)
+                self.assertIn("37%", vr._onboarding_rows[1].lbl_status.text())
+
+                # navigate_requested switches pages cleanly
+                vr._onboarding_rows[0].btn_action.click()
+                self.assertEqual(win.stack.currentIndex(), 2)
+                vr._onboarding_rows[1].btn_action.click()
+                self.assertEqual(win.stack.currentIndex(), 1)
+                win.set_page(0)
+
+                # Clicking New Preset when no complete models exist must NOT open wizard
+                with (
+                    mock.patch.object(vr, "create_preset_wizard_dialog") as mock_wiz,
+                    mock.patch("rdna_launcher.gui.view_run.QMessageBox") as mock_mb_cls,
+                ):
+                    fake_box = mock_mb_cls.return_value
+                    go_btn = object()
+                    cancel_btn = object()
+                    fake_box.addButton.side_effect = [go_btn, cancel_btn]
+                    fake_box.clickedButton.return_value = go_btn
+                    res = vr.open_new_preset_wizard()
+                    self.assertIsNone(res)
+                    mock_wiz.assert_not_called()
+                    self.assertEqual(win.stack.currentIndex(), 1)
+
+                # Satisfy engine -> step 2 becomes current
+                vr.set_executable_state("llama-server.exe", True, "v1.0-gfx1201")
+                self.assertEqual(vr._onboarding_rows[0].lbl_icon.text(), "✓")
+                self.assertIn("v1.0-gfx1201", vr._onboarding_rows[0].lbl_status.text())
+                self.assertEqual(vr._onboarding_rows[1].frame.property("onboardingRow"), "current")
+
+                # Satisfy model -> step 3 becomes current
+                model = _make_sample_model(tmp)
+                vr.set_models([model])
+                self.assertEqual(vr._onboarding_rows[1].lbl_icon.text(), "✓")
+                self.assertEqual(vr._onboarding_rows[2].frame.property("onboardingRow"), "current")
+
+                # Satisfy preset -> all 3 prerequisite steps done -> checklist auto-hides
+                preset = LauncherPreset(id="p1", name="P1", config={"model_path": str(model.primary_path)})
+                vr.set_presets([preset])
+                self.assertTrue(vr.onboarding_card.isHidden())
+
+                # Deleting all presets makes checklist reappear immediately
+                vr.set_presets([])
+                self.assertFalse(vr.onboarding_card.isHidden())
+                self.assertEqual(vr._onboarding_rows[2].frame.property("onboardingRow"), "current")
+            finally:
+                win.quit_application()
+
+    def test_batch_a_health_probe_ready_banner_and_tray(self) -> None:
+        import time
+        from unittest import mock
+
+        from rdna_launcher.core.presets import LauncherPreset
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            win, _ = self._make_window(tmp)
+            try:
+                model = _make_sample_model(tmp)
+                preset = LauncherPreset(
+                    id="p1",
+                    name="P1",
+                    config={"model_path": str(model.primary_path), "host": "0.0.0.0", "port": 8091},
+                )
+                vr = win.view_run
+                vr.set_models([model])
+                vr.set_presets([preset])
+                vr.set_active_preset_id("p1")
+
+                # Verify 0.0.0.0 normalizes to 127.0.0.1 for probing and chat URL
+                self.assertEqual(win._current_probe_host_port(), ("127.0.0.1", 8091))
+                self.assertTrue(vr.chat_url().endswith("127.0.0.1:8091/"))
+
+                # 1) Server transitions to running, health probe not yet ok -> loading state
+                with mock.patch(
+                    "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
+                    return_value={"ok": False, "status": 503},
+                ) as mock_probe:
+                    win._on_server_state_changed("running")
+                    deadline = time.monotonic() + 3.0
+                    while win._health_probe_in_flight and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+                    self.assertGreaterEqual(mock_probe.call_count, 1)
+                    self.assertFalse(win._server_ready)
+                    self.assertEqual(win.badge_server.property("pill"), "warn")
+                    self.assertIn("加载模型中", win.badge_server.text())
+                    self.assertEqual(win._tray_status(), "starting")
+                    self.assertFalse(win.tray_controller.act_open_chat.isEnabled())
+                    self.assertTrue(vr.ready_banner.isHidden())
+                    self.assertTrue(win._health_probe_timer.isActive())
+
+                # 2) Next health probe succeeds -> ready state, timer stops, banner shown, tray enabled
+                with mock.patch(
+                    "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
+                    return_value={"ok": True, "status": 200},
+                ):
+                    win._poll_server_health()
+                    deadline = time.monotonic() + 3.0
+                    while not win._server_ready and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+                    self.assertTrue(win._server_ready)
+                    self.assertFalse(win._health_probe_timer.isActive())
+                    self.assertEqual(win.badge_server.property("pill"), "ok")
+                    self.assertIn("已就绪", win.badge_server.text())
+                    self.assertEqual(win._tray_status(), "running")
+                    self.assertTrue(win.tray_controller.act_open_chat.isEnabled())
+                    self.assertFalse(vr.ready_banner.isHidden())
+                    self.assertIn("127.0.0.1:8091/v1", vr.lbl_ready_hint.text())
+                    self.assertFalse(vr._onboarding_rows[3].btn_action.isHidden())
+
+                # 3) Server stops -> ready cleared, banner hidden, tray open_chat disabled
+                win._on_server_state_changed("stopped")
+                self.assertFalse(win._server_ready)
+                self.assertFalse(win._health_probe_timer.isActive())
+                self.assertTrue(vr.ready_banner.isHidden())
+                self.assertFalse(win.tray_controller.act_open_chat.isEnabled())
+            finally:
+                win.quit_application()
+
+    def test_batch_a_clickable_badges_and_collapsible_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            win, _ = self._make_window(Path(td))
+            try:
+                # Top badges are clickable and navigate cleanly
+                self.assertIn("引擎：未安装", win.badge_build.text())
+                self.assertTrue(bool(win.badge_build.toolTip().strip()))
+                self.assertTrue(bool(win.badge_server.toolTip().strip()))
+
+                win.badge_build.click()
+                self.assertEqual(win.stack.currentIndex(), 2)
+                win.badge_server.click()
+                self.assertEqual(win.stack.currentIndex(), 0)
+
+                # English wording check
+                win.i18n.set_language("en")
+                self.assertEqual(win.badge_build.text(), "Engine: not installed")
+                win.i18n.set_language("zh")
+
+                # Logs placeholder & collapsible drawer
+                vr = win.view_run
+                self.assertTrue(bool(vr.txt_logs.placeholderText().strip()))
+                self.assertIn("运行日志", vr.txt_logs.placeholderText())
+                # Collapsed by default when stopped and empty
+                self.assertTrue(vr.txt_logs.isHidden())
+                self.assertFalse(vr.btn_toggle_logs.isChecked())
+
+                # Manual toggle expands & collapses
+                vr.btn_toggle_logs.click()
+                self.assertFalse(vr.txt_logs.isHidden())
+                vr.btn_toggle_logs.click()
+                self.assertTrue(vr.txt_logs.isHidden())
+
+                # Starting server auto-expands logs
+                vr.set_server_state("starting")
+                self.assertFalse(vr.txt_logs.isHidden())
+                self.assertTrue(vr.btn_toggle_logs.isChecked())
+            finally:
+                win.quit_application()
 
 
 if __name__ == "__main__":

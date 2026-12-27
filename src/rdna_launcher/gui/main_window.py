@@ -100,17 +100,23 @@ class MainWindow(QMainWindow):
         self.settings = settings if settings is not None else load_settings(paths.settings_file)
         self._explicit_quit = False
         self._server_state = "stopped"
+        self._server_ready = False
+        self._health_probe_in_flight = False
         self._building = False
         self._build_preparing = False
         self._build_packaging = False
         self._open_wizard: FirstRunWizard | None = None
         self._tasks: list[GenericAsyncTask] = []
         self._cached_models: list[Any] = []
+        self._download_jobs: dict[str, DownloadJobStatus] = {}
         self._build_cancel_event = threading.Event()
         self._save_run_timer = QTimer(self)
         self._save_run_timer.setSingleShot(True)
         self._save_run_timer.setInterval(400)
         self._save_run_timer.timeout.connect(self._persist_run_config_now)
+        self._health_probe_timer = QTimer(self)
+        self._health_probe_timer.setInterval(1000)
+        self._health_probe_timer.timeout.connect(self._poll_server_health)
 
         self.i18n = I18n(self.settings.language, self)
         self.preset_mgr = PresetManager(self.paths.presets_file)
@@ -255,12 +261,18 @@ class MainWindow(QMainWindow):
         mini_box.addLayout(bars_row)
         tb.addLayout(mini_box)
 
-        self.badge_build = QLabel()
+        self.badge_build = QPushButton()
+        self.badge_build.setFlat(True)
+        self.badge_build.setCursor(Qt.CursorShape.PointingHandCursor)
         self.badge_build.setProperty("pill", "true")
+        self.badge_build.clicked.connect(lambda: self.set_page(2))
         tb.addWidget(self.badge_build)
 
-        self.badge_server = QLabel()
+        self.badge_server = QPushButton()
+        self.badge_server.setFlat(True)
+        self.badge_server.setCursor(Qt.CursorShape.PointingHandCursor)
         self.badge_server.setProperty("pill", "true")
+        self.badge_server.clicked.connect(lambda: self.set_page(0))
         tb.addWidget(self.badge_server)
 
         self.btn_lang = QPushButton()
@@ -314,6 +326,7 @@ class MainWindow(QMainWindow):
             on_toggle_window=self.toggle_visibility,
             on_start_server=self._tray_start_server,
             on_stop_server=self.stop_server,
+            on_open_chat=self.open_chat_in_browser,
             on_copy_api_url=lambda: self.copy_api_url(self.view_run.api_url()),
             on_quit=self.quit_application,
             is_window_visible=lambda: self.isVisible() and not self.isMinimized(),
@@ -339,6 +352,7 @@ class MainWindow(QMainWindow):
         self.view_run.diagnose_requested.connect(self._diagnose_text_and_jump)
         self.view_run.copy_api_requested.connect(self.copy_api_url)
         self.view_run.run_config_changed.connect(self._schedule_save_run_config)
+        self.view_run.navigate_requested.connect(self.set_page)
 
         self.view_models.roots_changed.connect(self._on_model_roots_changed)
         self.view_models.rescan_requested.connect(self.rescan_models)
@@ -456,6 +470,8 @@ class MainWindow(QMainWindow):
         self.btn_theme.setText(
             t("top.theme_to_light" if self.settings.theme != "light" else "top.theme_to_dark")
         )
+        self.badge_build.setToolTip(t("top.build_tooltip"))
+        self.badge_server.setToolTip(t("top.server_tooltip"))
         self._update_page_header()
         self._sync_build_badge()
         self._update_server_badge()
@@ -465,13 +481,13 @@ class MainWindow(QMainWindow):
         if active is None:
             self.badge_build.setText(self.i18n.tr("top.build_none"))
             self.badge_build.setProperty("pill", "warn")
-            self.view_run.set_executable_state("llama-server.exe", False)
+            self.view_run.set_executable_state("llama-server.exe", False, "")
         else:
             label = active.label or active.id
             self.badge_build.setText(self.i18n.tr("top.build_label", label=label))
             self.badge_build.setProperty("pill", "ok" if active.runtime_ok else "warn")
             exe = str(Path(active.bin_dir) / "llama-server.exe")
-            self.view_run.set_executable_state(exe, True)
+            self.view_run.set_executable_state(exe, True, label)
         _repolish(self.badge_build)
 
     def _sync_snapshots_ui(self) -> None:
@@ -482,29 +498,82 @@ class MainWindow(QMainWindow):
     def _tray_status(self) -> IconStatus:
         if self._building:
             return "building"
-        if self._server_state in {"running", "starting"}:
+        if self._server_state == "running" and self._server_ready:
             return "running"
+        if self._server_state in {"starting", "running"}:
+            return "starting"
         if self._server_state == "crashed":
             return "error"
         return "idle"
 
     def _update_server_badge(self) -> None:
-        key = f"top.server.{self._server_state}"
+        if self._server_state == "running":
+            if self._server_ready:
+                key = "top.server.ready"
+                tone = "ok"
+            else:
+                key = "top.server.loading"
+                tone = "warn"
+        else:
+            key = f"top.server.{self._server_state}"
+            tone = (
+                "warn"
+                if self._server_state in {"starting", "stopping"}
+                else ("error" if self._server_state == "crashed" else "true")
+            )
         self.badge_server.setText(self.i18n.tr(key))
-        tone = (
-            "ok"
-            if self._server_state == "running"
-            else ("warn" if self._server_state in {"starting", "stopping"} else ("error" if self._server_state == "crashed" else "true"))
-        )
         self.badge_server.setProperty("pill", tone)
         _repolish(self.badge_server)
         st = self._tray_status()
         self.setWindowIcon(create_app_icon(st))
         self.tray_controller.set_status(st, self.view_run.endpoint)
 
+    def _current_probe_host_port(self) -> tuple[str, int]:
+        host, port = self.view_run._resolve_host_port()
+        if host.strip() in ("", "0.0.0.0", "::", "[::]"):
+            host = "127.0.0.1"
+        return host, port
+
+    def _poll_server_health(self) -> None:
+        if self._server_state != "running" or self._server_ready or self._health_probe_in_flight:
+            return
+        self._health_probe_in_flight = True
+        host, port = self._current_probe_host_port()
+        self._run_async(
+            lambda: LlamaServerManager.probe_health(host, port),
+            on_ok=self._on_health_probe_result,
+            on_err=self._on_health_probe_error,
+        )
+
+    def _on_health_probe_result(self, res: object) -> None:
+        self._health_probe_in_flight = False
+        if self._server_state != "running":
+            return
+        if isinstance(res, dict) and res.get("ok"):
+            self._server_ready = True
+            self._health_probe_timer.stop()
+            self.view_run.set_server_ready(True)
+            self._update_server_badge()
+
+    def _on_health_probe_error(self, _err: str) -> None:
+        self._health_probe_in_flight = False
+
+    def open_chat_in_browser(self) -> None:
+        self.view_run.open_chat_in_browser()
+
     def _on_server_state_changed(self, state: str) -> None:
         self._server_state = state
-        self.view_run.set_server_state(state)
+        if state == "running":
+            self._server_ready = False
+            self.view_run.set_server_ready(False)
+            self.view_run.set_server_state(state)
+            self._health_probe_timer.start()
+            self._poll_server_health()
+        else:
+            self._health_probe_timer.stop()
+            self._server_ready = False
+            self.view_run.set_server_ready(False)
+            self.view_run.set_server_state(state)
         self._update_server_badge()
         st = self.server_mgr.status()
         self.telemetry_poller.set_target_pid(st.pid if state == "running" else None)
@@ -514,23 +583,27 @@ class MainWindow(QMainWindow):
             # Keep UI busy at Stage 4 until packaging, registration & activation finish!
             self._building = True
             self.view_builder.set_build_stage(4, 92.0)
+            self.view_run.set_build_progress("running", 92.0)
             self._update_server_badge()
             return
         self._building = state == "running"
         if state in {"failed", "cancelled"} and self._build_packaging:
             self._build_packaging = False
         self.view_builder.set_build_state(state)
+        self.view_run.set_build_progress(state, 100.0 if state == "succeeded" else 0.0)
         self._update_server_badge()
 
     def _on_build_runner_progress(self, step_idx: int, total_steps: int, pct: float, label: str) -> None:
         if total_steps == 4 and label.startswith("[stage]"):
             self.view_builder.set_build_stage(step_idx, pct, label[len("[stage]"):].strip())
+            self.view_run.set_build_progress("running", pct)
             return
         # Map CMake runner progress (0..1 or 0..100) into overall Stage 3 range (40..90%)
         raw = pct * 100.0 if 0.0 <= pct <= 1.0 else pct
         overall = 40.0 + max(0.0, min(100.0, raw)) * 0.50
         detail = f"({step_idx}/{total_steps})" if total_steps > 0 else ""
         self.view_builder.set_build_stage(3, overall, detail)
+        self.view_run.set_build_progress("running", overall)
 
     def _on_telemetry(self, snap: TelemetrySnapshot) -> None:
         self.view_diagnostics.update_telemetry(snap)
@@ -686,6 +759,18 @@ class MainWindow(QMainWindow):
 
     def _on_download_job_updated(self, status: DownloadJobStatus) -> None:
         self.view_models.upsert_download_job(status)
+        self._download_jobs[status.job_id] = status
+        active_jobs = [j for j in self._download_jobs.values() if j.state in {"queued", "downloading"}]
+        if active_jobs:
+            total_bytes = sum(max(0, int(j.bytes_total)) for j in active_jobs)
+            if total_bytes > 0:
+                done_bytes = sum(max(0, int(j.bytes_downloaded)) for j in active_jobs)
+                pct = max(0.0, min(100.0, done_bytes * 100.0 / total_bytes))
+            else:
+                pct = 0.0
+            self.view_run.set_download_progress(True, pct)
+        else:
+            self.view_run.set_download_progress(False, 0.0)
         if status.state == "completed":
             self.rescan_models()
 
@@ -789,6 +874,7 @@ class MainWindow(QMainWindow):
         cancel_ev = self._build_cancel_event
         self.view_builder.set_build_state("preparing")
         self.view_builder.set_build_stage(1, 5.0)
+        self.view_run.set_build_progress("preparing", 5.0)
 
         preferred = ""
         if isinstance(self.settings.last_run_config, dict):
@@ -859,15 +945,18 @@ class MainWindow(QMainWindow):
             self._build_preparing = False
             if cancel_ev.is_set():
                 self.view_builder.set_build_state("cancelled")
+                self.view_run.set_build_progress("cancelled", 0.0)
                 self.view_builder.append_build_log("[build] Cancelled.")
                 return
             self.view_builder.set_build_state("failed")
+            self.view_run.set_build_progress("failed", 0.0)
             self.view_builder.append_build_log(f"[build] ERROR: {err}")
 
         def _on_ready(ctx: dict[str, Any]) -> None:
             if ctx.get("cancelled") or cancel_ev.is_set():
                 self._build_preparing = False
                 self.view_builder.set_build_state("cancelled")
+                self.view_run.set_build_progress("cancelled", 0.0)
                 self.view_builder.append_build_log("[build] Cancelled.")
                 return
 
@@ -1199,6 +1288,7 @@ class MainWindow(QMainWindow):
 
         # Graceful shutdown of background workers, processes, signal bridges, and tray icon
         self._save_run_timer.stop()
+        self._health_probe_timer.stop()
         try:
             self._persist_run_config_now()
         except Exception:
