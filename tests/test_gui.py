@@ -3118,7 +3118,7 @@ class TestNativeGui(unittest.TestCase):
         finally:
             wiz_ext.close()
 
-        # 3. Auto-build defaults to True; incomplete toolchain unchecks & disables it; ready restores it
+        # 3. Auto-build defaults to True; incomplete toolchain keeps it checked & enabled (U2 one-click setup)
         wiz_tc = FirstRunWizard(I18n("zh"), probe_toolchain=False)
         try:
             self.assertTrue(wiz_tc.chk_auto_start_build.isChecked())
@@ -3131,12 +3131,12 @@ class TestNativeGui(unittest.TestCase):
                 ],
             )
             wiz_tc.apply_toolchain_report(tc_incomplete)
-            self.assertFalse(wiz_tc.chk_auto_start_build.isChecked())
-            self.assertFalse(wiz_tc.chk_auto_start_build.isEnabled())
-            self.assertIn("2", wiz_tc.lbl_auto_build_hint.text())
-            self.assertIn("自编译中心", wiz_tc.lbl_tc_status.text())
+            self.assertTrue(wiz_tc.chk_auto_start_build.isChecked())
+            self.assertTrue(wiz_tc.chk_auto_start_build.isEnabled())
+            self.assertIn("管理员确认", wiz_tc.lbl_auto_build_hint.text())
+            self.assertIn("自动下载安装", wiz_tc.lbl_tc_status.text())
 
-            # When toolchain becomes ready again (and user hasn't manually unchecked), it restores checked
+            # When toolchain becomes ready (and user hasn't manually unchecked), it stays checked
             tc_ready = ToolchainReport(ready=True, items=[ToolStatus("cmake", "ok")])
             wiz_tc.apply_toolchain_report(tc_ready)
             self.assertTrue(wiz_tc.chk_auto_start_build.isEnabled())
@@ -3231,7 +3231,7 @@ class TestNativeGui(unittest.TestCase):
         self.assertIn("CMake", en_names)
         self.assertIn("Visual Studio Build Tools", en_names)
 
-        # 2. BuildCenterView disables build button when incomplete, enables when ready or probing
+        # 2. BuildCenterView keeps hero button enabled when incomplete (U2 one-click prepare & build)
         repo_root = Path(__file__).resolve().parents[1]
         vb = BuildCenterView(I18n("zh"), repo_root=repo_root)
         try:
@@ -3247,17 +3247,20 @@ class TestNativeGui(unittest.TestCase):
                 ],
             )
             vb.set_toolchain(tc_miss)
-            self.assertFalse(vb.btn_start_build.isEnabled())
-            self.assertFalse(vb.lbl_build_blocked_hint.isHidden())
-            self.assertIn("2", vb.lbl_build_blocked_hint.text())
-            self.assertFalse(vb.callout_missing_env.isHidden())
+            self.assertTrue(vb.btn_start_build.isEnabled())
+            self.assertEqual(vb.btn_start_build.text(), vb._i18n.tr("builder.prepare_and_build"))
+            self.assertTrue(vb.lbl_build_blocked_hint.isHidden())
+            self.assertFalse(vb.btn_toggle_manual_install.isHidden())
+            self.assertTrue(vb.manual_install_panel.isHidden())
             self.assertEqual(len(vb._missing_item_rows), 2)
             self.assertFalse(vb.btn_open_build_docs.isHidden())
 
-            # Ready restores build button and hides guide & blocked hint
+            # Ready switches button back to builder.start and hides manual install toggle
             vb.set_toolchain(ToolchainReport(ready=True, items=[ToolStatus("cmake", "ok")]))
             self.assertTrue(vb.btn_start_build.isEnabled())
+            self.assertEqual(vb.btn_start_build.text(), vb._i18n.tr("builder.start"))
             self.assertTrue(vb.lbl_build_blocked_hint.isHidden())
+            self.assertTrue(vb.btn_toggle_manual_install.isHidden())
             self.assertTrue(vb.callout_missing_env.isHidden())
         finally:
             vb.close()

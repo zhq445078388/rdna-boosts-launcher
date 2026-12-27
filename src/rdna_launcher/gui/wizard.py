@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..builder.toolchain import ToolchainReport, detect_toolchain
+from ..builder.toolchain_installer import InstallPlan, plan_toolchain_install
 from ..hardware.gpu_detect import ArchRecommendation, detect_amd_gpus, recommend_build_targets
 from ..hardware.rocm_runtime import validate_bin_dir
 from ..models.catalog import (
@@ -71,6 +72,7 @@ class FirstRunWizard(QDialog):
         initial_mirror: str = DEFAULT_HF_MIRROR,
         existing_model_count: int = 0,
         models_dir: Path | None = None,
+        data_dir: Path | None = None,
         probe_toolchain: bool = True,
         parent: QWidget | None = None,
     ) -> None:
@@ -92,6 +94,11 @@ class FirstRunWizard(QDialog):
         self._probe_toolchain = probe_toolchain
         self._existing_model_count = max(0, int(existing_model_count))
         self._models_dir: Path | None = Path(models_dir) if models_dir is not None else None
+        self._data_dir: Path | None = (
+            Path(data_dir)
+            if data_dir is not None
+            else (self._models_dir.parent if self._models_dir is not None else None)
+        )
         self._free_disk_bytes: int | None = None
         self._disk_probe_state: Literal["pending", "known", "unavailable"] = (
             "pending" if self._models_dir is not None else "unavailable"
@@ -112,6 +119,7 @@ class FirstRunWizard(QDialog):
         self._bg_tasks: list[GenericAsyncTask] = []
         self._tc_report: ToolchainReport | None = None
         self._tc_probed = False
+        self._install_plan: InstallPlan | None = None
         self._user_toggled_start_now = False
         self._user_toggled_auto_build = False
         self._gpu_recommendation: ArchRecommendation | None = None
@@ -908,12 +916,17 @@ class FirstRunWizard(QDialog):
     def apply_toolchain_report(self, report: ToolchainReport) -> None:
         self._tc_report = report
         self._tc_probed = True
-        if not report.ready:
-            self.chk_auto_start_build.setChecked(False)
-        elif not self._user_toggled_auto_build:
+        self._install_plan = None
+        if not self._user_toggled_auto_build:
             self.chk_auto_start_build.setChecked(True)
+        if not report.ready and self._data_dir is not None:
+            self._run_install_plan_async(report)
         self._apply_tc_summary()
         self._update_engine_mode_ui()
+
+    def apply_install_plan(self, plan: InstallPlan) -> None:
+        self._install_plan = plan
+        self._apply_tc_summary()
 
     def _apply_tc_summary(self) -> None:
         t = self._local_i18n.tr
@@ -937,9 +950,11 @@ class FirstRunWizard(QDialog):
             self.lbl_tc_status.setObjectName("warningLabel")
             self.lbl_tc_status.setText(t("wizard.step1.tc_missing", items=items_txt))
             self.lbl_auto_build_hint.setObjectName("warningLabel")
-            self.lbl_auto_build_hint.setText(
-                t("wizard.step1.auto_build_blocked", count=max(1, len(missing)))
-            )
+            if self._install_plan is not None:
+                gb = f"{max(0.0, self._install_plan.total_download_bytes / (1024 ** 3)):.1f}"
+                self.lbl_auto_build_hint.setText(t("wizard.step1.auto_build_hint_missing", gb=gb))
+            else:
+                self.lbl_auto_build_hint.setText(t("wizard.step1.auto_build_hint_estimating"))
         _repolish(self.lbl_tc_status)
         _repolish(self.lbl_auto_build_hint)
 
@@ -1064,11 +1079,8 @@ class FirstRunWizard(QDialog):
     def _update_engine_mode_ui(self) -> None:
         is_build = self.radio_self_build.isChecked()
         self.selected_engine_mode = "self_build" if is_build else "import"
-        tc_incomplete = self._tc_probed and self._tc_report is not None and not self._tc_report.ready
-        can_auto_build = is_build and not tc_incomplete
+        can_auto_build = is_build
         self.chk_auto_start_build.setEnabled(can_auto_build)
-        if tc_incomplete:
-            self.chk_auto_start_build.setChecked(False)
         self.selected_auto_start_build = bool(can_auto_build and self.chk_auto_start_build.isChecked())
         self.import_panel.setEnabled(not is_build)
         self.import_panel.setVisible(not is_build and self.btn_toggle_import.isChecked())
@@ -1146,12 +1158,38 @@ class FirstRunWizard(QDialog):
         task.start()
 
     def _run_toolchain_probe_async(self) -> None:
-        task = GenericAsyncTask(detect_toolchain, parent=self)
+        data_dir = self._data_dir
+        task = GenericAsyncTask(lambda: detect_toolchain(data_dir=data_dir), parent=self)
         self._bg_tasks.append(task)
 
         def _done(report: object) -> None:
             if isinstance(report, ToolchainReport):
                 self.apply_toolchain_report(report)
+
+        def _cleanup() -> None:
+            if task in self._bg_tasks:
+                self._bg_tasks.remove(task)
+
+        task.succeeded.connect(_done)
+        task.finished.connect(_cleanup)
+        task.finished.connect(task.deleteLater)
+        task.start()
+
+    def _run_install_plan_async(self, report: ToolchainReport) -> None:
+        data_dir = self._data_dir
+        if data_dir is None:
+            return
+        gpu_archs = list(self.selected_gpu_archs) if self.selected_gpu_archs else None
+
+        def _plan():
+            return plan_toolchain_install(data_dir, report=report, gpu_archs=gpu_archs)
+
+        task = GenericAsyncTask(_plan, parent=self)
+        self._bg_tasks.append(task)
+
+        def _done(plan: object) -> None:
+            if isinstance(plan, InstallPlan):
+                self.apply_install_plan(plan)
 
         def _cleanup() -> None:
             if task in self._bg_tasks:

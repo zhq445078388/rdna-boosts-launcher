@@ -36,7 +36,23 @@ from ..builder.patches import (
     sync_repositories,
 )
 from ..builder.snapshots import BuildSnapshotManager
-from ..builder.toolchain import build_clean_cmake_env, detect_toolchain
+from ..builder.toolchain import ToolchainReport, build_clean_cmake_env, detect_toolchain
+from ..builder.toolchain_installer import (
+    DEFAULT_ROCM_VERSION,
+    InstallPlan,
+    InstallProgress,
+    InstallResult,
+    InstallerConfig,
+    RocmVersionChangeResult,
+    current_rocm_version,
+    install_rocm_version,
+    install_toolchain,
+    list_rocm_versions,
+    load_install_state,
+    plan_toolchain_install,
+    rollback_rocm_version,
+    toolchain_python_exe,
+)
 from ..core.diagnose import diagnose_logs
 from ..core.presets import LauncherPreset, PresetManager
 from ..core.procman import LlamaServerManager
@@ -55,7 +71,7 @@ from .i18n import I18n
 from .icon import IconStatus, create_app_icon
 from .theme import apply_win11_titlebar_theme, get_stylesheet
 from .tray import LauncherTrayController
-from .view_builder import BuildCenterView
+from .view_builder import BuildCenterView, _fmt_bytes_short
 from .view_diagnostics import DiagnosticsView
 from .view_models import ModelLibraryView
 from .view_run import RunConsoleView
@@ -67,6 +83,7 @@ from .workers import (
     GenericAsyncTask,
     ServerSignalBridge,
     TelemetryPoller,
+    ToolchainSignalBridge,
 )
 
 
@@ -108,11 +125,17 @@ class MainWindow(QMainWindow):
         self._building = False
         self._build_preparing = False
         self._build_packaging = False
+        self._installing_toolchain = False
+        self._rocm_busy = False
+        self._closing = False
+        self._pending_admin_req: dict[str, Any] | None = None
+        self._last_toolchain: ToolchainReport | None = None
         self._open_wizard: FirstRunWizard | None = None
         self._tasks: list[GenericAsyncTask] = []
         self._cached_models: list[Any] = []
         self._download_jobs: dict[str, DownloadJobStatus] = {}
         self._build_cancel_event = threading.Event()
+        self._toolchain_cancel_event = threading.Event()
         self._save_run_timer = QTimer(self)
         self._save_run_timer.setSingleShot(True)
         self._save_run_timer.setInterval(400)
@@ -135,6 +158,7 @@ class MainWindow(QMainWindow):
         self.build_bridge.attach(self.build_runner)
         self.download_bridge = DownloadSignalBridge(self)
         self.download_bridge.attach(self.download_mgr)
+        self.toolchain_bridge = ToolchainSignalBridge(self)
 
         self.telemetry_poller = TelemetryPoller(interval_ms=2000, parent=self)
         self.telemetry_poller.snapshot_ready.connect(self._on_telemetry)
@@ -345,6 +369,9 @@ class MainWindow(QMainWindow):
         self.build_bridge.log_line.connect(self.view_builder.append_build_log)
         self.build_bridge.state_changed.connect(self._on_build_state_changed)
         self.build_bridge.progress.connect(self._on_build_runner_progress)
+        self.toolchain_bridge.progress.connect(self._on_toolchain_progress)
+        self.toolchain_bridge.log_line.connect(self.view_builder.append_build_log)
+        self.toolchain_bridge.admin_prompt.connect(self._on_toolchain_admin_prompt)
         self.download_bridge.job_updated.connect(self._on_download_job_updated)
 
         self.view_run.start_requested.connect(self._on_view_start_requested)
@@ -370,7 +397,12 @@ class MainWindow(QMainWindow):
         self.view_builder.redetect_gpu_requested.connect(self.detect_gpu_targets_async)
         self.view_builder.sync_repos_requested.connect(self.sync_upstream_repos)
         self.view_builder.start_build_requested.connect(self.start_self_build)
+        self.view_builder.prepare_and_build_requested.connect(self.start_toolchain_prepare_and_build)
         self.view_builder.cancel_build_requested.connect(self.cancel_self_build)
+        self.view_builder.cancel_toolchain_install_requested.connect(self.cancel_toolchain_install)
+        self.view_builder.rocm_check_requested.connect(self.check_rocm_versions)
+        self.view_builder.rocm_install_requested.connect(self.install_selected_rocm_version)
+        self.view_builder.rocm_rollback_requested.connect(self.rollback_selected_rocm_version)
         self.view_builder.import_bin_requested.connect(self.import_local_bin)
         self.view_builder.activate_snapshot_requested.connect(self.activate_snapshot)
         self.view_builder.delete_snapshot_requested.connect(self.delete_snapshot)
@@ -487,6 +519,11 @@ class MainWindow(QMainWindow):
         self._update_server_badge()
 
     def _sync_build_badge(self) -> None:
+        if self._installing_toolchain:
+            self.badge_build.setText(self.i18n.tr("top.build_installing"))
+            self.badge_build.setProperty("pill", "accent")
+            _repolish(self.badge_build)
+            return
         active = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
         if active is None:
             self.badge_build.setText(self.i18n.tr("top.build_none"))
@@ -506,7 +543,7 @@ class MainWindow(QMainWindow):
         self._sync_build_badge()
 
     def _tray_status(self) -> IconStatus:
-        if self._building:
+        if self._building or self._installing_toolchain:
             return "building"
         if self._server_state == "running" and self._server_ready:
             return "running"
@@ -706,13 +743,22 @@ class MainWindow(QMainWindow):
             on_ok=self.view_diagnostics.set_host_info,
         )
 
-    def refresh_toolchain(self) -> None:
+    def refresh_toolchain(self, on_done: Any = None) -> None:
         preferred = ""
         if isinstance(self.settings.last_run_config, dict):
             preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
+
+        def _done(report: object) -> None:
+            if isinstance(report, ToolchainReport):
+                self._last_toolchain = report
+                self.view_builder.set_toolchain(report)
+                self.refresh_rocm_card_status()
+                if callable(on_done):
+                    on_done(report)
+
         self._run_async(
             lambda: detect_toolchain(preferred_rocm_python=preferred or None, data_dir=self.paths.data_dir),
-            on_ok=self.view_builder.set_toolchain,
+            on_ok=_done,
         )
 
     def _refresh_manifest_and_patches(self) -> None:
@@ -959,6 +1005,470 @@ class MainWindow(QMainWindow):
             on_err=lambda err: self.view_builder.append_build_log(f"[sync] ERROR: {err}"),
         )
 
+    def _installer_config(self) -> InstallerConfig:
+        raw = self.settings.toolchain_sources if isinstance(self.settings.toolchain_sources, dict) else {}
+        return InstallerConfig.from_mapping(raw)
+
+    def _on_toolchain_progress(self, progress: object) -> None:
+        if isinstance(progress, InstallProgress):
+            self.view_builder.set_toolchain_progress(progress)
+            pct = max(0.0, min(100.0, float(progress.fraction) * 100.0))
+            self.view_run.set_build_progress("installing_env", pct)
+
+    def cancel_toolchain_install(self) -> None:
+        self._toolchain_cancel_event.set()
+        pending_req = self._pending_admin_req
+        if isinstance(pending_req, dict):
+            pending_req["result"] = False
+            ev = pending_req.get("event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+        self.view_builder.append_build_log("[toolchain] Cancellation requested...")
+
+    def _admin_prompt_cb_worker(self, message: str) -> bool:
+        if self._closing or self._toolchain_cancel_event.is_set():
+            return False
+        ev = threading.Event()
+        req: dict[str, Any] = {"message": message, "event": ev, "result": False}
+        self._pending_admin_req = req
+        self.toolchain_bridge.admin_prompt.emit(req)
+        ev.wait()
+        if self._pending_admin_req is req:
+            self._pending_admin_req = None
+        if self._closing or self._toolchain_cancel_event.is_set():
+            return False
+        return bool(req.get("result", False))
+
+    def _on_toolchain_admin_prompt(self, req: object) -> None:
+        if not isinstance(req, dict):
+            return
+        ev = req.get("event")
+        if self._closing or self._toolchain_cancel_event.is_set():
+            req["result"] = False
+            if isinstance(ev, threading.Event):
+                ev.set()
+            return
+        ok = self._show_admin_prompt_dialog(str(req.get("message") or ""))
+        req["result"] = bool(ok)
+        if isinstance(ev, threading.Event):
+            ev.set()
+
+    def _show_admin_prompt_dialog(self, message: str = "") -> bool:
+        t = self.i18n.tr
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(t("builder.install.uac_prompt.title"))
+        box.setText(t("builder.install.uac_prompt.body"))
+        btn_cont = box.addButton(t("builder.install.uac_prompt.continue"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(t("builder.install.uac_prompt.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_cont)
+        box.exec()
+        return box.clickedButton() is btn_cont
+
+    def _build_toolchain_plan_dialog(self, plan: InstallPlan) -> tuple[QDialog, QPushButton]:
+        t = self.i18n.tr
+        dlg = QDialog(self)
+        dlg.setWindowTitle(t("builder.install.confirm.title"))
+        dlg.setMinimumWidth(500)
+        lay = QVBoxLayout(dlg)
+        lay.setSpacing(10)
+
+        lbl_intro = QLabel(t("builder.install.confirm.intro"))
+        lbl_intro.setWordWrap(True)
+        lay.addWidget(lbl_intro)
+
+        card = QFrame()
+        card.setProperty("subcard", "true")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(4)
+        for comp in plan.pending_components:
+            comp_name = t(f"toolchain.component.{comp.id}")
+            extra = f" (~{_fmt_bytes_short(comp.estimated_download_bytes)})" if comp.estimated_download_bytes > 0 else ""
+            lbl_c = QLabel(f"• {comp_name}{extra}")
+            lbl_c.setWordWrap(True)
+            cl.addWidget(lbl_c)
+        lay.addWidget(card)
+
+        lbl_stats = QLabel(
+            t(
+                "builder.install.confirm.stats",
+                dl=_fmt_bytes_short(plan.total_download_bytes),
+                disk=_fmt_bytes_short(plan.total_disk_bytes),
+                mins=max(1, int(round(plan.estimated_minutes))),
+            )
+        )
+        lbl_stats.setObjectName("mutedLabel")
+        lbl_stats.setWordWrap(True)
+        lay.addWidget(lbl_stats)
+
+        lbl_admin = QLabel(
+            t("builder.install.confirm.admin_yes" if plan.requires_admin else "builder.install.confirm.admin_no")
+        )
+        lbl_admin.setObjectName("warningLabel" if plan.requires_admin else "okLabel")
+        lbl_admin.setWordWrap(True)
+        lay.addWidget(lbl_admin)
+
+        if not plan.disk_space_ok:
+            free_str = _fmt_bytes_short(plan.free_disk_bytes) if plan.free_disk_bytes is not None else "?"
+            lbl_disk = QLabel(
+                t(
+                    "builder.install.confirm.disk_low",
+                    free=free_str,
+                    needed=_fmt_bytes_short(plan.total_disk_bytes),
+                )
+            )
+            lbl_disk.setObjectName("errorLabel")
+            lbl_disk.setWordWrap(True)
+            lay.addWidget(lbl_disk)
+        elif plan.free_disk_bytes is not None:
+            lbl_disk = QLabel(
+                t("builder.install.confirm.disk_ok", free=_fmt_bytes_short(plan.free_disk_bytes))
+            )
+            lbl_disk.setObjectName("okLabel")
+            lbl_disk.setWordWrap(True)
+            lay.addWidget(lbl_disk)
+        else:
+            lbl_disk = QLabel(t("builder.install.confirm.disk_unknown"))
+            lbl_disk.setObjectName("mutedLabel")
+            lbl_disk.setWordWrap(True)
+            lay.addWidget(lbl_disk)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton(t("builder.install.confirm.cancel"))
+        btn_cancel.setProperty("variant", "secondary")
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_start = QPushButton(t("builder.install.confirm.start"))
+        btn_start.setProperty("variant", "primary")
+        btn_start.setEnabled(bool(plan.disk_space_ok))
+        btn_start.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_start)
+        lay.addLayout(btn_row)
+        return dlg, btn_start
+
+    def _show_toolchain_plan_confirm(self, plan: InstallPlan) -> bool:
+        dlg, _btn_start = self._build_toolchain_plan_dialog(plan)
+        return dlg.exec() == QDialog.DialogCode.Accepted
+
+    def _show_toolchain_failed_dialog(self, component_id: str | None, reason: str) -> None:
+        t = self.i18n.tr
+        comp_name = t(f"toolchain.component.{component_id}") if component_id else "-"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle(t("builder.install.result.failed_title"))
+        box.setText(t("builder.install.result.failed_body", component=comp_name, reason=reason or "unknown"))
+        btn_log = box.addButton(t("builder.install.result.view_log"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(t("common.ok"), QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is btn_log:
+            self.view_builder.btn_toggle_log.setChecked(True)
+
+    def _handle_toolchain_install_result(
+        self,
+        res: InstallResult,
+        options: BuildOptions,
+        extra_patches: list[str],
+    ) -> None:
+        t = self.i18n.tr
+        self._installing_toolchain = False
+        self.view_builder.set_toolchain_installing(False)
+        self._sync_build_badge()
+        self._update_server_badge()
+
+        def _continue_if_ready(report: ToolchainReport) -> None:
+            if report.ready:
+                self.start_self_build(options, extra_patches)
+            else:
+                self.view_builder.append_build_log(f"[toolchain] {t('builder.install.result.still_missing')}")
+                self.view_builder.lbl_build_step.setText(t("builder.install.result.still_missing"))
+
+        if res.status == "succeeded":
+            self.view_run.set_build_progress("idle", 0.0)
+            self.view_builder.append_build_log("[toolchain] Environment setup completed.")
+            self.refresh_toolchain(on_done=_continue_if_ready)
+        elif res.status == "succeeded_reboot_required":
+            self.view_run.set_build_progress("idle", 0.0)
+            QMessageBox.information(
+                self,
+                t("builder.install.result.reboot_title"),
+                t("builder.install.result.reboot_body"),
+            )
+            self.refresh_toolchain(on_done=_continue_if_ready)
+        elif res.status == "uac_cancelled":
+            self.view_run.set_build_progress("idle", 0.0)
+            self.view_builder.append_build_log("[toolchain] UAC confirmation cancelled by user.")
+            QMessageBox.warning(
+                self,
+                t("builder.install.result.uac_cancelled_title"),
+                t("builder.install.result.uac_cancelled_body"),
+            )
+            self.refresh_toolchain()
+        elif res.status == "cancelled":
+            self.view_run.set_build_progress("cancelled", 0.0)
+            msg = t("builder.install.result.cancelled")
+            self.view_builder.lbl_build_step.setText(msg)
+            self.view_builder.append_build_log(f"[toolchain] {msg}")
+            self.refresh_toolchain()
+        else:
+            self.view_run.set_build_progress("failed", 0.0)
+            self.view_builder.lbl_build_step.setText(t("builder.install.result.failed_title"))
+            self.view_builder.append_build_log(
+                f"[toolchain] FAILED ({res.failed_component or 'unknown'}): {res.error}"
+            )
+            self._show_toolchain_failed_dialog(res.failed_component, res.error)
+            self.refresh_toolchain()
+
+    def start_toolchain_prepare_and_build(self, options: BuildOptions, extra_patches: list[str]) -> None:
+        if self._installing_toolchain or self._building or self._build_preparing or self._build_packaging:
+            return
+        self.view_builder.lbl_build_step.setText(self.i18n.tr("builder.install.planning"))
+        self.view_builder.btn_toggle_log.setChecked(True)
+        self.view_builder.append_build_log("[toolchain] Planning required components...")
+
+        def _plan() -> InstallPlan:
+            return plan_toolchain_install(
+                self.paths.data_dir,
+                report=self._last_toolchain,
+                gpu_archs=list(options.gpu_targets),
+            )
+
+        def _on_plan(plan: object) -> None:
+            if not isinstance(plan, InstallPlan):
+                return
+            if not plan.pending_components:
+                self.refresh_toolchain(
+                    on_done=lambda rep: self.start_self_build(options, extra_patches) if rep.ready else None
+                )
+                return
+            if not self._show_toolchain_plan_confirm(plan):
+                self.view_builder.lbl_build_step.setText(self.i18n.tr("builder.stage.idle"))
+                return
+            if self._installing_toolchain or self._building or self._build_preparing or self._build_packaging:
+                return
+
+            self._installing_toolchain = True
+            self._toolchain_cancel_event = threading.Event()
+            cancel_ev = self._toolchain_cancel_event
+            proxy = self.settings.effective_proxy()
+            cfg = self._installer_config()
+            self.view_builder.set_toolchain_installing(True)
+            self.view_run.set_build_progress("installing_env", 0.0)
+            self._sync_build_badge()
+            self._update_server_badge()
+
+            def _do_install() -> InstallResult:
+                return install_toolchain(
+                    plan,
+                    proxy_url=proxy,
+                    progress_cb=self.toolchain_bridge.progress.emit,
+                    log_cb=self.toolchain_bridge.log_line.emit,
+                    admin_prompt_cb=self._admin_prompt_cb_worker,
+                    cancel_event=cancel_ev,
+                    config=cfg,
+                )
+
+            def _on_install_ok(res: object) -> None:
+                if isinstance(res, InstallResult):
+                    self._handle_toolchain_install_result(res, options, extra_patches)
+                else:
+                    self._installing_toolchain = False
+                    self.view_builder.set_toolchain_installing(False)
+                    self._sync_build_badge()
+                    self._update_server_badge()
+
+            def _on_install_err(err: str) -> None:
+                self._handle_toolchain_install_result(
+                    InstallResult(status="failed", error=str(err)),
+                    options,
+                    extra_patches,
+                )
+
+            self._run_async(_do_install, on_ok=_on_install_ok, on_err=_on_install_err)
+
+        def _on_plan_err(err: str) -> None:
+            self.view_builder.append_build_log(f"[toolchain] Planning ERROR: {err}")
+            self.view_builder.lbl_build_step.setText(self.i18n.tr("builder.install.result.failed_title"))
+
+        self._run_async(_plan, on_ok=_on_plan, on_err=_on_plan_err)
+
+    def refresh_rocm_card_status(self) -> None:
+        def _probe() -> dict[str, Any]:
+            py = toolchain_python_exe(self.paths.data_dir)
+            has_py = py.is_file()
+            cur = current_rocm_version(py) if has_py else None
+            state = load_install_state(self.paths.data_dir)
+            prev = str(state.get("previous_rocm_version") or "").strip() or None
+            return {"has_py": has_py, "current": cur, "previous": prev}
+
+        def _done(info: object) -> None:
+            if not isinstance(info, dict):
+                return
+            self.view_builder.set_rocm_state(
+                current_version=info.get("current"),
+                previous_version=info.get("previous"),
+                has_toolchain_python=bool(info.get("has_py")),
+            )
+
+        self._run_async(_probe, on_ok=_done)
+
+    def check_rocm_versions(self, channel: str) -> None:
+        if self._rocm_busy or self._installing_toolchain or self._building:
+            return
+        self._rocm_busy = True
+        self.view_builder.set_rocm_busy(True)
+        self.view_builder.append_build_log(f"[rocm] Checking available versions ({channel})...")
+        proxy = self.settings.effective_proxy()
+        cfg = self._installer_config()
+
+        def _done(versions: object) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            if isinstance(versions, list):
+                self.view_builder.set_rocm_versions([str(v) for v in versions], channel=channel)
+                self.view_builder.append_build_log(f"[rocm] Found {len(versions)} version(s) for {channel}.")
+
+        def _err(err: str) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            self.view_builder.append_build_log(f"[rocm] Check ERROR: {err}")
+            QMessageBox.warning(
+                self,
+                self.i18n.tr("builder.rocm.title"),
+                self.i18n.tr("builder.rocm.check_failed", error=err),
+            )
+
+        self._run_async(
+            lambda: list_rocm_versions(channel=channel, proxy_url=proxy, config=cfg),
+            on_ok=_done,
+            on_err=_err,
+        )
+
+    def _show_rocm_switched_dialog(self, version: str) -> None:
+        t = self.i18n.tr
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(t("builder.rocm.switched_title"))
+        box.setText(t("builder.rocm.switched_body", version=version))
+        btn_rebuild = box.addButton(t("builder.rocm.rebuild_now"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(t("builder.rocm.later"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_rebuild)
+        box.exec()
+        if box.clickedButton() is btn_rebuild:
+            self.start_self_build(
+                self.view_builder.build_options(),
+                self.view_builder.checked_extra_patches(),
+            )
+
+    def install_selected_rocm_version(self, channel: str, version: str) -> None:
+        if self._rocm_busy or self._installing_toolchain or self._building:
+            return
+        if version != DEFAULT_ROCM_VERSION:
+            ans = QMessageBox.warning(
+                self,
+                self.i18n.tr("builder.rocm.unverified_title"),
+                self.i18n.tr("builder.rocm.unverified_body"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._rocm_busy = True
+        self.view_builder.set_rocm_busy(True)
+        self.view_builder.btn_toggle_log.setChecked(True)
+        self.view_builder.append_build_log(f"[rocm] Switching to ROCm {version} ({channel})...")
+        proxy = self.settings.effective_proxy()
+        cfg = self._installer_config()
+        gpu_archs = list(self.view_builder.build_options().gpu_targets)
+
+        def _done(res: object) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            self.refresh_rocm_card_status()
+            self.refresh_toolchain()
+            if isinstance(res, RocmVersionChangeResult) and res.status == "succeeded":
+                self._show_rocm_switched_dialog(res.new_version or version)
+            elif isinstance(res, RocmVersionChangeResult):
+                QMessageBox.warning(
+                    self,
+                    self.i18n.tr("builder.rocm.title"),
+                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or res.status),
+                )
+
+        def _err(err: str) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            self.view_builder.append_build_log(f"[rocm] Switch ERROR: {err}")
+            QMessageBox.warning(
+                self,
+                self.i18n.tr("builder.rocm.title"),
+                self.i18n.tr("builder.rocm.switch_failed", error=err),
+            )
+
+        self._run_async(
+            lambda: install_rocm_version(
+                self.paths.data_dir,
+                version,
+                channel=channel,
+                gpu_archs=gpu_archs,
+                proxy_url=proxy,
+                config=cfg,
+                log_cb=self.toolchain_bridge.log_line.emit,
+                progress_cb=self.toolchain_bridge.progress.emit,
+            ),
+            on_ok=_done,
+            on_err=_err,
+        )
+
+    def rollback_selected_rocm_version(self) -> None:
+        if self._rocm_busy or self._installing_toolchain or self._building:
+            return
+        self._rocm_busy = True
+        self.view_builder.set_rocm_busy(True)
+        self.view_builder.btn_toggle_log.setChecked(True)
+        self.view_builder.append_build_log("[rocm] Rolling back to previous ROCm version...")
+        proxy = self.settings.effective_proxy()
+        cfg = self._installer_config()
+        gpu_archs = list(self.view_builder.build_options().gpu_targets)
+
+        def _done(res: object) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            self.refresh_rocm_card_status()
+            self.refresh_toolchain()
+            if isinstance(res, RocmVersionChangeResult) and res.status == "succeeded":
+                self._show_rocm_switched_dialog(res.new_version or "")
+            elif isinstance(res, RocmVersionChangeResult):
+                QMessageBox.warning(
+                    self,
+                    self.i18n.tr("builder.rocm.title"),
+                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or res.status),
+                )
+
+        def _err(err: str) -> None:
+            self._rocm_busy = False
+            self.view_builder.set_rocm_busy(False)
+            self.view_builder.append_build_log(f"[rocm] Rollback ERROR: {err}")
+            QMessageBox.warning(
+                self,
+                self.i18n.tr("builder.rocm.title"),
+                self.i18n.tr("builder.rocm.switch_failed", error=err),
+            )
+
+        self._run_async(
+            lambda: rollback_rocm_version(
+                self.paths.data_dir,
+                gpu_archs=gpu_archs,
+                proxy_url=proxy,
+                config=cfg,
+                log_cb=self.toolchain_bridge.log_line.emit,
+                progress_cb=self.toolchain_bridge.progress.emit,
+            ),
+            on_ok=_done,
+            on_err=_err,
+        )
+
     def cancel_self_build(self) -> None:
         self._build_cancel_event.set()
         self.build_runner.cancel()
@@ -966,7 +1476,10 @@ class MainWindow(QMainWindow):
             self.view_builder.append_build_log("[build] Cancellation requested during preparation...")
 
     def start_self_build(self, options: BuildOptions, extra_patches: list[str]) -> None:
-        if self._building or self._build_preparing or self._build_packaging:
+        if self._installing_toolchain or self._building or self._build_preparing or self._build_packaging:
+            return
+        if self._last_toolchain is not None and not self._last_toolchain.ready:
+            self.start_toolchain_prepare_and_build(options, extra_patches)
             return
         self._build_preparing = True
         self._build_packaging = False
@@ -1256,6 +1769,8 @@ class MainWindow(QMainWindow):
             if not isinstance(self.settings.last_run_config, dict):
                 self.settings.last_run_config = {}
             self.settings.last_run_config["preferred_rocm_python"] = str(payload["preferred_rocm_python"])
+        if "toolchain_sources" in payload and isinstance(payload["toolchain_sources"], dict):
+            self.settings.toolchain_sources = dict(payload["toolchain_sources"])
         self._save_settings()
 
     def _count_existing_models_sync(self) -> int:
@@ -1304,6 +1819,7 @@ class MainWindow(QMainWindow):
             initial_mirror=self.settings.download_mirror,
             existing_model_count=existing_models,
             models_dir=self.paths.models_dir,
+            data_dir=self.paths.data_dir,
             parent=self,
         )
         self._open_wizard = dlg
@@ -1329,10 +1845,12 @@ class MainWindow(QMainWindow):
                 self.view_builder.set_selected_archs(dlg.selected_gpu_archs)
                 self.set_page(2)
                 if dlg.selected_auto_start_build:
-                    self.start_self_build(
-                        self.view_builder.build_options(),
-                        self.view_builder.checked_extra_patches(),
-                    )
+                    opts = self.view_builder.build_options()
+                    patches = self.view_builder.checked_extra_patches()
+                    if self._last_toolchain is not None and not self._last_toolchain.ready:
+                        self.start_toolchain_prepare_and_build(opts, patches)
+                    else:
+                        self.start_self_build(opts, patches)
             if dlg.selected_download_spec is not None:
                 self.start_model_download(dlg.selected_download_spec)
             self.rescan_models()
@@ -1390,6 +1908,15 @@ class MainWindow(QMainWindow):
             return
 
         # Graceful shutdown of background workers, processes, signal bridges, and tray icon
+        self._closing = True
+        self._toolchain_cancel_event.set()
+        pending_req = self._pending_admin_req
+        if isinstance(pending_req, dict):
+            pending_req["result"] = False
+            ev = pending_req.get("event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+        self._pending_admin_req = None
         self._save_run_timer.stop()
         self._health_probe_timer.stop()
         try:

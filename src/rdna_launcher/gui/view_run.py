@@ -680,6 +680,8 @@ class RunConsoleView(QWidget):
                 s1_status = t("run.onboarding.step1.ready", label=self._build_label)
             else:
                 s1_status = t("run.onboarding.step1.ready_plain")
+        elif self._build_state == "installing_env":
+            s1_status = t("run.onboarding.step1.installing_env", pct=int(round(self._build_pct)))
         elif self._build_state in {"preparing", "running"}:
             s1_status = t("run.onboarding.step1.building", pct=int(round(self._build_pct)))
         elif self._has_active_build and not self._build_runtime_ok:

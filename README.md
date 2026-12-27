@@ -7,13 +7,13 @@ Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero Web
 ## 3-Step Quick Start (First Time)
 
 1. **Double-click `start.bat`**: no pre-installed Python is needed. The first launch downloads a private embedded Python runtime and the UI components, so it needs an internet connection and may take a few minutes.
-2. **Follow the First-time setup wizard**: pick language and appearance → prepare the engine (One-Click Auto-Build is recommended; the first build can take tens of minutes, and if build tools are missing the Build Center lists each one with a download link) → pick a model to download, or add a folder of GGUF models you already have.
+2. **Follow the First-time setup wizard**: pick language and appearance → prepare the engine (**One-Click Auto-Build** is recommended; if build tools are missing, the launcher automatically downloads and installs them into `<DataDir>\toolchain\`, asking for one administrator confirmation for Visual Studio 2022 Build Tools, before building the engine) → pick a model to download, or add a folder of GGUF models you already have.
 3. **Finish the home-page Get-started checklist**: on the Run Console click **New Preset**, follow the 4-step wizard (it tells you plainly whether the model fits in your VRAM and RAM), then click **Start** on the preset card. When the top status shows **Ready**, click **Open Chat in Browser**, or use **Copy OpenAI API URL** in any OpenAI-compatible chat app.
 
 ## Quick FAQ
 
 - **What software do I need to build the engine?**
-  CMake, Ninja, Git, Visual Studio 2022 Build Tools (with the Windows SDK), and the AMD ROCm (TheRock) Python SDK. The launcher detects them automatically; anything missing is listed in the Build Center with its official download page, then click "I've installed them, re-check". See [docs/WINDOWS-BUILD.md](docs/WINDOWS-BUILD.md) for details.
+  Nothing needs to be pre-installed manually: click **Prepare Build Environment & Build** in the Build Center (or keep it checked in the setup wizard) and the launcher automatically installs Git (MinGit), an isolated Python 3.11 environment, CMake, Ninja, AMD ROCm (TheRock) SDK (default `10.0.0`), and Visual Studio 2022 Build Tools (with the Windows SDK) into `<DataDir>\toolchain\`. Only VS Build Tools triggers one Windows UAC confirmation prompt. You can also manage/roll back ROCm versions (stable/nightly) in the Build Center and customize download URLs under **Settings → Advanced → Custom Download Sources**. Manual installation steps remain available under **Advanced: Manual Install** and [docs/WINDOWS-BUILD.md](docs/WINDOWS-BUILD.md).
 - **I already have a compiled `llama-server.exe`.**
   Choose **Import Local Engine Folder** in the setup wizard's engine step or in the Build Center and point it at the folder that contains `llama-server.exe`. No rebuild needed.
 - **I already have GGUF model files.**

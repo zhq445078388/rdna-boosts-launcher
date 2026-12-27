@@ -1,0 +1,421 @@
+"""Offscreen GUI tests for Batch U2 one-click toolchain setup, ROCm card, Settings sources, and Wizard."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from rdna_launcher.builder.compiler import BuildOptions
+from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+from rdna_launcher.builder.toolchain_installer import (
+    InstallComponentPlan,
+    InstallPlan,
+    InstallProgress,
+    InstallResult,
+    InstallerConfig,
+)
+from rdna_launcher.core.settings import LauncherSettings, load_settings
+from rdna_launcher.gui.i18n import STRINGS, I18n
+from rdna_launcher.gui.main_window import MainWindow
+from rdna_launcher.gui.view_builder import BuildCenterView
+from rdna_launcher.gui.view_settings import SettingsView
+from rdna_launcher.gui.wizard import FirstRunWizard
+from rdna_launcher.paths import LauncherPaths
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _pump(ms: int = 120) -> None:
+    app = _app()
+    deadline = time.monotonic() + ms / 1000.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
+
+def _make_tc_report(*, ready: bool) -> ToolchainReport:
+    if ready:
+        items = [
+            ToolStatus("cmake", "ok", "C:/cmake.exe", "3.30.0"),
+            ToolStatus("ninja", "ok", "C:/ninja.exe", "1.12.0"),
+            ToolStatus("git", "ok", "C:/git.exe", "2.45.0"),
+        ]
+    else:
+        items = [
+            ToolStatus("git", "missing", "", "", "缺 Git", "Missing git", "安装 Git", "Install Git"),
+            ToolStatus("vs_buildtools", "missing", "", "", "缺 VS", "Missing VS", "安装 VS", "Install VS"),
+        ]
+    return ToolchainReport(ready=ready, items=items)
+
+
+def _make_install_plan(data_dir: Path, *, disk_space_ok: bool = True, requires_admin: bool = True) -> InstallPlan:
+    return InstallPlan(
+        data_dir=data_dir,
+        toolchain_dir=data_dir / "toolchain",
+        gpu_archs=["gfx1201"],
+        rocm_version="10.0.0",
+        components=[
+            InstallComponentPlan(
+                id="mingit",
+                already_installed=False,
+                skip_reason="",
+                estimated_download_bytes=50 * 1024 * 1024,
+                estimated_disk_bytes=120 * 1024 * 1024,
+                estimated_minutes=1.0,
+                requires_admin=False,
+                stage_key="toolchain.stage.mingit.download",
+            ),
+            InstallComponentPlan(
+                id="vs_buildtools",
+                already_installed=False,
+                skip_reason="",
+                estimated_download_bytes=2 * 1024 * 1024 * 1024,
+                estimated_disk_bytes=8 * 1024 * 1024 * 1024,
+                estimated_minutes=15.0,
+                requires_admin=requires_admin,
+                stage_key="toolchain.stage.vs_buildtools.install",
+            ),
+        ],
+        total_download_bytes=2 * 1024 * 1024 * 1024 + 50 * 1024 * 1024,
+        total_disk_bytes=8 * 1024 * 1024 * 1024 + 120 * 1024 * 1024,
+        estimated_minutes=16.0,
+        requires_admin=requires_admin,
+        free_disk_bytes=(100 * 1024**3) if disk_space_ok else (1 * 1024**3),
+        disk_space_ok=disk_space_ok,
+    )
+
+
+class TestI18nAndSettingsSources(unittest.TestCase):
+    def test_i18n_zh_en_key_parity(self) -> None:
+        zh_keys = set(STRINGS["zh"].keys())
+        en_keys = set(STRINGS["en"].keys())
+        self.assertEqual(zh_keys - en_keys, set(), f"Missing in en: {sorted(zh_keys - en_keys)}")
+        self.assertEqual(en_keys - zh_keys, set(), f"Missing in zh: {sorted(en_keys - zh_keys)}")
+
+    def test_settings_legacy_json_without_toolchain_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "settings.json"
+            p.write_text(json.dumps({"language": "en", "theme": "light"}), encoding="utf-8")
+            loaded = load_settings(p)
+            self.assertEqual(loaded.language, "en")
+            self.assertEqual(loaded.theme, "light")
+            self.assertEqual(loaded.toolchain_sources, {})
+
+    def test_settings_custom_sources_roundtrip_and_reset(self) -> None:
+        _app()
+        scheme = "http"
+        py_url = f"{scheme}://mirror.example/py.zip"
+        git_url = f"{scheme}://mirror.example/mingit.zip"
+        with tempfile.TemporaryDirectory() as tmp:
+            i18n = I18n("zh")
+            view = SettingsView(i18n, Path(tmp))
+            emitted: list[dict] = []
+            view.settings_changed.connect(emitted.append)
+
+            s = LauncherSettings(
+                toolchain_sources={
+                    "python_embed_url": py_url,
+                    "try_sidecar_digest": True,
+                }
+            )
+            view.load_settings(s)
+            self.assertEqual(view.source_edits["python_embed_url"].text(), py_url)
+            self.assertTrue(view.chk_try_sidecar.isChecked())
+            self.assertEqual(view.source_edits["get_pip_url"].text(), "")
+
+            view.source_edits["mingit_zip_url"].setText(git_url)
+            collected = view._collect_toolchain_sources()
+            self.assertEqual(collected["python_embed_url"], py_url)
+            self.assertEqual(collected["mingit_zip_url"], git_url)
+            self.assertTrue(collected["try_sidecar_digest"])
+            self.assertNotIn("get_pip_url", collected)
+
+            # Verify InstallerConfig parses custom HTTP URLs cleanly
+            cfg = InstallerConfig.from_mapping(collected)
+            self.assertEqual(cfg.python_embed_url, py_url)
+            self.assertEqual(cfg.mingit_zip_url, git_url)
+            self.assertTrue(cfg.try_sidecar_digest)
+
+            # Reset restores defaults (empty dict)
+            view._reset_sources_to_default()
+            self.assertEqual(view._collect_toolchain_sources(), {})
+            self.assertEqual(view.source_edits["python_embed_url"].text(), "")
+            self.assertFalse(view.chk_try_sidecar.isChecked())
+
+
+class TestBuildCenterToolchainAndRocm(unittest.TestCase):
+    def test_hero_button_ready_vs_incomplete_and_manual_panel_collapsed(self) -> None:
+        _app()
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+
+        # Incomplete: button stays enabled, label switches to prepare_and_build, manual guide collapsed
+        view.set_toolchain(_make_tc_report(ready=False))
+        self.assertTrue(view.btn_start_build.isEnabled())
+        self.assertEqual(view.btn_start_build.text(), i18n.tr("builder.prepare_and_build"))
+        self.assertFalse(view.btn_toggle_manual_install.isChecked())
+        self.assertFalse(view.manual_install_panel.isVisible())
+
+        clicked_prepare: list[object] = []
+        view.prepare_and_build_requested.connect(lambda opts, patches: clicked_prepare.append((opts, patches)))
+        view._on_hero_button_clicked()
+        self.assertEqual(len(clicked_prepare), 1)
+
+        # Ready: button switches back to builder.start, manual toggle hidden
+        view.set_toolchain(_make_tc_report(ready=True))
+        self.assertTrue(view.btn_start_build.isEnabled())
+        self.assertEqual(view.btn_start_build.text(), i18n.tr("builder.start"))
+        self.assertFalse(view.btn_toggle_manual_install.isVisible())
+
+    def test_progress_callback_updates_ui(self) -> None:
+        _app()
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+        view.set_toolchain_installing(True)
+        self.assertEqual(view.btn_start_build.text(), i18n.tr("builder.cancel_install"))
+
+        prog = InstallProgress(
+            step_index=2,
+            total_steps=5,
+            component_id="mingit",
+            stage_key="toolchain.stage.mingit.download",
+            bytes_downloaded=25 * 1024 * 1024,
+            bytes_total=50 * 1024 * 1024,
+            fraction=0.5,
+        )
+        view.set_toolchain_progress(prog)
+        self.assertEqual(view.bar_build.value(), 50)
+        self.assertIn("2/5", view.lbl_build_step.text())
+        self.assertIn("25.0 MB", view.lbl_build_step.text())
+        self.assertIn("50.0 MB", view.lbl_build_step.text())
+
+    def test_rocm_card_states_versions_and_rollback(self) -> None:
+        _app()
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+
+        # Unready: disabled & shows need_prepare hint
+        view.set_rocm_state(current_version=None, previous_version=None, has_toolchain_python=False)
+        self.assertFalse(view.btn_rocm_check.isEnabled())
+        self.assertFalse(view.btn_rocm_install.isEnabled())
+        self.assertFalse(view.btn_rocm_rollback.isEnabled())
+        self.assertFalse(view.lbl_rocm_need_prepare.isHidden())
+
+        # Ready with previous version
+        view.set_rocm_state(current_version="10.0.0", previous_version="9.2.0", has_toolchain_python=True)
+        self.assertTrue(view.lbl_rocm_need_prepare.isHidden())
+        self.assertTrue(view.btn_rocm_check.isEnabled())
+        self.assertTrue(view.btn_rocm_rollback.isEnabled())
+        self.assertIn("9.2.0", view.btn_rocm_rollback.text())
+
+        # Populate versions -> defaults to 10.0.0
+        view.set_rocm_versions(["9.2.0", "10.0.0", "10.1.0"], channel="stable")
+        self.assertEqual(view.combo_rocm_versions.currentData(), "10.0.0")
+        self.assertTrue(view.btn_rocm_install.isEnabled())
+
+        # Nightly warning visibility
+        idx_nightly = view.combo_rocm_channel.findData("nightly")
+        view.combo_rocm_channel.setCurrentIndex(idx_nightly)
+        self.assertFalse(view.lbl_rocm_nightly_warn.isHidden())
+
+
+class TestMainWindowToolchainFlows(unittest.TestCase):
+    def _make_window(self, tmp: str) -> MainWindow:
+        paths = LauncherPaths(repo_root=Path(tmp), data_dir=Path(tmp) / "data")
+        settings = LauncherSettings(language="zh", theme="dark", minimize_to_tray=False)
+        win = MainWindow(paths, settings, enable_background_services=False)
+        return win
+
+    def test_confirm_dialog_blocks_on_low_disk(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                plan_ok = _make_install_plan(win.paths.data_dir, disk_space_ok=True)
+                dlg_ok, btn_ok = win._build_toolchain_plan_dialog(plan_ok)
+                self.assertTrue(btn_ok.isEnabled())
+                dlg_ok.close()
+
+                plan_low = _make_install_plan(win.paths.data_dir, disk_space_ok=False)
+                dlg_low, btn_low = win._build_toolchain_plan_dialog(plan_low)
+                self.assertFalse(btn_low.isEnabled())
+                dlg_low.close()
+            finally:
+                win.close()
+
+    def test_admin_prompt_worker_thread_continue_and_cancel(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                results: list[bool] = []
+
+                def _worker() -> None:
+                    results.append(win._admin_prompt_cb_worker("UAC test"))
+
+                # Continue branch
+                with mock.patch.object(win, "_show_admin_prompt_dialog", return_value=True):
+                    th = threading.Thread(target=_worker)
+                    th.start()
+                    _pump(200)
+                    th.join(timeout=2.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertEqual(results, [True])
+
+                # Cancel branch
+                results.clear()
+                with mock.patch.object(win, "_show_admin_prompt_dialog", return_value=False):
+                    th = threading.Thread(target=_worker)
+                    th.start()
+                    _pump(200)
+                    th.join(timeout=2.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertEqual(results, [False])
+            finally:
+                win.close()
+
+    def test_all_five_install_result_statuses(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                opts = BuildOptions(gpu_targets=["gfx1201"])
+                ready_tc = _make_tc_report(ready=True)
+
+                # 1. succeeded -> refreshes toolchain and starts build
+                with (
+                    mock.patch.object(win, "refresh_toolchain", side_effect=lambda on_done=None: on_done(ready_tc) if on_done else None),
+                    mock.patch.object(win, "start_self_build") as m_build,
+                ):
+                    win._handle_toolchain_install_result(InstallResult(status="succeeded"), opts, [])
+                    m_build.assert_called_once()
+
+                # 2. succeeded_reboot_required -> info dialog + continues if ready
+                with (
+                    mock.patch.object(QMessageBox, "information") as m_info,
+                    mock.patch.object(win, "refresh_toolchain", side_effect=lambda on_done=None: on_done(ready_tc) if on_done else None),
+                    mock.patch.object(win, "start_self_build") as m_build,
+                ):
+                    win._handle_toolchain_install_result(
+                        InstallResult(status="succeeded_reboot_required", reboot_required=True),
+                        opts,
+                        [],
+                    )
+                    m_info.assert_called_once()
+                    m_build.assert_called_once()
+
+                # 3. uac_cancelled -> warning dialog
+                with (
+                    mock.patch.object(QMessageBox, "warning") as m_warn,
+                    mock.patch.object(win, "refresh_toolchain"),
+                ):
+                    win._handle_toolchain_install_result(
+                        InstallResult(status="uac_cancelled", uac_cancelled=True),
+                        opts,
+                        [],
+                    )
+                    m_warn.assert_called_once()
+
+                # 4. cancelled -> resume message
+                with mock.patch.object(win, "refresh_toolchain"):
+                    win._handle_toolchain_install_result(
+                        InstallResult(status="cancelled", cancelled=True),
+                        opts,
+                        [],
+                    )
+                    self.assertEqual(
+                        win.view_builder.lbl_build_step.text(),
+                        win.i18n.tr("builder.install.result.cancelled"),
+                    )
+
+                # 5. failed -> failed dialog
+                with (
+                    mock.patch.object(win, "_show_toolchain_failed_dialog") as m_fail,
+                    mock.patch.object(win, "refresh_toolchain"),
+                ):
+                    win._handle_toolchain_install_result(
+                        InstallResult(status="failed", failed_component="mingit", error="boom"),
+                        opts,
+                        [],
+                    )
+                    m_fail.assert_called_once_with("mingit", "boom")
+            finally:
+                win.close()
+
+    def test_duplicate_start_blocked_and_status_indicators(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                win._installing_toolchain = True
+                win._sync_build_badge()
+                self.assertEqual(win.badge_build.text(), win.i18n.tr("top.build_installing"))
+                self.assertEqual(win._tray_status(), "building")
+
+                with mock.patch.object(win, "_run_async") as m_async:
+                    win.start_toolchain_prepare_and_build(BuildOptions(gpu_targets=["gfx1201"]), [])
+                    win.start_self_build(BuildOptions(gpu_targets=["gfx1201"]), [])
+                    m_async.assert_not_called()
+
+                win.view_run.set_build_progress("installing_env", 45.0)
+                self.assertIn("45%", win.view_run._onboarding_rows[0].lbl_status.text())
+            finally:
+                win.close()
+
+    def test_rocm_install_confirms_non_default_version(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                with (
+                    mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as m_warn,
+                    mock.patch.object(win, "_run_async") as m_async,
+                ):
+                    win.install_selected_rocm_version("stable", "10.1.0")
+                    m_warn.assert_called_once()
+                    m_async.assert_not_called()
+            finally:
+                win.close()
+
+
+class TestFirstRunWizardToolchain(unittest.TestCase):
+    def test_wizard_keeps_auto_build_checked_when_incomplete(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            i18n = I18n("zh")
+            wiz = FirstRunWizard(
+                i18n,
+                data_dir=Path(tmp),
+                probe_toolchain=False,
+            )
+            try:
+                with mock.patch.object(wiz, "_run_install_plan_async"):
+                    wiz.apply_toolchain_report(_make_tc_report(ready=False))
+                self.assertTrue(wiz.chk_auto_start_build.isEnabled())
+                self.assertTrue(wiz.chk_auto_start_build.isChecked())
+                self.assertIn("正在估算", wiz.lbl_auto_build_hint.text())
+
+                plan = _make_install_plan(Path(tmp))
+                wiz.apply_install_plan(plan)
+                self.assertIn("GB", wiz.lbl_auto_build_hint.text())
+                self.assertIn("管理员确认", wiz.lbl_auto_build_hint.text())
+            finally:
+                wiz.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

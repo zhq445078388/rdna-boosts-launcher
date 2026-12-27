@@ -4,7 +4,9 @@ This guide describes the Windows 11 toolchain, patch pipeline, build shapes, and
 
 ## 1. Prerequisites
 
-The launcher's Build Center probes these components automatically (`python -m rdna_launcher --check-toolchain`):
+In the launcher UI, click **Prepare Build Environment & Build** in the **Build Center** (or leave it checked in the First-Run Setup Wizard) to automatically download and install all missing components below into `<DataDir>\toolchain\`. Only **Visual Studio 2022 Build Tools** prompts once for Windows administrator (UAC) confirmation. You can override any download URL or PEP 503 index under **Settings → Advanced → Custom Download Sources** (both `http://` and `https://` are supported), and switch or roll back ROCm versions (default `10.0.0`, stable/nightly) from the **ROCm Version Management** card.
+
+If you prefer installing prerequisites manually, the launcher's Build Center probes these components automatically (`python -m rdna_launcher --check-toolchain`):
 
 1. **Python ROCm SDK wheels** (from AMD ROCm / TheRock):
    - `_rocm_sdk_core` — core runtime libraries and compiler tools
