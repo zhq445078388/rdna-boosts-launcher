@@ -3971,12 +3971,10 @@ class TestNativeGui(unittest.TestCase):
                     release.set()
                     wiz.close()
 
-    def test_revise1_p2_3_copy_install_command_safe_after_card_rebuild(self) -> None:
+    def test_revise1_p2_3_copy_install_command_resets_text_normally(self) -> None:
         import sys
         import time
 
-        import shiboken6
-        from PySide6.QtCore import QCoreApplication, QEvent
         from PySide6.QtWidgets import QPushButton
 
         from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
@@ -4005,19 +4003,55 @@ class TestNativeGui(unittest.TestCase):
             row = view._missing_item_rows[0]
             copy_btns = [b for b in row.findChildren(QPushButton) if "复制" in b.text()]
             self.assertEqual(len(copy_btns), 1)
-            old_btn = copy_btns[0]
+            btn = copy_btns[0]
 
-            # 1) Normal path: click copy -> text changes to "已复制", then resets after _COPY_RESET_MS
-            old_btn.click()
-            self.assertEqual(old_btn.text(), i18n.tr("common.copied"))
+            btn.click()
+            self.assertEqual(btn.text(), i18n.tr("common.copied"))
             deadline = time.monotonic() + 0.5
-            while old_btn.text() != i18n.tr("builder.guide.copy_cmd") and time.monotonic() < deadline:
+            while btn.text() != i18n.tr("builder.guide.copy_cmd") and time.monotonic() < deadline:
                 self.app.processEvents()
                 time.sleep(0.005)
-            self.assertEqual(old_btn.text(), i18n.tr("builder.guide.copy_cmd"))
+            self.assertEqual(btn.text(), i18n.tr("builder.guide.copy_cmd"))
             self.assertEqual(uncaught, [])
+        finally:
+            sys.excepthook = prev_excepthook
+            view.close()
 
-            # 2) Rebuild guide cards before the reset timer fires, and force DeferredDelete
+    def test_revise1_p2_3_copy_install_command_safe_after_card_rebuild(self) -> None:
+        import sys
+
+        import shiboken6
+        from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QTimer
+        from PySide6.QtWidgets import QPushButton
+
+        from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.view_builder import BuildCenterView
+
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+        uncaught: list[BaseException] = []
+        prev_excepthook = sys.excepthook
+
+        def _capture_exc(exc_type: type[BaseException], exc_val: BaseException, exc_tb: object) -> None:
+            uncaught.append(exc_val)
+
+        sys.excepthook = _capture_exc
+        try:
+            report = ToolchainReport(
+                ready=False,
+                items=[
+                    ToolStatus("cmake", "missing", fix_zh="pip install cmake", fix_en="pip install cmake"),
+                ],
+            )
+            view.set_toolchain(report)
+            self.assertGreaterEqual(len(view._missing_item_rows), 1)
+            row = view._missing_item_rows[0]
+            copy_btns = [b for b in row.findChildren(QPushButton) if "复制" in b.text()]
+            self.assertEqual(len(copy_btns), 1)
+            old_btn = copy_btns[0]
+
+            # Click copy -> rebuild guide cards before reset timer fires -> force DeferredDelete
             old_btn.click()
             self.assertEqual(old_btn.text(), i18n.tr("common.copied"))
             view.set_toolchain(report)
@@ -4026,15 +4060,51 @@ class TestNativeGui(unittest.TestCase):
             self.app.processEvents()
             self.assertFalse(shiboken6.isValid(old_btn))
 
-            # Wait past _COPY_RESET_MS and pump events -> must NOT raise RuntimeError on deleted QPushButton
-            deadline = time.monotonic() + 0.08
-            while time.monotonic() < deadline:
-                self.app.processEvents()
-                time.sleep(0.005)
+            # Pump the real Qt event loop past the 1500ms reset window without relying on _COPY_RESET_MS
+            loop = QEventLoop()
+            QTimer.singleShot(1700, loop.quit)
+            loop.exec()
+            self.app.processEvents()
             self.assertEqual(uncaught, [])
         finally:
             sys.excepthook = prev_excepthook
             view.close()
+
+    def test_revise3_poll_server_health_sync_run_async_error_resets_flags(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            win, _ = self._make_window(Path(td))
+            try:
+                win._server_state = "running"
+                win._server_ready = False
+                win._health_probe_active = False
+                win._health_probe_in_flight_gen = None
+                win._health_probe_in_flight_target = None
+
+                call_count = 0
+
+                def _flaky_run_async(*args: object, **kwargs: object) -> object:
+                    nonlocal call_count
+                    call_count += 1
+                    if call_count == 1:
+                        raise RuntimeError("thread start failed")
+                    return object()
+
+                with mock.patch.object(win, "_run_async", side_effect=_flaky_run_async) as mock_run:
+                    # 1st call raises synchronously -> must not propagate and must clear in-flight flags
+                    win._poll_server_health()
+                    self.assertEqual(mock_run.call_count, 1)
+                    self.assertFalse(win._health_probe_active)
+                    self.assertIsNone(win._health_probe_in_flight_gen)
+                    self.assertIsNone(win._health_probe_in_flight_target)
+
+                    # 2nd call must actually initiate a new probe
+                    win._poll_server_health()
+                    self.assertEqual(mock_run.call_count, 2)
+                    self.assertTrue(win._health_probe_active)
+            finally:
+                win.quit_application()
 
 
 if __name__ == "__main__":
