@@ -22,6 +22,7 @@ from rdna_launcher.builder.toolchain_installer import (
     InstallProgress,
     InstallResult,
     InstallerConfig,
+    RocmVersionChangeResult,
 )
 from rdna_launcher.core.settings import LauncherSettings, load_settings
 from rdna_launcher.gui.i18n import STRINGS, I18n
@@ -388,6 +389,179 @@ class TestMainWindowToolchainFlows(unittest.TestCase):
                     win.install_selected_rocm_version("stable", "10.1.0")
                     m_warn.assert_called_once()
                     m_async.assert_not_called()
+            finally:
+                win.close()
+
+    def test_rocm_install_success_failure_and_cancel_paths(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                def _run_sync(fn, on_ok=None, on_err=None):
+                    res = fn()
+                    if on_ok is not None:
+                        on_ok(res)
+
+                # 1. Install success (real RocmVersionChangeResult instance)
+                res_ok = RocmVersionChangeResult(
+                    ok=True,
+                    previous_version="10.0.0",
+                    target_version="10.1.0",
+                    channel="stable",
+                )
+                with (
+                    mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Yes),
+                    mock.patch("rdna_launcher.gui.main_window.install_rocm_version", return_value=res_ok),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "refresh_rocm_card_status") as m_ref_rocm,
+                    mock.patch.object(win, "refresh_toolchain") as m_ref_tc,
+                    mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                ):
+                    win.install_selected_rocm_version("stable", "10.1.0")
+                    self.assertFalse(win._rocm_busy)
+                    m_ref_rocm.assert_called_once()
+                    m_ref_tc.assert_called_once()
+                    m_switched.assert_called_once_with("10.1.0")
+
+                # 2. Install failure with message and empty-error fallback
+                for err_text, expected in (("pip failed", "pip failed"), ("", "unknown")):
+                    res_fail = RocmVersionChangeResult(
+                        ok=False,
+                        previous_version="10.0.0",
+                        target_version="10.1.0",
+                        channel="stable",
+                        error=err_text,
+                    )
+                    with (
+                        mock.patch("rdna_launcher.gui.main_window.install_rocm_version", return_value=res_fail),
+                        mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                        mock.patch.object(win, "refresh_rocm_card_status"),
+                        mock.patch.object(win, "refresh_toolchain"),
+                        mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                        mock.patch.object(QMessageBox, "warning") as m_warn,
+                    ):
+                        win.install_selected_rocm_version("stable", "10.0.0")
+                        self.assertFalse(win._rocm_busy)
+                        m_switched.assert_not_called()
+                        m_warn.assert_called_once()
+                        self.assertIn(expected, m_warn.call_args.args[2])
+
+                # 3. Install cancelled
+                res_cancel = RocmVersionChangeResult(
+                    ok=False,
+                    previous_version="10.0.0",
+                    target_version="10.1.0",
+                    channel="stable",
+                    cancelled=True,
+                )
+                with (
+                    mock.patch("rdna_launcher.gui.main_window.install_rocm_version", return_value=res_cancel),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "refresh_rocm_card_status"),
+                    mock.patch.object(win, "refresh_toolchain"),
+                    mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                    mock.patch.object(QMessageBox, "warning") as m_warn,
+                ):
+                    win.install_selected_rocm_version("stable", "10.0.0")
+                    self.assertFalse(win._rocm_busy)
+                    m_switched.assert_not_called()
+                    m_warn.assert_not_called()
+            finally:
+                win.close()
+
+    def test_rocm_rollback_success_failure_and_cancel_paths(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                def _run_sync(fn, on_ok=None, on_err=None):
+                    res = fn()
+                    if on_ok is not None:
+                        on_ok(res)
+
+                # 1. Rollback success
+                res_ok = RocmVersionChangeResult(
+                    ok=True,
+                    previous_version="10.1.0",
+                    target_version="10.0.0",
+                    channel="stable",
+                )
+                with (
+                    mock.patch("rdna_launcher.gui.main_window.rollback_rocm_version", return_value=res_ok),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "refresh_rocm_card_status") as m_ref_rocm,
+                    mock.patch.object(win, "refresh_toolchain") as m_ref_tc,
+                    mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                ):
+                    win.rollback_selected_rocm_version()
+                    self.assertFalse(win._rocm_busy)
+                    m_ref_rocm.assert_called_once()
+                    m_ref_tc.assert_called_once()
+                    m_switched.assert_called_once_with("10.0.0")
+
+                # 2. Rollback failure (empty error falls back cleanly without AttributeError)
+                res_fail = RocmVersionChangeResult(
+                    ok=False,
+                    previous_version="10.1.0",
+                    target_version="10.0.0",
+                    channel="stable",
+                    error="",
+                )
+                with (
+                    mock.patch("rdna_launcher.gui.main_window.rollback_rocm_version", return_value=res_fail),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "refresh_rocm_card_status"),
+                    mock.patch.object(win, "refresh_toolchain"),
+                    mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                    mock.patch.object(QMessageBox, "warning") as m_warn,
+                ):
+                    win.rollback_selected_rocm_version()
+                    self.assertFalse(win._rocm_busy)
+                    m_switched.assert_not_called()
+                    m_warn.assert_called_once()
+                    self.assertIn("unknown", m_warn.call_args.args[2])
+
+                # 3. Rollback cancelled
+                res_cancel = RocmVersionChangeResult(
+                    ok=False,
+                    previous_version="10.1.0",
+                    target_version="10.0.0",
+                    channel="stable",
+                    cancelled=True,
+                )
+                with (
+                    mock.patch("rdna_launcher.gui.main_window.rollback_rocm_version", return_value=res_cancel),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "refresh_rocm_card_status"),
+                    mock.patch.object(win, "refresh_toolchain"),
+                    mock.patch.object(win, "_show_rocm_switched_dialog") as m_switched,
+                    mock.patch.object(QMessageBox, "warning") as m_warn,
+                ):
+                    win.rollback_selected_rocm_version()
+                    self.assertFalse(win._rocm_busy)
+                    m_switched.assert_not_called()
+                    m_warn.assert_not_called()
+            finally:
+                win.close()
+
+    def test_rocm_switched_dialog_rebuild_now_triggers_build(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._make_window(tmp)
+            try:
+                def _click_rebuild(box: QMessageBox) -> int:
+                    for btn in box.buttons():
+                        if btn.text() == win.i18n.tr("builder.rocm.rebuild_now"):
+                            btn.click()
+                            return 0
+                    return 0
+
+                with (
+                    mock.patch.object(QMessageBox, "exec", _click_rebuild),
+                    mock.patch.object(win, "start_self_build") as m_build,
+                ):
+                    win._show_rocm_switched_dialog("10.1.0")
+                    m_build.assert_called_once()
             finally:
                 win.close()
 

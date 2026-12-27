@@ -1387,13 +1387,15 @@ class MainWindow(QMainWindow):
             self.view_builder.set_rocm_busy(False)
             self.refresh_rocm_card_status()
             self.refresh_toolchain()
-            if isinstance(res, RocmVersionChangeResult) and res.status == "succeeded":
-                self._show_rocm_switched_dialog(res.new_version or version)
+            if isinstance(res, RocmVersionChangeResult) and res.ok:
+                self._show_rocm_switched_dialog(res.target_version or version)
+            elif isinstance(res, RocmVersionChangeResult) and res.cancelled:
+                self.view_builder.append_build_log("[rocm] Switch cancelled.")
             elif isinstance(res, RocmVersionChangeResult):
                 QMessageBox.warning(
                     self,
                     self.i18n.tr("builder.rocm.title"),
-                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or res.status),
+                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or "unknown"),
                 )
 
         def _err(err: str) -> None:
@@ -1437,13 +1439,15 @@ class MainWindow(QMainWindow):
             self.view_builder.set_rocm_busy(False)
             self.refresh_rocm_card_status()
             self.refresh_toolchain()
-            if isinstance(res, RocmVersionChangeResult) and res.status == "succeeded":
-                self._show_rocm_switched_dialog(res.new_version or "")
+            if isinstance(res, RocmVersionChangeResult) and res.ok:
+                self._show_rocm_switched_dialog(res.target_version or "")
+            elif isinstance(res, RocmVersionChangeResult) and res.cancelled:
+                self.view_builder.append_build_log("[rocm] Rollback cancelled.")
             elif isinstance(res, RocmVersionChangeResult):
                 QMessageBox.warning(
                     self,
                     self.i18n.tr("builder.rocm.title"),
-                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or res.status),
+                    self.i18n.tr("builder.rocm.switch_failed", error=res.error or "unknown"),
                 )
 
         def _err(err: str) -> None:
