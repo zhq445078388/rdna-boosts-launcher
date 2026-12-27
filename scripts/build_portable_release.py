@@ -43,6 +43,7 @@ EXCLUDE_DIR_NAMES = frozenset({
     "dist",
     "build",
     "logs",
+    "toolchain",
 })
 
 EXCLUDE_SUFFIXES = frozenset({
@@ -130,7 +131,7 @@ def collect_bundle_entries(
             arc = item.relative_to(repo_root).as_posix()
             entries.append((item, arc))
 
-    if runtime_dir is not None and runtime_dir.is_dir():
+    if runtime_dir is not None and runtime_dir.is_dir() and runtime_dir.name.lower() != "toolchain":
         for item in sorted(runtime_dir.rglob("*")):
             if not item.is_file():
                 continue

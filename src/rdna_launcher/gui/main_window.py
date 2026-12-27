@@ -711,7 +711,7 @@ class MainWindow(QMainWindow):
         if isinstance(self.settings.last_run_config, dict):
             preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
         self._run_async(
-            lambda: detect_toolchain(preferred_rocm_python=preferred or None),
+            lambda: detect_toolchain(preferred_rocm_python=preferred or None, data_dir=self.paths.data_dir),
             on_ok=self.view_builder.set_toolchain,
         )
 
@@ -942,10 +942,12 @@ class MainWindow(QMainWindow):
         self.view_builder.append_build_log("[sync] Syncing upstream repositories...")
 
         def _do() -> Any:
+            tc_git = self.paths.data_dir / "toolchain" / "git" / "cmd" / "git.exe"
             return sync_repositories(
                 self.paths.repos_dir,
                 proxy_url=proxy,
                 log_cb=self.build_bridge.log_line.emit,
+                git_exe=str(tc_git) if tc_git.is_file() else None,
             )
 
         self._run_async(
@@ -986,7 +988,7 @@ class MainWindow(QMainWindow):
         self.view_builder.append_build_log("[build] Starting 1-click pipeline: Sync → Patch → Compile → Package & Activate...")
 
         def _prepare_and_start() -> dict[str, Any]:
-            tc = detect_toolchain(preferred_rocm_python=preferred or None)
+            tc = detect_toolchain(preferred_rocm_python=preferred or None, data_dir=self.paths.data_dir)
             if not tc.ready:
                 raise RuntimeError("Build environment is incomplete. Check missing components on the build card or expand Advanced Options.")
             if cancel_ev.is_set():
@@ -1000,6 +1002,7 @@ class MainWindow(QMainWindow):
                 proxy_url=proxy,
                 log_cb=self.build_bridge.log_line.emit,
                 cancel_event=cancel_ev,
+                git_exe=tc.git,
             )
             if cancel_ev.is_set():
                 return {"cancelled": True}
@@ -1016,6 +1019,7 @@ class MainWindow(QMainWindow):
                 extra_patches=[Path(p) for p in extra_patches if p],
                 log_cb=self.build_bridge.log_line.emit,
                 cancel_event=cancel_ev,
+                git_exe=tc.git,
             )
             if cancel_ev.is_set():
                 return {"cancelled": True}

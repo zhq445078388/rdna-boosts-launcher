@@ -144,10 +144,17 @@ def _probe_tool_version(exe_path: str | None, args: tuple[str, ...] = ("--versio
     return _extract_version(out or err)
 
 
-def _collect_python_candidates(preferred_rocm_python: str | None = None) -> list[str]:
+def _collect_python_candidates(
+    preferred_rocm_python: str | None = None,
+    *,
+    data_dir: Path | str | None = None,
+) -> list[str]:
     raw: list[str] = []
     if preferred_rocm_python and str(preferred_rocm_python).strip():
         raw.append(str(preferred_rocm_python).strip())
+    if data_dir is not None and str(data_dir).strip():
+        py_name = "python.exe" if os.name == "nt" else "python"
+        raw.append(str(Path(data_dir) / "toolchain" / "python" / py_name))
     if sys.executable:
         raw.append(sys.executable)
 
@@ -242,11 +249,21 @@ def _find_rocm_clang(root_dir: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _find_exe(name: str, extra_dirs: list[Path]) -> str | None:
+def _find_exe(
+    name: str,
+    extra_dirs: list[Path],
+    preferred_dirs: list[Path] | None = None,
+) -> str | None:
+    exe_name = name if (os.name != "nt" or name.lower().endswith(".exe")) else f"{name}.exe"
+    for d in preferred_dirs or ():
+        if not d.is_dir():
+            continue
+        cand = d / exe_name
+        if cand.is_file():
+            return str(cand.resolve())
     found = shutil.which(name)
     if found and Path(found).is_file():
         return str(Path(found).resolve())
-    exe_name = name if (os.name != "nt" or name.lower().endswith(".exe")) else f"{name}.exe"
     for d in extra_dirs:
         if not d.is_dir():
             continue
@@ -347,14 +364,18 @@ def _find_vs_build_tools() -> tuple[str | None, str | None]:
     return vswhere_path, None
 
 
-def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainReport:
+def detect_toolchain(
+    preferred_rocm_python: str | None = None,
+    *,
+    data_dir: Path | str | None = None,
+) -> ToolchainReport:
     """Probe the local machine for Windows ROCm/HIP self-build tools (read-only)."""
     report = ToolchainReport()
 
     # 1. Python ROCm SDK discovery
     best_probe: dict[str, Any] | None = None
     partial_probe: dict[str, Any] | None = None
-    for py_exe in _collect_python_candidates(preferred_rocm_python):
+    for py_exe in _collect_python_candidates(preferred_rocm_python, data_dir=data_dir):
         info = _probe_python_rocm_sdk(py_exe)
         if not info:
             continue
@@ -461,6 +482,13 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
         ))
 
     # 2. CMake / Ninja / Git discovery
+    preferred_tool_dirs: list[Path] = []
+    if data_dir is not None and str(data_dir).strip():
+        tc_root = Path(data_dir) / "toolchain"
+        preferred_tool_dirs.append(tc_root / "python" / "Scripts")
+        preferred_tool_dirs.append(tc_root / "git" / "cmd")
+        preferred_tool_dirs.append(tc_root / "git" / "mingw64" / "bin")
+
     extra_tool_dirs: list[Path] = []
     if report.rocm_python:
         extra_tool_dirs.append(Path(report.rocm_python).parent / "Scripts")
@@ -472,9 +500,9 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
                 extra_tool_dirs.append(Path(pf) / "Git" / "mingw64" / "bin")
                 extra_tool_dirs.append(Path(pf) / "CMake" / "bin")
 
-    report.cmake = _find_exe("cmake", extra_tool_dirs)
-    report.ninja = _find_exe("ninja", extra_tool_dirs)
-    report.git = _find_exe("git", extra_tool_dirs)
+    report.cmake = _find_exe("cmake", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
+    report.ninja = _find_exe("ninja", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
+    report.git = _find_exe("git", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
 
     for tool_name, exe_path, fix_zh, fix_en in (
         (
@@ -611,7 +639,15 @@ def build_clean_cmake_env(
             break
 
     prepend_dirs: list[str] = []
-    for tool_path in (report.mt_exe, report.rc_exe, report.clangxx, report.clang, report.cmake, report.ninja):
+    for tool_path in (
+        report.mt_exe,
+        report.rc_exe,
+        report.clangxx,
+        report.clang,
+        report.cmake,
+        report.ninja,
+        report.git,
+    ):
         if not tool_path:
             continue
         parent = str(Path(tool_path).parent)

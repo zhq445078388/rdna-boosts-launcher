@@ -362,12 +362,14 @@ def sync_repositories(
     log_cb: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float | None = DEFAULT_GIT_TIMEOUT_SEC,
+    git_exe: str | Path | None = None,
 ) -> tuple[Path, Path]:
     """Clone or fetch `llama.cpp` and `llama-cpp-rdna-boosts` into `repos_dir`.
 
     Passes `-c http.proxy=...` to git ONLY when `proxy_url` is explicitly non-empty.
     Redacts any credentials embedded in URLs or stderr before logging/raising.
     """
+    resolved_git = str(git_exe).strip() if git_exe and str(git_exe).strip() else "git"
     root = Path(repos_dir)
     root.mkdir(parents=True, exist_ok=True)
     llama_dir = root / "llama.cpp"
@@ -389,6 +391,7 @@ def sync_repositories(
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 timeout=timeout,
+                git_exe=resolved_git,
             )
             if rc != 0:
                 raise PatchError(f"git fetch failed for {name}: {_redact_credentials(err.strip())}")
@@ -402,25 +405,36 @@ def sync_repositories(
                 log_cb=log_cb,
                 cancel_event=cancel_event,
                 timeout=timeout,
+                git_exe=resolved_git,
             )
             if rc != 0:
                 raise PatchError(f"git clone failed for {name}: {_redact_credentials(err.strip())}")
     return llama_dir, rdna_dir
 
 
-def _cleanup_worktree(llama_repo_dir: Path, worktree_dir: Path) -> None:
+def _cleanup_worktree(
+    llama_repo_dir: Path,
+    worktree_dir: Path,
+    *,
+    git_exe: str = "git",
+) -> None:
     """Best-effort abort of any in-progress git am and removal of `worktree_dir`."""
     if (worktree_dir / ".git").exists():
         try:
-            _run_git(["am", "--abort"], cwd=worktree_dir, timeout=30.0)
+            _run_git(["am", "--abort"], cwd=worktree_dir, timeout=30.0, git_exe=git_exe)
         except Exception:
             pass
     try:
-        _run_git(["worktree", "remove", "--force", str(worktree_dir)], cwd=llama_repo_dir, timeout=30.0)
+        _run_git(
+            ["worktree", "remove", "--force", str(worktree_dir)],
+            cwd=llama_repo_dir,
+            timeout=30.0,
+            git_exe=git_exe,
+        )
     except Exception:
         pass
     try:
-        _run_git(["worktree", "prune"], cwd=llama_repo_dir, timeout=30.0)
+        _run_git(["worktree", "prune"], cwd=llama_repo_dir, timeout=30.0, git_exe=git_exe)
     except Exception:
         pass
     if worktree_dir.exists():
@@ -437,6 +451,7 @@ def prepare_patched_worktree(
     verify_tree: bool = True,
     log_cb: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
+    git_exe: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create a clean detached worktree at `manifest.base` and apply patches via `git am`.
 
@@ -458,6 +473,7 @@ def prepare_patched_worktree(
 
     _check_cancel()
 
+    resolved_git = str(git_exe).strip() if git_exe and str(git_exe).strip() else "git"
     llama_repo = Path(llama_repo_dir)
     rdna_repo = Path(rdna_repo_dir)
     wt_dir = Path(worktree_dir)
@@ -501,7 +517,10 @@ def prepare_patched_worktree(
     _check_cancel()
 
     # 2. Prepare clean detached worktree
-    _cleanup_worktree(llama_repo, wt_dir)
+    if resolved_git != "git":
+        _cleanup_worktree(llama_repo, wt_dir, git_exe=resolved_git)
+    else:
+        _cleanup_worktree(llama_repo, wt_dir)
     wt_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
         rc, _out, err = _run_git(
@@ -509,6 +528,7 @@ def prepare_patched_worktree(
             cwd=llama_repo,
             log_cb=log_cb,
             cancel_event=cancel_event,
+            git_exe=resolved_git,
         )
         if rc != 0:
             raise PatchApplyError(
@@ -530,6 +550,7 @@ def prepare_patched_worktree(
                 env=_DETERMINISTIC_GIT_ENV,
                 log_cb=log_cb,
                 cancel_event=cancel_event,
+                git_exe=resolved_git,
             )
             if rc != 0:
                 raise PatchApplyError(f"git am failed on {name}: {err.strip()}")
@@ -546,6 +567,7 @@ def prepare_patched_worktree(
                 env=_DETERMINISTIC_GIT_ENV,
                 log_cb=log_cb,
                 cancel_event=cancel_event,
+                git_exe=resolved_git,
             )
             if rc != 0:
                 raise PatchApplyError(f"git am failed on extra patch {ep.name}: {err.strip()}")
@@ -554,7 +576,7 @@ def prepare_patched_worktree(
         # 5. Read resulting HEAD & tree SHA
         _check_cancel()
         rc_head, out_head, err_head = _run_git(
-            ["rev-parse", "HEAD"], cwd=wt_dir, cancel_event=cancel_event
+            ["rev-parse", "HEAD"], cwd=wt_dir, cancel_event=cancel_event, git_exe=resolved_git
         )
         if rc_head != 0:
             raise PatchApplyError(f"git rev-parse HEAD failed: {err_head.strip()}")
@@ -562,7 +584,7 @@ def prepare_patched_worktree(
 
         _check_cancel()
         rc_tree, out_tree, err_tree = _run_git(
-            ["rev-parse", "HEAD^{tree}"], cwd=wt_dir, cancel_event=cancel_event
+            ["rev-parse", "HEAD^{tree}"], cwd=wt_dir, cancel_event=cancel_event, git_exe=resolved_git
         )
         if rc_tree != 0:
             raise PatchApplyError(f"git rev-parse HEAD^{{tree}} failed: {err_tree.strip()}")
@@ -590,5 +612,8 @@ def prepare_patched_worktree(
             "tree_verified": tree_verified,
         }
     except Exception:
-        _cleanup_worktree(llama_repo, wt_dir)
+        if resolved_git != "git":
+            _cleanup_worktree(llama_repo, wt_dir, git_exe=resolved_git)
+        else:
+            _cleanup_worktree(llama_repo, wt_dir)
         raise
