@@ -10,6 +10,8 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -139,7 +141,17 @@ class TestResumableDownload(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td) / "archive.zip"
             part = dest.with_name(dest.name + ".part")
+            meta = dest.with_name(dest.name + ".part.meta.json")
             part.write_bytes(b"HELLO_")
+            meta.write_text(
+                json.dumps({
+                    "url": ti.DEFAULT_PYTHON_EMBED_URL,
+                    "etag": '"v1"',
+                    "last_modified": "Mon, 01 Jan 2026 00:00:00 GMT",
+                    "total_bytes": 12,
+                }),
+                encoding="utf-8",
+            )
             seen_headers: list[dict[str, str]] = []
             seen_proxies: list[str] = []
 
@@ -149,7 +161,12 @@ class TestResumableDownload(unittest.TestCase):
                     return _FakeHTTPResponse(
                         b"WORLD!",
                         status=206,
-                        headers={"Content-Range": "bytes 6-11/12", "Content-Length": "6"},
+                        headers={
+                            "Content-Range": "bytes 6-11/12",
+                            "Content-Length": "6",
+                            "ETag": '"v1"',
+                            "Accept-Ranges": "bytes",
+                        },
                     )
 
             def _fake_opener(proxy: str) -> _FakeOpener:
@@ -169,6 +186,7 @@ class TestResumableDownload(unittest.TestCase):
             self.assertEqual(out, dest)
             self.assertEqual(dest.read_bytes(), b"HELLO_WORLD!")
             self.assertFalse(part.exists())
+            self.assertFalse(meta.exists())
             self.assertEqual(seen_proxies, ["proxy.local:8080"])
             self.assertEqual(seen_headers[0].get("Range"), "bytes=6-")
             self.assertTrue(progress_events)
@@ -235,6 +253,9 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
                     "completed_components": ["mingit", "toolchain_python"],
                 },
             )
+            git_exe = ti.toolchain_git_exe(dd)
+            git_exe.parent.mkdir(parents=True, exist_ok=True)
+            git_exe.write_bytes(b"fake-git")
             py_exe = ti.toolchain_python_exe(dd)
             py_exe.parent.mkdir(parents=True, exist_ok=True)
             py_exe.write_bytes(b"fake")
@@ -248,12 +269,33 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
             self.assertEqual([c.id for c in plan.pending_components], ["cmake_ninja", "rocm_sdk"])
 
             executed_cmds: list[list[str]] = []
+            rocm_installed = {"done": False}
 
             def _fake_subproc(cmd: list[str], **_kw: object) -> tuple[int, str]:
                 executed_cmds.append(list(cmd))
+                if "cmake" in cmd and "ninja" in cmd:
+                    scripts = ti.toolchain_python_dir(dd) / "Scripts"
+                    scripts.mkdir(parents=True, exist_ok=True)
+                    (scripts / ("cmake.exe" if os.name == "nt" else "cmake")).write_bytes(b"fake")
+                    (scripts / ("ninja.exe" if os.name == "nt" else "ninja")).write_bytes(b"fake")
+                if "init" in cmd:
+                    rocm_installed["done"] = True
                 return 0, "ok"
 
-            with mock.patch.object(ti, "_run_subprocess", side_effect=_fake_subproc):
+            def _fake_detect(**_kw: object) -> ToolchainReport:
+                if rocm_installed["done"]:
+                    return ToolchainReport(
+                        rocm_sdk_core="C:/fake/core",
+                        rocm_sdk_devel="C:/fake/devel",
+                        clang="C:/fake/clang.exe",
+                        clangxx="C:/fake/clang++.exe",
+                    )
+                return ToolchainReport()
+
+            with (
+                mock.patch.object(ti, "_run_subprocess", side_effect=_fake_subproc),
+                mock.patch.object(ti, "detect_toolchain", side_effect=_fake_detect),
+            ):
                 res = ti.install_toolchain(plan, proxy_url="proxy.local:9000")
 
             self.assertEqual(res.status, "succeeded")
@@ -313,6 +355,7 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
 
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
+                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(
                     ti,
                     "_shell_execute_runas",
@@ -344,9 +387,16 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dd = Path(td)
             plan = self._plan_vs_only(dd)
+            vs_ready = ToolchainReport(
+                vcvars64="C:/vs/vcvars64.bat",
+                mt_exe="C:/sdk/mt.exe",
+                rc_exe="C:/sdk/rc.exe",
+            )
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
+                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=0),
+                mock.patch.object(ti, "detect_toolchain", return_value=vs_ready),
             ):
                 res = ti.install_toolchain(plan)
             self.assertEqual(res.status, "succeeded")
@@ -359,6 +409,7 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
             plan = self._plan_vs_only(dd)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
+                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=3010),
             ):
                 res = ti.install_toolchain(plan)
@@ -373,6 +424,7 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
             plan = self._plan_vs_only(dd)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
+                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=1603),
             ):
                 res = ti.install_toolchain(plan)
@@ -564,6 +616,381 @@ class TestToolchainWiringAndPortableExclusion(unittest.TestCase):
                 names = zf.namelist()
                 self.assertIn("runtime/python/python.exe", names)
                 self.assertFalse(any("toolchain" in n.lower().split("/") for n in names))
+
+
+class TestP1AndP2Regressions(unittest.TestCase):
+    def test_p1_1_stale_state_completed_does_not_skip_missing_component(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            ti.save_install_state(dd, {"completed_components": ["mingit"]})
+            plan = ti.plan_toolchain_install(dd, report=ToolchainReport(), gpu_archs=["gfx1201"])
+            mingit_plan = next(c for c in plan.components if c.id == "mingit")
+            self.assertFalse(mingit_plan.already_installed)
+            self.assertIn("mingit", [c.id for c in plan.pending_components])
+
+            with (
+                mock.patch.object(ti, "detect_toolchain", return_value=ToolchainReport()),
+                mock.patch.object(
+                    ti,
+                    "resolve_mingit_release",
+                    side_effect=ti.ToolchainInstallError("mingit-install-attempted"),
+                ),
+            ):
+                res = ti.install_toolchain(plan)
+
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.failed_component, "mingit")
+            self.assertNotIn("mingit", res.skipped_components)
+            self.assertIn("mingit-install-attempted", res.error)
+
+    def test_p1_1_failed_post_install_verification_does_not_mark_completed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            src_zip = dd / "incomplete_mingit.zip"
+            good_sha = _make_zip(src_zip, {"README.txt": b"no git exe here"})
+            release_json = json.dumps({
+                "body": f"MinGit-2.47.1-64-bit.zip | {good_sha}\n",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": src_zip.stat().st_size,
+                    }
+                ],
+            })
+
+            def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(src_zip.read_bytes())
+                return Path(dest)
+
+            plan = ti.plan_toolchain_install(dd, report=ToolchainReport(), gpu_archs=["gfx1201"])
+            with (
+                mock.patch.object(ti, "detect_toolchain", return_value=ToolchainReport()),
+                mock.patch.object(ti, "_http_get_text", return_value=release_json),
+                mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
+            ):
+                res = ti.install_toolchain(plan)
+
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.failed_component, "mingit")
+            self.assertNotIn("mingit", ti.load_install_state(dd)["completed_components"])
+
+    def test_p1_2_safe_extract_zip_rejects_symlink_member(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            zpath = dd / "symlink_attack.zip"
+            dest = dd / "dest"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                sym = zipfile.ZipInfo("outside-link")
+                sym.create_system = 3  # Unix
+                sym.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(sym, b"../../outside")
+                zf.writestr("outside-link/payload.txt", b"pwned")
+
+            with self.assertRaises(ti.ToolchainInstallError):
+                ti._safe_extract_zip(zpath, dest)
+            self.assertFalse((dest / "outside-link").exists())
+
+    def test_p1_2_safe_extract_zip_rejects_drive_path_and_reparse_point(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            z_reparse = dd / "reparse.zip"
+            with zipfile.ZipFile(z_reparse, "w") as zf:
+                info = zipfile.ZipInfo("junction")
+                info.external_attr = 0x0400  # FILE_ATTRIBUTE_REPARSE_POINT
+                zf.writestr(info, b"target")
+            with self.assertRaises(ti.ToolchainInstallError):
+                ti._safe_extract_zip(z_reparse, dd / "out1")
+
+            z_drive = dd / "drive.zip"
+            with zipfile.ZipFile(z_drive, "w") as zf:
+                zf.writestr("C:/evil.txt", b"bad")
+            with self.assertRaises(ti.ToolchainInstallError):
+                ti._safe_extract_zip(z_drive, dd / "out2")
+
+    def test_p1_3_pep440_version_ordering_and_normalization(self) -> None:
+        html = """<!DOCTYPE html><html><body>
+          <a href="rocm-10.0.0.tar.gz">rocm-10.0.0.tar.gz</a>
+          <a href="rocm-10.0.0rc1.tar.gz">rocm-10.0.0rc1.tar.gz</a>
+          <a href="rocm-10.0.0-rc1.tar.gz">rocm-10.0.0-rc1.tar.gz</a>
+          <a href="rocm-10.0.0rc1.dev1.tar.gz">rocm-10.0.0rc1.dev1.tar.gz</a>
+          <a href="rocm-10.0.0.dev1.tar.gz">rocm-10.0.0.dev1.tar.gz</a>
+          <a href="rocm-10.0.0.post1.tar.gz">rocm-10.0.0.post1.tar.gz</a>
+          <a href="rocm-10.0.0.post1.dev1.tar.gz">rocm-10.0.0.post1.dev1.tar.gz</a>
+          <a href="rocm-10.0.0alpha1.tar.gz">rocm-10.0.0alpha1.tar.gz</a>
+          <a href="rocm-10.0.0b1.tar.gz">rocm-10.0.0b1.tar.gz</a>
+          <a href="rocm-1!9.0.0.tar.gz">rocm-1!9.0.0.tar.gz</a>
+        </body></html>"""
+        all_vers = ti.parse_pep503_versions(html, include_prerelease=True)
+        self.assertEqual(
+            all_vers,
+            [
+                "1!9.0.0",
+                "10.0.0.post1",
+                "10.0.0.post1.dev1",
+                "10.0.0",
+                "10.0.0rc1",
+                "10.0.0rc1.dev1",
+                "10.0.0b1",
+                "10.0.0a1",
+                "10.0.0.dev1",
+            ],
+        )
+        stable_vers = ti.parse_pep503_versions(html, include_prerelease=False)
+        self.assertEqual(stable_vers, ["1!9.0.0", "10.0.0.post1", "10.0.0"])
+
+    def test_p2_1_resumable_download_resets_part_when_meta_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "get-pip.py"
+            part = dest.with_name(dest.name + ".part")
+            part.write_bytes(b"TAMPER")
+            seen_headers: list[dict[str, str]] = []
+
+            class _FakeOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    hdrs = dict(req.header_items())
+                    seen_headers.append(hdrs)
+                    if "Range" in hdrs:
+                        return _FakeHTTPResponse(
+                            b"WORLD!",
+                            status=206,
+                            headers={"Content-Range": "bytes 6-11/12", "Content-Length": "6"},
+                        )
+                    return _FakeHTTPResponse(
+                        b"HELLO_WORLD!",
+                        status=200,
+                        headers={"Content-Length": "12", "ETag": '"v1"', "Accept-Ranges": "bytes"},
+                    )
+
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                ti.download_file_resumable(ti.DEFAULT_GET_PIP_URL, dest, expected_bytes=12)
+
+            self.assertNotIn("Range", seen_headers[0])
+            self.assertEqual(dest.read_bytes(), b"HELLO_WORLD!")
+
+    def test_p2_1_resumable_download_resets_part_when_etag_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "vs_BuildTools.exe"
+            part = dest.with_name(dest.name + ".part")
+            meta = dest.with_name(dest.name + ".part.meta.json")
+            part.write_bytes(b"OLDPFX")
+            meta.write_text(
+                json.dumps({
+                    "url": ti.VS_BUILDTOOLS_URL,
+                    "etag": '"v1"',
+                    "last_modified": "Mon, 01 Jan 2026 00:00:00 GMT",
+                    "total_bytes": 12,
+                }),
+                encoding="utf-8",
+            )
+            calls: list[dict[str, str]] = []
+
+            class _FakeOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    hdrs = dict(req.header_items())
+                    calls.append(hdrs)
+                    if "Range" in hdrs:
+                        return _FakeHTTPResponse(
+                            b"NEWEND",
+                            status=206,
+                            headers={
+                                "Content-Range": "bytes 6-11/12",
+                                "Content-Length": "6",
+                                "ETag": '"v2"',
+                                "Accept-Ranges": "bytes",
+                            },
+                        )
+                    return _FakeHTTPResponse(
+                        b"FRESH_BINARY",
+                        status=200,
+                        headers={"Content-Length": "12", "ETag": '"v2"', "Accept-Ranges": "bytes"},
+                    )
+
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                ti.download_file_resumable(ti.VS_BUILDTOOLS_URL, dest, expected_bytes=12)
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Range", calls[0])
+            self.assertNotIn("Range", calls[1])
+            self.assertEqual(dest.read_bytes(), b"FRESH_BINARY")
+            self.assertFalse(meta.exists())
+
+    def test_p2_1_python_embed_sha256_mismatch_fails_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            src_zip = dd / "py_embed.zip"
+            _make_zip(src_zip, {"python.exe": b"fake-py", "python311._pth": b"#import site\n"})
+            cfg = ti.InstallerConfig(python_embed_sha256="f" * 64)
+            report = ToolchainReport(
+                git="C:/fake/git.exe",
+                vcvars64="C:/fake/vcvars64.bat",
+                mt_exe="C:/fake/mt.exe",
+                rc_exe="C:/fake/rc.exe",
+            )
+            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
+
+            class _FakeOpener:
+                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    data = src_zip.read_bytes()
+                    return _FakeHTTPResponse(
+                        data, status=200, headers={"Content-Length": str(len(data))}
+                    )
+
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                res = ti.install_toolchain(plan, config=cfg)
+
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.failed_component, "toolchain_python")
+            self.assertIn("SHA-256", res.error)
+            self.assertFalse(ti.toolchain_python_exe(dd).exists())
+
+    def test_p2_1_vs_buildtools_rejects_unsigned_and_non_microsoft_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            report = ToolchainReport(
+                rocm_python="C:/fake/python.exe",
+                rocm_sdk_core="C:/fake/core",
+                rocm_sdk_devel="C:/fake/devel",
+                clang="C:/fake/clang.exe",
+                clangxx="C:/fake/clang++.exe",
+                cmake="C:/fake/cmake.exe",
+                ninja="C:/fake/ninja.exe",
+                git="C:/fake/git.exe",
+            )
+            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
+
+            def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"fake-vs-exe")
+                return Path(dest)
+
+            for ps_payload in (
+                {"Status": "NotSigned", "StatusMessage": "Not signed", "Subject": ""},
+                {
+                    "Status": "Valid",
+                    "StatusMessage": "Valid",
+                    "Subject": "CN=Evil Corp, O=Evil Corp, C=US",
+                },
+            ):
+                fake_proc = subprocess.CompletedProcess(
+                    args=["powershell"],
+                    returncode=0,
+                    stdout=json.dumps(ps_payload),
+                    stderr="",
+                )
+                with (
+                    mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
+                    mock.patch.object(ti.subprocess, "run", return_value=fake_proc) as mock_run,
+                    mock.patch.object(ti, "_shell_execute_runas") as mock_runas,
+                ):
+                    res = ti.install_toolchain(plan)
+
+                self.assertEqual(res.status, "failed")
+                self.assertEqual(res.failed_component, "vs_buildtools")
+                mock_runas.assert_not_called()
+                mock_run.assert_called_once()
+                cmd_arg = mock_run.call_args[0][0]
+                self.assertIsInstance(cmd_arg, list)
+                self.assertFalse(mock_run.call_args[1].get("shell", False))
+
+    def test_p2_1_resumable_download_resets_when_accept_ranges_none_or_cr_mismatch(self) -> None:
+        for bad_headers in (
+            {
+                "Content-Range": "bytes 6-11/12",
+                "Content-Length": "6",
+                "ETag": '"v1"',
+                "Accept-Ranges": "none",
+            },
+            {
+                "Content-Range": "bytes 6-11/99",
+                "Content-Length": "6",
+                "ETag": '"v1"',
+                "Accept-Ranges": "bytes",
+            },
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "get-pip.py"
+                part = dest.with_name(dest.name + ".part")
+                meta = dest.with_name(dest.name + ".part.meta.json")
+                part.write_bytes(b"OLDPFX")
+                meta.write_text(
+                    json.dumps({
+                        "url": ti.DEFAULT_GET_PIP_URL,
+                        "etag": '"v1"',
+                        "last_modified": "",
+                        "total_bytes": 12,
+                    }),
+                    encoding="utf-8",
+                )
+                calls: list[dict[str, str]] = []
+
+                class _FakeOpener:
+                    def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                        hdrs = dict(req.header_items())
+                        calls.append(hdrs)
+                        if "Range" in hdrs:
+                            return _FakeHTTPResponse(b"BADEND", status=206, headers=bad_headers)
+                        return _FakeHTTPResponse(
+                            b"CLEAN_SCRIPT",
+                            status=200,
+                            headers={"Content-Length": "12", "ETag": '"v1"'},
+                        )
+
+                with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                    ti.download_file_resumable(ti.DEFAULT_GET_PIP_URL, dest, expected_bytes=12)
+
+                self.assertEqual(len(calls), 2)
+                self.assertIn("Range", calls[0])
+                self.assertNotIn("Range", calls[1])
+                self.assertEqual(dest.read_bytes(), b"CLEAN_SCRIPT")
+
+    def test_p2_1_vs_buildtools_accepts_valid_microsoft_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            report = ToolchainReport(
+                rocm_python="C:/fake/python.exe",
+                rocm_sdk_core="C:/fake/core",
+                rocm_sdk_devel="C:/fake/devel",
+                clang="C:/fake/clang.exe",
+                clangxx="C:/fake/clang++.exe",
+                cmake="C:/fake/cmake.exe",
+                ninja="C:/fake/ninja.exe",
+                git="C:/fake/git.exe",
+            )
+            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
+
+            def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"fake-vs-exe")
+                return Path(dest)
+
+            valid_proc = subprocess.CompletedProcess(
+                args=["powershell"],
+                returncode=0,
+                stdout=json.dumps({
+                    "Status": "Valid",
+                    "StatusMessage": "Signature verified.",
+                    "Subject": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                }),
+                stderr="",
+            )
+            vs_ready = ToolchainReport(
+                vcvars64="C:/vs/vcvars64.bat",
+                mt_exe="C:/sdk/mt.exe",
+                rc_exe="C:/sdk/rc.exe",
+            )
+            with (
+                mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
+                mock.patch.object(ti.subprocess, "run", return_value=valid_proc) as mock_run,
+                mock.patch.object(ti, "_shell_execute_runas", return_value=0) as mock_runas,
+                mock.patch.object(ti, "detect_toolchain", return_value=vs_ready),
+            ):
+                res = ti.install_toolchain(plan)
+
+            self.assertEqual(res.status, "succeeded")
+            mock_run.assert_called_once()
+            mock_runas.assert_called_once()
 
 
 if __name__ == "__main__":

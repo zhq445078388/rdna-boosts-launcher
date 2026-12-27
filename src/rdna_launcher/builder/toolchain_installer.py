@@ -18,10 +18,13 @@ from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+import itertools
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -29,6 +32,7 @@ from typing import Any, Callable, Literal, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 from ..core.procman import _CREATE_NO_WINDOW, _tree_kill_pid
@@ -76,6 +80,10 @@ DEFAULT_PYTHON_EMBED_URL = (
     f"https://www.python.org/ftp/python/{DEFAULT_PYTHON_VERSION}/"
     f"python-{DEFAULT_PYTHON_VERSION}-embed-amd64.zip"
 )
+# SHA-256 for python-3.11.9-embed-amd64.zip. python.org publishes only MD5
+# (6d9aa08531d48fcc261ba667e2df17c4) for this file; the SHA-256 below was computed
+# from an official download whose MD5 matched that published value.
+DEFAULT_PYTHON_EMBED_SHA256 = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b"
 DEFAULT_GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 
 ROCM_STABLE_INDEX_URL = "https://stable.repo.amd.com/rocm/whl-next/"
@@ -147,14 +155,36 @@ _PROGRESS_INTERVAL_S = 0.15
 _USER_AGENT = "rdna-boosts-launcher/0.1"
 _GFX_ARCH_RE = re.compile(r"^gfx[0-9a-f]+$")
 _SHA256_HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
-_STABLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+$")
-_PEP440_SPLIT_RE = re.compile(
-    r"^(?P<release>\d+(?:\.\d+)*)"
-    r"(?:(?P<pre_type>a|alpha|b|beta|rc|c|pre)(?P<pre_num>\d*))?"
-    r"(?:\.post(?P<post_num>\d+))?"
-    r"(?:\.dev(?P<dev_num>\d+))?"
-    r"(?:\+(?P<local>[A-Za-z0-9._-]+))?$",
-    re.IGNORECASE,
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_PEP440_VERSION_RE = re.compile(
+    r"""^\s*v?
+    (?:(?P<epoch>[0-9]+)!)?
+    (?P<release>[0-9]+(?:\.[0-9]+)*)
+    (?P<pre>
+        [-_\.]?
+        (?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)
+        [-_\.]?
+        (?P<pre_n>[0-9]+)?
+    )?
+    (?P<post>
+        (?:-(?P<post_n1>[0-9]+))
+        |
+        (?:
+            [-_\.]?
+            (?P<post_l>post|rev|r)
+            [-_\.]?
+            (?P<post_n2>[0-9]+)?
+        )
+    )?
+    (?P<dev>
+        [-_\.]?
+        (?P<dev_l>dev)
+        [-_\.]?
+        (?P<dev_n>[0-9]+)?
+    )?
+    (?:\+(?P<local>[a-z0-9]+(?:[-_\.][a-z0-9]+)*))?
+    \s*$""",
+    re.VERBOSE | re.IGNORECASE,
 )
 
 
@@ -303,6 +333,7 @@ class InstallerConfig:
     """Overridable endpoints and package parameters for ``install_toolchain``."""
 
     python_embed_url: str = DEFAULT_PYTHON_EMBED_URL
+    python_embed_sha256: str = DEFAULT_PYTHON_EMBED_SHA256
     get_pip_url: str = DEFAULT_GET_PIP_URL
     mingit_releases_api_url: str = MINGIT_RELEASES_API_URL
     rocm_index_url: str = ROCM_STABLE_INDEX_URL
@@ -413,6 +444,48 @@ def _mark_component_completed(
     return state
 
 
+def _unmark_component_completed(
+    data_dir: Path | str,
+    component_id: ComponentId,
+) -> dict[str, Any]:
+    state = load_install_state(data_dir)
+    completed = [c for c in (state.get("completed_components") or []) if c != component_id]
+    state["completed_components"] = completed
+    save_install_state(data_dir, state)
+    return state
+
+
+def is_component_usable(
+    component_id: ComponentId,
+    data_dir: Path | str,
+    report: ToolchainReport | None = None,
+) -> bool:
+    """Verify via live filesystem/toolchain detection that ``component_id`` is usable."""
+    dd = Path(data_dir)
+    if component_id == "mingit":
+        if toolchain_git_exe(dd).is_file():
+            return True
+        tc = report if report is not None else detect_toolchain(data_dir=dd)
+        return bool(tc.git)
+    if component_id == "toolchain_python":
+        return toolchain_python_exe(dd).is_file()
+    if component_id == "cmake_ninja":
+        scripts_dir = toolchain_python_dir(dd) / "Scripts"
+        cmake_name = "cmake.exe" if os.name == "nt" else "cmake"
+        ninja_name = "ninja.exe" if os.name == "nt" else "ninja"
+        if (scripts_dir / cmake_name).is_file() and (scripts_dir / ninja_name).is_file():
+            return True
+        tc = report if report is not None else detect_toolchain(data_dir=dd)
+        return bool(tc.cmake and tc.ninja)
+    if component_id == "rocm_sdk":
+        tc = report if report is not None else detect_toolchain(data_dir=dd)
+        return bool(tc.rocm_sdk_core and tc.rocm_sdk_devel and tc.clang and tc.clangxx)
+    if component_id == "vs_buildtools":
+        tc = report if report is not None else detect_toolchain(data_dir=dd)
+        return bool(tc.vcvars64 and tc.mt_exe and tc.rc_exe)
+    return False
+
+
 def _normalize_gpu_archs(gpu_archs: Sequence[str] | None) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -444,22 +517,17 @@ def plan_toolchain_install(
     archs = _normalize_gpu_archs(gpu_archs)
     ver = str(rocm_version or DEFAULT_ROCM_VERSION).strip() or DEFAULT_ROCM_VERSION
 
-    has_git = bool(tc_report.git)
-    has_cmake_ninja = bool(tc_report.cmake and tc_report.ninja)
-    has_rocm = bool(
-        tc_report.rocm_sdk_core
-        and tc_report.rocm_sdk_devel
-        and tc_report.clang
-        and tc_report.clangxx
-    )
-    has_vs = bool(tc_report.vcvars64 and tc_report.mt_exe and tc_report.rc_exe)
-    has_tc_python_file = toolchain_python_exe(dd).is_file()
+    has_git = is_component_usable("mingit", dd, tc_report)
+    has_cmake_ninja = is_component_usable("cmake_ninja", dd, tc_report)
+    has_rocm = is_component_usable("rocm_sdk", dd, tc_report)
+    has_vs = is_component_usable("vs_buildtools", dd, tc_report)
+    has_tc_python_file = is_component_usable("toolchain_python", dd, tc_report)
     # If both cmake+ninja and ROCm SDK are already present via another environment,
     # we do not need to provision toolchain Python.
     need_tc_python = not (has_cmake_ninja and has_rocm)
     has_tc_python = (not need_tc_python) or has_tc_python_file
 
-    detected_map: dict[ComponentId, bool] = {
+    usable_map: dict[ComponentId, bool] = {
         "mingit": has_git,
         "toolchain_python": has_tc_python,
         "cmake_ninja": has_cmake_ninja,
@@ -475,13 +543,11 @@ def plan_toolchain_install(
 
     for comp_id in INSTALL_ORDER:
         est = _COMPONENT_ESTIMATES[comp_id]
-        if detected_map[comp_id]:
+        if usable_map[comp_id]:
             already = True
-            reason = "detected"
-        elif comp_id in completed_set:
-            already = True
-            reason = "state_completed"
+            reason = "state_completed" if (comp_id in completed_set and comp_id in ("mingit", "toolchain_python") and not getattr(tc_report, "git" if comp_id == "mingit" else "rocm_python", None)) else "detected"
         else:
+            # Never trust state.json completed_components when live usability check fails.
             already = False
             reason = ""
 
@@ -536,37 +602,120 @@ def _check_cancel(cancel_event: threading.Event | None) -> None:
         raise InstallCancelledError("Toolchain installation cancelled")
 
 
+def _part_meta_path(part: Path) -> Path:
+    return part.with_name(part.name + ".meta.json")
+
+
+def _load_part_meta(meta_path: Path) -> dict[str, Any] | None:
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _save_part_meta(
+    meta_path: Path,
+    *,
+    url: str,
+    etag: str,
+    last_modified: str,
+    total_bytes: int,
+) -> None:
+    payload = {
+        "url": url,
+        "etag": etag,
+        "last_modified": last_modified,
+        "total_bytes": int(total_bytes),
+    }
+    tmp = meta_path.with_name(meta_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, meta_path)
+
+
+def _cleanup_part(part: Path, meta_path: Path) -> None:
+    part.unlink(missing_ok=True)
+    meta_path.unlink(missing_ok=True)
+
+
+def _header_get_ci(headers: Any, name: str) -> str:
+    if headers is None:
+        return ""
+    val = headers.get(name)
+    if val is not None:
+        return str(val).strip()
+    low = name.lower()
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == low and v is not None:
+                return str(v).strip()
+    return ""
+
+
 def download_file_resumable(
     url: str,
     dest_path: Path | str,
     *,
     proxy_url: str = "",
     expected_bytes: int = 0,
+    expected_sha256: str = "",
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 60.0,
     headers: dict[str, str] | None = None,
     _retried_416: bool = False,
 ) -> Path:
-    """Download ``url`` to ``dest_path`` with HTTP Range resume via a ``.part`` file."""
+    """Download ``url`` to ``dest_path`` with verified HTTP Range resume via ``.part`` + metadata."""
     _check_cancel(cancel_event)
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
+    meta_path = _part_meta_path(part)
+    want_sha = str(expected_sha256 or "").strip().lower()
 
-    # If the final file already exists and satisfies expected_bytes, reuse it.
+    # If the final file already exists and satisfies expected_bytes (and SHA-256 if configured), reuse it.
     if dest.is_file():
         actual_size = dest.stat().st_size
-        if actual_size > 0 and (expected_bytes <= 0 or actual_size == expected_bytes):
-            if progress_cb:
-                progress_cb(actual_size, actual_size)
-            return dest
+        size_ok = actual_size > 0 and (expected_bytes <= 0 or actual_size == expected_bytes)
+        if size_ok:
+            if want_sha:
+                if sha256_file(dest).lower() == want_sha:
+                    if progress_cb:
+                        progress_cb(actual_size, actual_size)
+                    return dest
+                dest.unlink(missing_ok=True)
+                _cleanup_part(part, meta_path)
+            else:
+                if progress_cb:
+                    progress_cb(actual_size, actual_size)
+                return dest
 
     existing = part.stat().st_size if part.is_file() else 0
+    meta: dict[str, Any] | None = None
+    if existing > 0 and not _retried_416:
+        meta = _load_part_meta(meta_path)
+        meta_url = str(meta.get("url") or "") if meta else ""
+        meta_total = int(meta.get("total_bytes") or 0) if meta else 0
+        if (
+            meta is None
+            or meta_url != url
+            or (expected_bytes > 0 and meta_total > 0 and meta_total != expected_bytes)
+            or (meta_total > 0 and existing > meta_total)
+        ):
+            _cleanup_part(part, meta_path)
+            existing = 0
+            meta = None
+    elif _retried_416:
+        _cleanup_part(part, meta_path)
+        existing = 0
+        meta = None
+
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
         req_headers.update(headers)
-    if existing > 0 and not _retried_416:
+    if existing > 0 and not _retried_416 and meta is not None:
         req_headers["Range"] = f"bytes={existing}-"
 
     opener = _build_opener(proxy_url)
@@ -574,22 +723,45 @@ def download_file_resumable(
     try:
         resp = opener.open(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        cr_header = exc.headers.get("Content-Range") if exc.headers else None
+        cr_header = _header_get_ci(exc.headers, "Content-Range")
+        resp_etag = _header_get_ci(exc.headers, "ETag")
+        resp_lm = _header_get_ci(exc.headers, "Last-Modified")
         code = exc.code
         exc.close()
         if code == 416 and existing > 0 and not _retried_416:
             _, _, cr_total = _parse_content_range(cr_header)
-            if cr_total > 0 and existing == cr_total and (expected_bytes <= 0 or existing == expected_bytes):
+            meta_etag = str(meta.get("etag") or "").strip() if meta else ""
+            meta_lm = str(meta.get("last_modified") or "").strip() if meta else ""
+            meta_total = int(meta.get("total_bytes") or 0) if meta else 0
+            etag_ok = not (meta_etag and resp_etag and resp_etag != meta_etag)
+            lm_ok = not (meta_lm and resp_lm and resp_lm != meta_lm)
+            total_ok = (
+                meta is not None
+                and cr_total > 0
+                and existing == cr_total
+                and (meta_total <= 0 or meta_total == cr_total)
+                and (expected_bytes <= 0 or existing == expected_bytes)
+            )
+            if total_ok and etag_ok and lm_ok:
+                if want_sha:
+                    actual_sha = sha256_file(part).lower()
+                    if actual_sha != want_sha:
+                        _cleanup_part(part, meta_path)
+                        raise ChecksumMismatchError(
+                            f"SHA-256 mismatch for {dest.name}: expected {want_sha}, got {actual_sha}"
+                        )
                 os.replace(part, dest)
+                meta_path.unlink(missing_ok=True)
                 if progress_cb:
                     progress_cb(existing, existing)
                 return dest
-            part.unlink(missing_ok=True)
+            _cleanup_part(part, meta_path)
             return download_file_resumable(
                 url,
                 dest,
                 proxy_url=proxy_url,
                 expected_bytes=expected_bytes,
+                expected_sha256=expected_sha256,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 timeout=timeout,
@@ -604,50 +776,103 @@ def download_file_resumable(
             _redact_credentials(f"Network error downloading {dest.name}: {exc}")
         ) from exc
 
+    need_restart = False
     with resp:
         status_code = getattr(resp, "status", 200)
         known_total = max(0, int(expected_bytes or 0))
-        if status_code == 206 and existing > 0 and not _retried_416:
-            cr_start, _cr_end, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
-            if cr_start == existing:
-                mode = "ab"
-                offset = existing
-                if cr_total > 0:
+        resp_etag = _header_get_ci(resp.headers, "ETag")
+        resp_lm = _header_get_ci(resp.headers, "Last-Modified")
+        accept_ranges = _header_get_ci(resp.headers, "Accept-Ranges").lower()
+
+        if existing > 0 and not _retried_416:
+            if status_code == 206:
+                cr_start, _cr_end, cr_total = _parse_content_range(
+                    _header_get_ci(resp.headers, "Content-Range")
+                )
+                meta_etag = str(meta.get("etag") or "").strip() if meta else ""
+                meta_lm = str(meta.get("last_modified") or "").strip() if meta else ""
+                meta_total = int(meta.get("total_bytes") or 0) if meta else 0
+
+                range_supported = accept_ranges != "none"
+                cr_consistent = (
+                    cr_start == existing
+                    and cr_total > 0
+                    and (expected_bytes <= 0 or cr_total == expected_bytes)
+                    and (meta_total <= 0 or cr_total == meta_total)
+                )
+                etag_consistent = not (meta_etag and resp_etag and resp_etag != meta_etag)
+                lm_consistent = not (meta_lm and resp_lm and resp_lm != meta_lm)
+
+                if meta is not None and range_supported and cr_consistent and etag_consistent and lm_consistent:
+                    mode = "ab"
+                    offset = existing
                     known_total = cr_total
-            elif cr_start == 0:
+                else:
+                    need_restart = True
+            else:
+                # Server ignored Range and returned a full response (e.g. HTTP 200);
+                # discard any partial file and write cleanly from byte 0.
+                _cleanup_part(part, meta_path)
                 mode = "wb"
                 offset = 0
-                if cr_total > 0:
-                    known_total = cr_total
-            else:
-                raise ToolchainInstallError(
-                    f"Invalid HTTP 206 Content-Range {resp.headers.get('Content-Range')!r} for {dest.name}"
+                cl = _header_get_ci(resp.headers, "Content-Length")
+                if cl and cl.isdigit():
+                    known_total = int(cl)
+                _save_part_meta(
+                    meta_path,
+                    url=url,
+                    etag=resp_etag,
+                    last_modified=resp_lm,
+                    total_bytes=known_total,
                 )
         else:
             mode = "wb"
             offset = 0
-            cl = resp.headers.get("Content-Length")
-            if cl and cl.strip().isdigit():
-                known_total = int(cl.strip())
+            cl = _header_get_ci(resp.headers, "Content-Length")
+            if cl and cl.isdigit():
+                known_total = int(cl)
+            _save_part_meta(
+                meta_path,
+                url=url,
+                etag=resp_etag,
+                last_modified=resp_lm,
+                total_bytes=known_total,
+            )
 
-        if progress_cb:
-            progress_cb(offset, known_total)
+        if not need_restart:
+            if progress_cb:
+                progress_cb(offset, known_total)
 
-        last_notify = time.monotonic()
-        read_fn = getattr(resp, "read1", resp.read)
-        with part.open(mode) as fh:
-            while True:
-                _check_cancel(cancel_event)
-                chunk = read_fn(_CHUNK_SIZE)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                offset += len(chunk)
-                now = time.monotonic()
-                if progress_cb and (now - last_notify >= _PROGRESS_INTERVAL_S):
-                    progress_cb(offset, max(known_total, offset))
-                    last_notify = now
-            fh.flush()
+            last_notify = time.monotonic()
+            read_fn = getattr(resp, "read1", resp.read)
+            with part.open(mode) as fh:
+                while True:
+                    _check_cancel(cancel_event)
+                    chunk = read_fn(_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    offset += len(chunk)
+                    now = time.monotonic()
+                    if progress_cb and (now - last_notify >= _PROGRESS_INTERVAL_S):
+                        progress_cb(offset, max(known_total, offset))
+                        last_notify = now
+                fh.flush()
+
+    if need_restart:
+        _cleanup_part(part, meta_path)
+        return download_file_resumable(
+            url,
+            dest,
+            proxy_url=proxy_url,
+            expected_bytes=expected_bytes,
+            expected_sha256=expected_sha256,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            timeout=timeout,
+            headers=headers,
+            _retried_416=True,
+        )
 
     _check_cancel(cancel_event)
     target_total = expected_bytes if expected_bytes > 0 else known_total
@@ -655,7 +880,15 @@ def download_file_resumable(
         raise ToolchainInstallError(
             f"Incomplete download for {dest.name}: got {offset} / {target_total} bytes"
         )
+    if want_sha:
+        actual_sha = sha256_file(part).lower()
+        if actual_sha != want_sha:
+            _cleanup_part(part, meta_path)
+            raise ChecksumMismatchError(
+                f"SHA-256 mismatch for {dest.name}: expected {want_sha}, got {actual_sha}"
+            )
     os.replace(part, dest)
+    meta_path.unlink(missing_ok=True)
     if progress_cb:
         progress_cb(offset, max(known_total, offset))
     return dest
@@ -688,34 +921,163 @@ def _http_get_text(
         ) from exc
 
 
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _validate_zip_member(info: zipfile.ZipInfo) -> tuple[str, ...]:
+    raw = info.filename
+    if not raw or "\x00" in raw:
+        raise ToolchainInstallError(f"Unsafe zip member name: {raw!r}")
+
+    unix_mode = (info.external_attr >> 16) & 0xFFFF
+    if unix_mode:
+        if stat.S_ISLNK(unix_mode):
+            raise ToolchainInstallError(f"Unsafe zip member (symlink): {raw!r}")
+        if (
+            stat.S_ISFIFO(unix_mode)
+            or stat.S_ISCHR(unix_mode)
+            or stat.S_ISBLK(unix_mode)
+            or stat.S_ISSOCK(unix_mode)
+        ):
+            raise ToolchainInstallError(f"Unsafe zip member (special file): {raw!r}")
+
+    dos_attrs = info.external_attr & 0xFFFF
+    if dos_attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ToolchainInstallError(f"Unsafe zip member (reparse point): {raw!r}")
+
+    if raw.startswith(("/", "\\")) or raw.startswith(("//", "\\\\")):
+        raise ToolchainInstallError(f"Unsafe zip member (absolute/UNC path): {raw!r}")
+    if PureWindowsPath(raw).drive or re.match(r"^[A-Za-z]:", raw):
+        raise ToolchainInstallError(f"Unsafe zip member (drive path): {raw!r}")
+
+    norm = raw.replace("\\", "/")
+    parts: list[str] = []
+    for seg in norm.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise ToolchainInstallError(f"Unsafe zip member (parent traversal): {raw!r}")
+        parts.append(seg)
+    return tuple(parts)
+
+
+def _ensure_safe_dir(root: Path, rel_parts: tuple[str, ...]) -> Path:
+    cur = root
+    for seg in rel_parts:
+        cur = cur / seg
+        if _is_symlink_or_reparse_point(cur):
+            raise ToolchainInstallError(
+                f"Unsafe extraction path (symlink or reparse point): {cur}"
+            )
+        if not cur.exists():
+            cur.mkdir()
+        elif not cur.is_dir():
+            raise ToolchainInstallError(f"Expected directory during zip extraction: {cur}")
+        if _is_symlink_or_reparse_point(cur):
+            raise ToolchainInstallError(
+                f"Unsafe extraction path (symlink or reparse point): {cur}"
+            )
+    return cur
+
+
+def _atomic_replace_dir(staging: Path, dest: Path) -> None:
+    backup: Path | None = None
+    if dest.exists() or _is_symlink_or_reparse_point(dest):
+        if _is_symlink_or_reparse_point(dest):
+            raise ToolchainInstallError(f"Refusing to extract into symlink/reparse point: {dest}")
+        backup = dest.parent / f".{dest.name}.backup-{uuid.uuid4().hex[:8]}"
+        os.rename(dest, backup)
+    try:
+        os.rename(staging, dest)
+    except Exception:
+        if backup is not None and backup.exists() and not dest.exists():
+            try:
+                os.rename(backup, dest)
+            except OSError:
+                pass
+        raise
+    else:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+
+
 def _safe_extract_zip(
     zip_path: Path,
     dest_dir: Path,
     *,
     cancel_event: threading.Event | None = None,
+    staging_validator: Callable[[Path], None] | None = None,
 ) -> None:
-    dest_res = dest_dir.resolve()
-    dest_res.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            _check_cancel(cancel_event)
-            target = (dest_res / info.filename).resolve()
-            try:
-                target.relative_to(dest_res)
-            except ValueError as exc:
-                raise ToolchainInstallError(
-                    f"Unsafe zip member path outside destination: {info.filename!r}"
-                ) from exc
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src_fh, target.open("wb") as dst_fh:
-                    while True:
-                        buf = src_fh.read(_CHUNK_SIZE)
-                        if not buf:
-                            break
-                        dst_fh.write(buf)
+    dest_path = Path(dest_dir)
+    if _is_symlink_or_reparse_point(dest_path):
+        raise ToolchainInstallError(f"Refusing to extract into symlink/reparse point: {dest_path}")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_res = dest_path.resolve()
+
+    staging = dest_res.parent / f".{dest_res.name}.staging-{uuid.uuid4().hex[:8]}"
+    staging.mkdir(parents=False, exist_ok=False)
+    staging_res = staging.resolve()
+
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            validated: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+            for info in infos:
+                _check_cancel(cancel_event)
+                parts = _validate_zip_member(info)
+                validated.append((info, parts))
+
+            for info, parts in validated:
+                _check_cancel(cancel_event)
+                if not parts:
+                    continue
+                target = (staging_res / Path(*parts)).resolve()
+                try:
+                    target.relative_to(staging_res)
+                except ValueError as exc:
+                    raise ToolchainInstallError(
+                        f"Unsafe zip member path outside destination: {info.filename!r}"
+                    ) from exc
+
+                if info.is_dir():
+                    _ensure_safe_dir(staging_res, parts)
+                else:
+                    parent = _ensure_safe_dir(staging_res, parts[:-1])
+                    file_target = parent / parts[-1]
+                    if _is_symlink_or_reparse_point(file_target):
+                        raise ToolchainInstallError(
+                            f"Unsafe zip member target (symlink/reparse point): {info.filename!r}"
+                        )
+                    fd = os.open(str(file_target), open_flags, 0o600)
+                    with zf.open(info, "r") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                        while True:
+                            buf = src_fh.read(_CHUNK_SIZE)
+                            if not buf:
+                                break
+                            dst_fh.write(buf)
+
+        if staging_validator is not None:
+            staging_validator(staging_res)
+
+        _atomic_replace_dir(staging_res, dest_res)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def _enable_embed_python_site(py_dir: Path) -> Path | None:
@@ -963,35 +1325,138 @@ class _Pep503LinkParser(HTMLParser):
             self._cur_text = []
 
 
-def _version_sort_key(ver: str) -> tuple[tuple[int, ...], int, int, int, str]:
-    m = _PEP440_SPLIT_RE.match(ver.strip())
-    if not m:
-        return ((0,), -2, 0, 0, ver)
-    release = tuple(int(p) for p in m.group("release").split("."))
-    pre_type = (m.group("pre_type") or "").lower()
-    pre_num = int(m.group("pre_num") or 0) if m.group("pre_num") else 0
-    post_num = int(m.group("post_num") or 0) if m.group("post_num") else 0
-    dev_num = int(m.group("dev_num") or 0) if m.group("dev_num") else 0
+class _NegInfType:
+    def __repr__(self) -> str:
+        return "-Infinity"
 
-    if m.group("dev_num") is not None and not pre_type:
-        rank = -1
-        sub = dev_num
-    elif pre_type in ("a", "alpha"):
-        rank = 0
-        sub = pre_num
-    elif pre_type in ("b", "beta"):
-        rank = 1
-        sub = pre_num
-    elif pre_type in ("rc", "c", "pre"):
-        rank = 2
-        sub = pre_num
-    elif m.group("post_num") is not None:
-        rank = 4
-        sub = post_num
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _NegInfType)
+
+    def __lt__(self, other: object) -> bool:
+        return not isinstance(other, _NegInfType)
+
+    def __le__(self, other: object) -> bool:
+        return True
+
+    def __gt__(self, other: object) -> bool:
+        return False
+
+    def __ge__(self, other: object) -> bool:
+        return isinstance(other, _NegInfType)
+
+    def __hash__(self) -> int:
+        return hash(_NegInfType)
+
+
+class _PosInfType:
+    def __repr__(self) -> str:
+        return "+Infinity"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _PosInfType)
+
+    def __lt__(self, other: object) -> bool:
+        return False
+
+    def __le__(self, other: object) -> bool:
+        return isinstance(other, _PosInfType)
+
+    def __gt__(self, other: object) -> bool:
+        return not isinstance(other, _PosInfType)
+
+    def __ge__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return hash(_PosInfType)
+
+
+_NEG_INF = _NegInfType()
+_POS_INF = _PosInfType()
+
+
+def _parse_pep440_version(ver: str) -> tuple[str, tuple[Any, ...], bool] | None:
+    """Parse a PEP 440 version string into ``(canonical_str, sort_key, is_prerelease)``."""
+    m = _PEP440_VERSION_RE.match(ver)
+    if not m:
+        return None
+
+    epoch = int(m.group("epoch")) if m.group("epoch") else 0
+    release = tuple(int(p) for p in m.group("release").split("."))
+
+    pre: tuple[str, int] | None = None
+    if m.group("pre_l"):
+        pre_l = m.group("pre_l").lower()
+        if pre_l in ("a", "alpha"):
+            pre_tag = "a"
+        elif pre_l in ("b", "beta"):
+            pre_tag = "b"
+        else:
+            pre_tag = "rc"
+        pre = (pre_tag, int(m.group("pre_n") or 0))
+
+    post: tuple[str, int] | None = None
+    if m.group("post_n1") is not None:
+        post = ("post", int(m.group("post_n1")))
+    elif m.group("post_l") is not None:
+        post = ("post", int(m.group("post_n2") or 0))
+
+    dev: tuple[str, int] | None = None
+    if m.group("dev_l") is not None:
+        dev = ("dev", int(m.group("dev_n") or 0))
+
+    local_raw = m.group("local")
+    local_parts: tuple[int | str, ...] | None = None
+    if local_raw is not None:
+        parts: list[int | str] = []
+        for seg in re.split(r"[-_.]", local_raw):
+            if seg.isdigit():
+                parts.append(int(seg))
+            else:
+                parts.append(seg.lower())
+        local_parts = tuple(parts)
+
+    # Canonical PEP 440 string
+    chunks: list[str] = []
+    if epoch != 0:
+        chunks.append(f"{epoch}!")
+    chunks.append(".".join(str(x) for x in release))
+    if pre is not None:
+        chunks.append(f"{pre[0]}{pre[1]}")
+    if post is not None:
+        chunks.append(f".post{post[1]}")
+    if dev is not None:
+        chunks.append(f".dev{dev[1]}")
+    if local_parts is not None:
+        chunks.append("+" + ".".join(str(x) for x in local_parts))
+    canonical = "".join(chunks)
+
+    # PEP 440 comparison key (equivalent to packaging.version._cmpkey)
+    norm_release = tuple(reversed(list(itertools.dropwhile(lambda x: x == 0, reversed(release)))))
+    if pre is None and post is None and dev is not None:
+        k_pre: Any = _NEG_INF
+    elif pre is None:
+        k_pre = _POS_INF
     else:
-        rank = 3
-        sub = 0
-    return (release, rank, sub, dev_num, ver)
+        k_pre = pre
+
+    k_post: Any = _NEG_INF if post is None else post
+    k_dev: Any = _POS_INF if dev is None else dev
+    if local_parts is None:
+        k_local: Any = _NEG_INF
+    else:
+        k_local = tuple((seg, "") if isinstance(seg, int) else (_NEG_INF, seg) for seg in local_parts)
+
+    sort_key = (epoch, norm_release, k_pre, k_post, k_dev, k_local)
+    is_prerelease = (pre is not None) or (dev is not None)
+    return canonical, sort_key, is_prerelease
+
+
+def _version_sort_key(ver: str) -> tuple[Any, ...]:
+    parsed = _parse_pep440_version(ver)
+    if parsed is None:
+        return (-1, (), _NEG_INF, _NEG_INF, _NEG_INF, _NEG_INF)
+    return parsed[1]
 
 
 def _extract_version_from_filename(filename: str, package_name: str = "rocm") -> str | None:
@@ -1000,9 +1465,9 @@ def _extract_version_from_filename(filename: str, package_name: str = "rocm") ->
     if not base:
         return None
     norm_pkg = re.escape(package_name.lower()).replace(r"\-", "[-_]")
-    # Match sdist: rocm-10.0.0.tar.gz / rocm-10.0.0.zip
+    # Match sdist: rocm-10.0.0.tar.gz / rocm-1!10.0.0.zip
     m_sdist = re.match(
-        rf"^{norm_pkg}-([0-9][A-Za-z0-9._+-]*)\.(?:tar\.gz|zip|tar\.bz2|tgz)$",
+        rf"^{norm_pkg}-([0-9][A-Za-z0-9._+!-]*)\.(?:tar\.gz|zip|tar\.bz2|tgz)$",
         base,
         re.IGNORECASE,
     )
@@ -1010,7 +1475,7 @@ def _extract_version_from_filename(filename: str, package_name: str = "rocm") ->
         return m_sdist.group(1)
     # Match wheel: rocm-10.0.0-py3-none-any.whl
     m_whl = re.match(
-        rf"^{norm_pkg}-([0-9][A-Za-z0-9._+]*?)-[^-]+-[^-]+-[^-]+\.whl$",
+        rf"^{norm_pkg}-([0-9][A-Za-z0-9._+!]*?)-[^-]+-[^-]+-[^-]+\.whl$",
         base,
         re.IGNORECASE,
     )
@@ -1025,24 +1490,28 @@ def parse_pep503_versions(
     *,
     include_prerelease: bool = False,
 ) -> list[str]:
-    """Parse a PEP 503 simple repository HTML page and return versions newest-first."""
+    """Parse a PEP 503 simple repository HTML page and return canonical PEP 440 versions newest-first."""
     parser = _Pep503LinkParser()
     parser.feed(html_text or "")
-    seen: set[str] = set()
-    versions: list[str] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    parsed_items: list[tuple[tuple[Any, ...], str]] = []
     for href, text in parser.links:
         ver = _extract_version_from_filename(text, package_name) or _extract_version_from_filename(
             href, package_name
         )
         if not ver:
             continue
-        if not include_prerelease and not _STABLE_VERSION_RE.match(ver):
+        parsed = _parse_pep440_version(ver)
+        if parsed is None:
             continue
-        if ver not in seen:
-            seen.add(ver)
-            versions.append(ver)
-    versions.sort(key=_version_sort_key, reverse=True)
-    return versions
+        canonical, sort_key, is_prerelease = parsed
+        if not include_prerelease and is_prerelease:
+            continue
+        if sort_key not in seen_keys:
+            seen_keys.add(sort_key)
+            parsed_items.append((sort_key, canonical))
+    parsed_items.sort(key=lambda item: item[0], reverse=True)
+    return [canonical for _key, canonical in parsed_items]
 
 
 def list_rocm_versions(
@@ -1397,6 +1866,126 @@ def _shell_execute_runas(
             pass
 
 
+def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
+    """Parse X.509 Distinguished Name ``KEY=VALUE`` pairs (handling quoted commas)."""
+    rdns: dict[str, list[str]] = {}
+    if not subject:
+        return rdns
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    for ch in subject:
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+        elif ch == "," and not in_quotes:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+
+    for part in parts:
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().upper()
+        val = v.strip().strip('"').strip()
+        if key:
+            rdns.setdefault(key, []).append(val)
+    return rdns
+
+
+def _is_microsoft_subject(subject: str) -> bool:
+    rdns = _parse_x509_rdns(subject)
+    for key in ("O", "CN"):
+        for val in rdns.get(key, ()):
+            low = val.strip().lower()
+            if low in ("microsoft corporation", "microsoft") or low.startswith("microsoft "):
+                return True
+    return False
+
+
+def verify_authenticode_microsoft(
+    exe_path: Path | str,
+    *,
+    timeout: float = 30.0,
+) -> None:
+    """Verify Windows Authenticode signature via PowerShell ``Get-AuthenticodeSignature``.
+
+    Passes arguments as a list without shell interpolation and rejects any executable
+    whose signature status is not ``Valid`` or whose signer is not Microsoft.
+    """
+    target = Path(exe_path)
+    if not target.is_file():
+        raise ToolchainInstallError(f"Executable missing before Authenticode verification: {target}")
+
+    ps_script = (
+        "& { param([string]$Path) "
+        "$ProgressPreference = 'SilentlyContinue'; "
+        "$sig = Get-AuthenticodeSignature -LiteralPath $Path; "
+        "[pscustomobject]@{"
+        "Status = [string]$sig.Status; "
+        "StatusMessage = [string]$sig.StatusMessage; "
+        "Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }"
+        "} | ConvertTo-Json -Compress }"
+    )
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        ps_script,
+        str(target),
+    ]
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+
+    try:
+        res = subprocess.run(cmd, **kwargs)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolchainInstallError(
+            f"Authenticode verification failed to run for {target.name}: {exc}"
+        ) from exc
+
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()[-300:]
+        raise ToolchainInstallError(
+            f"Authenticode verification exited with code {res.returncode} for {target.name}: {detail}"
+        )
+
+    raw_out = (res.stdout or "").strip()
+    try:
+        payload = json.loads(raw_out)
+    except json.JSONDecodeError as exc:
+        raise ToolchainInstallError(
+            f"Invalid Authenticode verification output for {target.name}: {raw_out[:200]!r}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ToolchainInstallError(f"Unexpected Authenticode verification payload for {target.name}")
+
+    status = str(payload.get("Status") or "").strip()
+    subject = str(payload.get("Subject") or "").strip()
+    if status.lower() != "valid":
+        msg = str(payload.get("StatusMessage") or "").strip()
+        raise ToolchainInstallError(
+            f"Authenticode signature for {target.name} is not Valid (status={status!r}, detail={msg!r})"
+        )
+    if not _is_microsoft_subject(subject):
+        raise ToolchainInstallError(
+            f"Authenticode signer for {target.name} is not Microsoft (subject={subject!r})"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Individual Component Installers
 # ---------------------------------------------------------------------------
@@ -1470,6 +2059,7 @@ def _install_mingit(
         zip_dest,
         proxy_url=proxy_url,
         expected_bytes=expected_size,
+        expected_sha256=expected_sha,
         progress_cb=_on_dl,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
@@ -1491,9 +2081,26 @@ def _install_mingit(
         progress_cb, step_idx, total_steps, "mingit", "toolchain.stage.mingit.extract", step_fraction=0.85
     )
     git_dir = toolchain_git_dir(data_dir)
+    git_rel = Path("cmd") / ("git.exe" if os.name == "nt" else "git")
+
+    def _validate_mingit_staging(staging_dir: Path) -> None:
+        if not (staging_dir / git_rel).is_file():
+            raise ToolchainInstallError(
+                f"MinGit archive missing expected executable: {git_rel}"
+            )
+
     if log_cb:
         log_cb(f"[toolchain] Extracting MinGit to {git_dir}...")
-    _safe_extract_zip(zip_dest, git_dir, cancel_event=cancel_event)
+    _safe_extract_zip(
+        zip_dest,
+        git_dir,
+        cancel_event=cancel_event,
+        staging_validator=_validate_mingit_staging,
+    )
+    if not is_component_usable("mingit", data_dir):
+        raise ToolchainInstallError(
+            f"MinGit post-install verification failed: {toolchain_git_exe(data_dir)} not found"
+        )
     _mark_component_completed(data_dir, "mingit")
     _emit_progress(
         progress_cb, step_idx, total_steps, "mingit", "toolchain.stage.mingit.extract", step_fraction=1.0
@@ -1516,6 +2123,7 @@ def _install_toolchain_python(
     py_dir = toolchain_python_dir(data_dir)
     py_exe = toolchain_python_exe(data_dir)
     zip_dest = toolchain_downloads_dir(data_dir) / f"python-{DEFAULT_PYTHON_VERSION}-embed-amd64.zip"
+    expected_py_sha = str(config.python_embed_sha256 or "").strip().lower()
 
     def _on_dl(done: int, total: int) -> None:
         frac = (done / total) * 0.45 if total > 0 else 0.1
@@ -1536,10 +2144,20 @@ def _install_toolchain_python(
         config.python_embed_url,
         zip_dest,
         proxy_url=proxy_url,
+        expected_sha256=expected_py_sha,
         progress_cb=_on_dl,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
+    if expected_py_sha:
+        actual_sha = sha256_file(zip_dest).lower()
+        if actual_sha != expected_py_sha:
+            zip_dest.unlink(missing_ok=True)
+            raise ChecksumMismatchError(
+                f"SHA-256 mismatch for {zip_dest.name}: expected {expected_py_sha}, got {actual_sha}"
+            )
+        if log_cb:
+            log_cb(f"[toolchain] SHA-256 verified for {zip_dest.name}.")
 
     _emit_progress(
         progress_cb,
@@ -1549,10 +2167,23 @@ def _install_toolchain_python(
         "toolchain.stage.python.extract",
         step_fraction=0.5,
     )
+    py_name = "python.exe" if os.name == "nt" else "python"
+
+    def _validate_python_staging(staging_dir: Path) -> None:
+        if not (staging_dir / py_name).is_file():
+            raise ToolchainInstallError(
+                f"Embedded Python archive missing expected executable: {py_name}"
+            )
+        _enable_embed_python_site(staging_dir)
+
     if log_cb:
         log_cb(f"[toolchain] Extracting embedded Python to {py_dir}...")
-    _safe_extract_zip(zip_dest, py_dir, cancel_event=cancel_event)
-    _enable_embed_python_site(py_dir)
+    _safe_extract_zip(
+        zip_dest,
+        py_dir,
+        cancel_event=cancel_event,
+        staging_validator=_validate_python_staging,
+    )
 
     _emit_progress(
         progress_cb,
@@ -1603,6 +2234,10 @@ def _install_toolchain_python(
             f"Failed installing setuptools/wheel in toolchain Python (exit {rc2}): {out2[-400:]}"
         )
 
+    if not is_component_usable("toolchain_python", data_dir):
+        raise ToolchainInstallError(
+            f"Toolchain Python post-install verification failed: {py_exe} not found"
+        )
     _mark_component_completed(data_dir, "toolchain_python")
     _emit_progress(
         progress_cb,
@@ -1647,6 +2282,10 @@ def _install_cmake_ninja(
     if rc != 0:
         raise ToolchainInstallError(f"pip install cmake ninja failed (exit {rc}): {out[-400:]}")
 
+    if not is_component_usable("cmake_ninja", data_dir):
+        raise ToolchainInstallError(
+            "CMake/Ninja post-install verification failed: executables not found"
+        )
     _mark_component_completed(data_dir, "cmake_ninja")
     _emit_progress(
         progress_cb,
@@ -1706,6 +2345,10 @@ def _install_rocm_sdk(
     )
     _run_rocm_sdk_init(py_exe, log_cb=log_cb, cancel_event=cancel_event)
 
+    if not is_component_usable("rocm_sdk", data_dir):
+        raise ToolchainInstallError(
+            "ROCm SDK post-install verification failed: core/devel/clang not detected"
+        )
     _mark_component_completed(
         data_dir,
         "rocm_sdk",
@@ -1767,6 +2410,10 @@ def _install_vs_buildtools(
     )
 
     _check_cancel(cancel_event)
+    if log_cb:
+        log_cb("[toolchain] Verifying Authenticode signature of vs_BuildTools.exe...")
+    verify_authenticode_microsoft(installer_dest, timeout=config.http_timeout)
+
     _emit_progress(
         progress_cb,
         step_idx,
@@ -1794,6 +2441,10 @@ def _install_vs_buildtools(
     exit_code = _shell_execute_runas(installer_dest, params, cancel_event=cancel_event)
 
     if exit_code == VS_EXIT_SUCCESS:
+        if not is_component_usable("vs_buildtools", data_dir):
+            raise ToolchainInstallError(
+                "Visual Studio 2022 Build Tools post-install verification failed: vcvars64/mt/rc not detected"
+            )
         _mark_component_completed(data_dir, "vs_buildtools", extra={"reboot_required": False})
         _emit_progress(
             progress_cb,
@@ -1847,7 +2498,7 @@ def install_toolchain(
     """Execute an ``InstallPlan`` in canonical order with checkpoint resume & cancel support.
 
     Order: MinGit -> Toolchain Python -> CMake/Ninja -> ROCm SDK -> VS Build Tools.
-    Previously completed components (from ``plan`` or ``state.json``) are skipped.
+    Previously completed components are skipped only when live usability verification passes.
     """
     cfg = config or InstallerConfig()
     dd = Path(plan.data_dir)
@@ -1868,15 +2519,36 @@ def install_toolchain(
     results: list[ComponentInstallResult] = []
 
     for comp in plan.components:
-        if comp.already_installed or comp.id in completed_state:
-            skipped_ids.append(comp.id)
-            results.append(
-                ComponentInstallResult(
-                    id=comp.id,
-                    status="skipped",
-                    detail=comp.skip_reason or "state_completed",
+        if comp.already_installed:
+            if comp.skip_reason == "state_completed" and not is_component_usable(comp.id, dd):
+                _unmark_component_completed(dd, comp.id)
+                if log_cb:
+                    log_cb(f"[toolchain] Component {comp.id} marked completed in state.json is unusable; reinstalling.")
+                pending.append(comp)
+            else:
+                skipped_ids.append(comp.id)
+                results.append(
+                    ComponentInstallResult(
+                        id=comp.id,
+                        status="skipped",
+                        detail=comp.skip_reason or "detected",
+                    )
                 )
-            )
+        elif comp.id in completed_state:
+            if is_component_usable(comp.id, dd):
+                skipped_ids.append(comp.id)
+                results.append(
+                    ComponentInstallResult(
+                        id=comp.id,
+                        status="skipped",
+                        detail="state_completed",
+                    )
+                )
+            else:
+                _unmark_component_completed(dd, comp.id)
+                if log_cb:
+                    log_cb(f"[toolchain] Stale state.json entry for {comp.id}; component not usable, reinstalling.")
+                pending.append(comp)
         else:
             pending.append(comp)
 
