@@ -4,7 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -41,6 +42,22 @@ def _repolish(widget: QWidget) -> None:
     widget.style().polish(widget)
 
 
+class _OnboardingStepRow:
+    def __init__(
+        self,
+        frame: QFrame,
+        lbl_icon: QLabel,
+        lbl_title: QLabel,
+        lbl_status: QLabel,
+        btn_action: QPushButton,
+    ) -> None:
+        self.frame = frame
+        self.lbl_icon = lbl_icon
+        self.lbl_title = lbl_title
+        self.lbl_status = lbl_status
+        self.btn_action = btn_action
+
+
 class _PresetRowWidgets:
     def __init__(
         self,
@@ -70,7 +87,7 @@ class _PresetRowWidgets:
 
 
 class RunConsoleView(QWidget):
-    """Preset-first home page: glanceable preset cards + compact live log drawer."""
+    """Preset-first home page: onboarding checklist + preset cards + collapsible live log drawer."""
 
     start_requested = Signal(object)  # DerivedPlan
     stop_requested = Signal()
@@ -81,6 +98,7 @@ class RunConsoleView(QWidget):
     diagnose_requested = Signal(str)
     copy_api_requested = Signal(str)
     run_config_changed = Signal(object)  # dict[str, Any]
+    navigate_requested = Signal(int)
 
     def __init__(
         self,
@@ -97,13 +115,21 @@ class RunConsoleView(QWidget):
         self._detected_gpus: list[DetectedAmdGpu] = []
         self._presets: list[LauncherPreset] = []
         self._row_widgets: dict[str, _PresetRowWidgets] = {}
+        self._onboarding_rows: list[_OnboardingStepRow] = []
         self._selected_preset_id: str = ""
         self._active_preset_id: str = ""
         self._pending_start_preset_id: str = ""
         self._host_ram_available_mib: int = 0
         self._executable: str = "llama-server.exe"
         self._has_active_build: bool = False
+        self._build_label: str = ""
+        self._build_state: str = "idle"
+        self._build_pct: float = 0.0
+        self._download_active: bool = False
+        self._download_pct: float = 0.0
         self._server_state: str = "stopped"
+        self._server_ready: bool = False
+        self._logs_expanded: bool = False
         self._current_plan: DerivedPlan | None = None
         self._dark_theme: bool = True
         self._open_wizard: PresetWizardDialog | None = None
@@ -144,7 +170,11 @@ class RunConsoleView(QWidget):
         port = int(p.config.get("port") or 8080)
         return f"{host}:{port}"
 
-    def api_url(self) -> str:
+    @property
+    def server_ready(self) -> bool:
+        return self._server_ready
+
+    def _resolve_host_port(self) -> tuple[str, int]:
         p = self._get_preset(self._active_preset_id) or self._get_preset(self._selected_preset_id)
         if p is None and self._presets:
             p = self._presets[0]
@@ -156,9 +186,33 @@ class RunConsoleView(QWidget):
             port = 8080
         if not (1 <= port <= 65535):
             port = 8080
+        return host, port
+
+    @staticmethod
+    def _format_browser_host(host: str) -> str:
+        h = (host or "").strip()
+        if h in ("", "0.0.0.0", "::", "[::]"):
+            return "127.0.0.1"
+        if ":" in h and not h.startswith("["):
+            return f"[{h}]"
+        return h
+
+    def api_url(self) -> str:
+        host, port = self._resolve_host_port()
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         return f"http://{host}:{port}/v1"
+
+    def client_api_url(self) -> str:
+        host, port = self._resolve_host_port()
+        return f"http://{self._format_browser_host(host)}:{port}/v1"
+
+    def chat_url(self) -> str:
+        host, port = self._resolve_host_port()
+        return f"http://{self._format_browser_host(host)}:{port}/"
+
+    def open_chat_in_browser(self) -> None:
+        QDesktopServices.openUrl(QUrl(self.chat_url()))
 
     def consume_pending_start_preset_id(self) -> str:
         pid = self._pending_start_preset_id
@@ -175,9 +229,10 @@ class RunConsoleView(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
+        self._splitter = splitter
         outer.addWidget(splitter, 1)
 
-        # ---- TOP: Header + Clean Preset Cards ----
+        # ---- TOP: Header + Onboarding Checklist + Clean Preset Cards + Ready Banner ----
         top_widget = QWidget()
         top_lay = QVBoxLayout(top_widget)
         top_lay.setContentsMargins(0, 0, 0, 0)
@@ -206,6 +261,7 @@ class RunConsoleView(QWidget):
         hdr_lay.addWidget(self.btn_new_preset)
         top_lay.addWidget(hdr_card)
 
+        # Kept for backward compatibility; superseded by onboarding_card.
         self.lbl_build_warn = QLabel()
         self.lbl_build_warn.setObjectName("warningLabel")
         self.lbl_build_warn.setWordWrap(True)
@@ -219,11 +275,60 @@ class RunConsoleView(QWidget):
         self.list_layout.setContentsMargins(0, 0, 6, 6)
         self.list_layout.setSpacing(10)
 
+        # 4-step Onboarding Checklist Card
+        self.onboarding_card = QFrame()
+        self.onboarding_card.setProperty("card", "true")
+        ob_lay = QVBoxLayout(self.onboarding_card)
+        ob_lay.setContentsMargins(16, 14, 16, 14)
+        ob_lay.setSpacing(8)
+        self.lbl_onboarding_title = QLabel()
+        self.lbl_onboarding_title.setObjectName("cardTitle")
+        ob_lay.addWidget(self.lbl_onboarding_title)
+
+        step_actions = (
+            lambda: self.navigate_requested.emit(2),
+            lambda: self.navigate_requested.emit(1),
+            self.open_new_preset_wizard,
+            self.open_chat_in_browser,
+        )
+        self._onboarding_rows = []
+        for cb in step_actions:
+            row_frame = QFrame()
+            row_frame.setProperty("onboardingRow", "pending")
+            rl = QHBoxLayout(row_frame)
+            rl.setContentsMargins(12, 8, 12, 8)
+            rl.setSpacing(10)
+            lbl_icon = QLabel("○")
+            lbl_icon.setProperty("stepState", "pending")
+            lbl_icon.setFixedWidth(20)
+            lbl_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(1)
+            lbl_title = QLabel()
+            lbl_title.setObjectName("cardTitle")
+            lbl_status = QLabel()
+            lbl_status.setObjectName("mutedLabel")
+            lbl_status.setWordWrap(True)
+            text_col.addWidget(lbl_title)
+            text_col.addWidget(lbl_status)
+            btn_act = QPushButton()
+            btn_act.setMinimumWidth(96)
+            btn_act.clicked.connect(cb)
+            rl.addWidget(lbl_icon)
+            rl.addLayout(text_col, 1)
+            rl.addWidget(btn_act)
+            ob_lay.addWidget(row_frame)
+            self._onboarding_rows.append(
+                _OnboardingStepRow(row_frame, lbl_icon, lbl_title, lbl_status, btn_act)
+            )
+
+        self.list_layout.addWidget(self.onboarding_card)
+
         self.empty_card = QFrame()
         self.empty_card.setProperty("card", "true")
         el = QVBoxLayout(self.empty_card)
-        el.setContentsMargins(28, 36, 28, 36)
-        el.setSpacing(10)
+        el.setContentsMargins(24, 24, 24, 24)
+        el.setSpacing(8)
         self.lbl_empty_title = QLabel()
         self.lbl_empty_title.setObjectName("cardTitle")
         self.lbl_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -233,23 +338,52 @@ class RunConsoleView(QWidget):
         self.lbl_empty_desc.setWordWrap(True)
         self.btn_empty_new_wizard = QPushButton()
         self.btn_empty_new_wizard.setProperty("variant", "primary")
-        self.btn_empty_new_wizard.setMinimumHeight(42)
-        self.btn_empty_new_wizard.setMinimumWidth(210)
+        self.btn_empty_new_wizard.setMinimumHeight(40)
+        self.btn_empty_new_wizard.setMinimumWidth(200)
         self.btn_empty_new_wizard.clicked.connect(self.open_new_preset_wizard)
         el.addWidget(self.lbl_empty_title)
         el.addWidget(self.lbl_empty_desc)
-        el.addSpacing(6)
+        el.addSpacing(4)
         el.addWidget(self.btn_empty_new_wizard, 0, Qt.AlignmentFlag.AlignCenter)
         self.list_layout.addWidget(self.empty_card)
         self.list_layout.addStretch(1)
 
         self.scroll.setWidget(self.list_container)
         top_lay.addWidget(self.scroll, 1)
+
+        # Ready-to-chat banner (shown above log card once health probe succeeds)
+        self.ready_banner = QFrame()
+        self.ready_banner.setProperty("readyBanner", "true")
+        self.ready_banner.setVisible(False)
+        rb_lay = QVBoxLayout(self.ready_banner)
+        rb_lay.setContentsMargins(14, 10, 14, 10)
+        rb_lay.setSpacing(6)
+        rb_top = QHBoxLayout()
+        rb_top.setSpacing(8)
+        self.lbl_ready_title = QLabel()
+        self.lbl_ready_title.setObjectName("okLabel")
+        self.btn_ready_open_chat = QPushButton()
+        self.btn_ready_open_chat.setProperty("variant", "primary")
+        self.btn_ready_open_chat.clicked.connect(self.open_chat_in_browser)
+        self.btn_ready_copy_api = QPushButton()
+        self.btn_ready_copy_api.setProperty("variant", "secondary")
+        self.btn_ready_copy_api.clicked.connect(lambda: self.copy_api_requested.emit(self.client_api_url()))
+        rb_top.addWidget(self.lbl_ready_title, 1)
+        rb_top.addWidget(self.btn_ready_open_chat)
+        rb_top.addWidget(self.btn_ready_copy_api)
+        rb_lay.addLayout(rb_top)
+        self.lbl_ready_hint = QLabel()
+        self.lbl_ready_hint.setObjectName("mutedLabel")
+        self.lbl_ready_hint.setWordWrap(True)
+        rb_lay.addWidget(self.lbl_ready_hint)
+        top_lay.addWidget(self.ready_banner)
+
         splitter.addWidget(top_widget)
 
-        # ---- BOTTOM: Compact Server Status & Live Log Drawer ----
+        # ---- BOTTOM: Compact Server Status & Collapsible Live Log Drawer ----
         log_card = QFrame()
         log_card.setProperty("card", "true")
+        self._log_card = log_card
         ll = QVBoxLayout(log_card)
         ll.setContentsMargins(14, 10, 14, 10)
         ll.setSpacing(8)
@@ -267,12 +401,16 @@ class RunConsoleView(QWidget):
         self.btn_diag_logs.clicked.connect(lambda: self.diagnose_requested.emit(self.txt_logs.toPlainText()))
         self.btn_clear_logs = QPushButton()
         self.btn_clear_logs.clicked.connect(self.txt_logs_clear)
+        self.btn_toggle_logs = QPushButton()
+        self.btn_toggle_logs.setCheckable(True)
+        self.btn_toggle_logs.toggled.connect(self.set_logs_expanded)
         lhdr.addWidget(self.lbl_card_logs)
         lhdr.addWidget(self.lbl_api_url)
         lhdr.addStretch(1)
         lhdr.addWidget(self.btn_copy_api)
         lhdr.addWidget(self.btn_diag_logs)
         lhdr.addWidget(self.btn_clear_logs)
+        lhdr.addWidget(self.btn_toggle_logs)
         ll.addLayout(lhdr)
 
         self.txt_logs = QPlainTextEdit()
@@ -282,7 +420,7 @@ class RunConsoleView(QWidget):
         ll.addWidget(self.txt_logs, 1)
         splitter.addWidget(log_card)
 
-        splitter.setSizes([560, 210])
+        self.set_logs_expanded(False)
 
     # ---- Public APIs ----
     def _get_preset(self, preset_id: str) -> LauncherPreset | None:
@@ -323,23 +461,71 @@ class RunConsoleView(QWidget):
     def append_log(self, line: str) -> None:
         self.txt_logs.appendPlainText(line.rstrip("\r\n"))
 
-    def set_executable_state(self, executable: str, has_active_build: bool) -> None:
+    def set_logs_expanded(self, expanded: bool) -> None:
+        exp = bool(expanded)
+        self._logs_expanded = exp
+        if self.btn_toggle_logs.isChecked() != exp:
+            self.btn_toggle_logs.blockSignals(True)
+            self.btn_toggle_logs.setChecked(exp)
+            self.btn_toggle_logs.blockSignals(False)
+        self.txt_logs.setVisible(exp)
+        if exp:
+            self._log_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._log_card.setMaximumHeight(16777215)
+            self._splitter.setSizes([560, 210])
+        else:
+            self._log_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            self._log_card.setMaximumHeight(54)
+            self._splitter.setSizes([720, 48])
+        self.btn_toggle_logs.setText(
+            self._i18n.tr("run.logs.collapse" if exp else "run.logs.expand")
+        )
+
+    def set_executable_state(
+        self,
+        executable: str,
+        has_active_build: bool,
+        build_label: str = "",
+    ) -> None:
         self._executable = executable or "llama-server.exe"
         self._has_active_build = bool(has_active_build)
-        self.lbl_build_warn.setVisible(not self._has_active_build)
+        self._build_label = str(build_label or "").strip()
+        self.lbl_build_warn.setVisible(False)
+        self._refresh_onboarding()
+
+    def set_build_progress(self, state: str, pct: float = 0.0) -> None:
+        self._build_state = str(state or "idle")
+        self._build_pct = max(0.0, min(100.0, float(pct)))
+        self._refresh_onboarding()
+
+    def set_download_progress(self, active: bool, pct: float = 0.0) -> None:
+        self._download_active = bool(active)
+        self._download_pct = max(0.0, min(100.0, float(pct)))
+        self._refresh_onboarding()
+
+    def set_server_ready(self, ready: bool) -> None:
+        self._server_ready = bool(ready)
+        self._update_ready_banner()
+        self._refresh_row_states()
+        self._refresh_onboarding()
 
     def set_server_state(self, state: str) -> None:
         self._server_state = state
-        if state == "stopped" or state == "crashed":
-            pass  # keep _active_preset_id for highlight until another starts or user stops
+        if state in {"starting", "running"}:
+            self.set_logs_expanded(True)
+        if state != "running" and self._server_ready:
+            self._server_ready = False
+            self._update_ready_banner()
         self._refresh_row_states()
         self._update_api_badge()
+        self._refresh_onboarding()
 
     def set_active_preset_id(self, preset_id: str) -> None:
         self._active_preset_id = preset_id
         self.active_preset_changed.emit(preset_id)
         self._refresh_row_states()
         self._update_api_badge()
+        self._update_ready_banner()
 
     def set_host_ram_available_mib(self, mib: int) -> None:
         if mib > 0 and abs(mib - self._host_ram_available_mib) > 256:
@@ -446,21 +632,128 @@ class RunConsoleView(QWidget):
             self._refresh_row_states()
             self._update_api_badge()
 
+    # ---- Onboarding Checklist & Ready Banner ----
+    def _complete_model_count(self) -> int:
+        return sum(1 for m in self._models if getattr(m, "complete", False))
+
+    def _has_complete_models(self) -> bool:
+        return self._complete_model_count() > 0
+
+    def _update_ready_banner(self) -> None:
+        t = self._i18n.tr
+        self.lbl_ready_title.setText(t("run.ready_banner.title"))
+        self.btn_ready_open_chat.setText(t("run.ready_banner.open_chat"))
+        self.btn_ready_copy_api.setText(t("run.action.copy_api"))
+        self.lbl_ready_hint.setText(t("run.ready_banner.hint", url=self.client_api_url()))
+        self.ready_banner.setVisible(self._server_ready)
+
+    def _refresh_onboarding(self) -> None:
+        t = self._i18n.tr
+        self.lbl_onboarding_title.setText(t("run.onboarding.title"))
+
+        complete_models = self._complete_model_count()
+        preset_count = len(self._presets)
+        step_done = [
+            self._has_active_build,
+            complete_models > 0,
+            preset_count > 0,
+            self._server_ready,
+        ]
+        # Hide checklist once engine, model, and preset are all ready.
+        show_card = not (step_done[0] and step_done[1] and step_done[2])
+        self.onboarding_card.setVisible(show_card)
+        # The checklist already explains what to do next; avoid a duplicate empty-state card.
+        self.empty_card.setVisible(not show_card and preset_count == 0)
+
+        current_idx = -1
+        for i, done in enumerate(step_done):
+            if not done:
+                current_idx = i
+                break
+
+        # Step 1: Engine
+        if step_done[0]:
+            if self._build_label:
+                s1_status = t("run.onboarding.step1.ready", label=self._build_label)
+            else:
+                s1_status = t("run.onboarding.step1.ready_plain")
+        elif self._build_state in {"preparing", "running"}:
+            s1_status = t("run.onboarding.step1.building", pct=int(round(self._build_pct)))
+        else:
+            s1_status = t("run.onboarding.step1.none")
+
+        # Step 2: Model
+        if complete_models > 0 and self._download_active:
+            s2_status = t(
+                "run.onboarding.step2.ready_downloading",
+                n=complete_models,
+                pct=int(round(self._download_pct)),
+            )
+        elif complete_models > 0:
+            s2_status = t("run.onboarding.step2.ready", n=complete_models)
+        elif self._download_active:
+            s2_status = t("run.onboarding.step2.downloading", pct=int(round(self._download_pct)))
+        else:
+            s2_status = t("run.onboarding.step2.none")
+
+        # Step 3: Preset
+        if preset_count > 0:
+            s3_status = t("run.onboarding.step3.ready", n=preset_count)
+        else:
+            s3_status = t("run.onboarding.step3.none")
+
+        # Step 4: Start & Chat
+        s4_status = t("run.onboarding.step4.ready" if self._server_ready else "run.onboarding.step4.pending")
+
+        specs = [
+            (t("run.onboarding.step1.title"), s1_status, t("run.onboarding.step1.btn"), True),
+            (t("run.onboarding.step2.title"), s2_status, t("run.onboarding.step2.btn"), True),
+            (t("run.onboarding.step3.title"), s3_status, t("run.onboarding.step3.btn"), True),
+            (t("run.onboarding.step4.title"), s4_status, t("run.onboarding.step4.btn"), self._server_ready),
+        ]
+
+        for idx, (row, (title, status_txt, btn_txt, show_btn)) in enumerate(zip(self._onboarding_rows, specs)):
+            row.lbl_title.setText(title)
+            row.lbl_status.setText(status_txt)
+            row.btn_action.setText(btn_txt)
+            row.btn_action.setVisible(show_btn)
+            if step_done[idx]:
+                state_str = "done"
+                icon_str = "✓"
+                btn_var = "primary" if (idx == 3 and self._server_ready) else ""
+            elif idx == current_idx:
+                state_str = "current"
+                icon_str = "●"
+                btn_var = "primary"
+            else:
+                state_str = "pending"
+                icon_str = "○"
+                btn_var = ""
+            row.lbl_icon.setText(icon_str)
+            row.lbl_icon.setProperty("stepState", state_str)
+            row.frame.setProperty("onboardingRow", state_str)
+            row.btn_action.setProperty("variant", btn_var)
+            _repolish(row.lbl_icon)
+            _repolish(row.frame)
+            _repolish(row.btn_action)
+
     # ---- Preset Row Rendering ----
     def _clear_rows(self) -> None:
         self._row_widgets.clear()
         while self.list_layout.count():
             item = self.list_layout.takeAt(0)
             w = item.widget()
-            if w is not None and w is not self.empty_card:
+            if w is not None and w not in (self.empty_card, self.onboarding_card):
                 w.deleteLater()
 
     def _rebuild_preset_list(self) -> None:
         self._clear_rows()
+        self.list_layout.addWidget(self.onboarding_card)
         if not self._presets:
             self.empty_card.setVisible(True)
             self.list_layout.addWidget(self.empty_card)
             self.list_layout.addStretch(1)
+            self._refresh_onboarding()
             return
         self.empty_card.setVisible(False)
         for p in self._presets:
@@ -469,6 +762,7 @@ class RunConsoleView(QWidget):
             self.list_layout.addWidget(rw.frame)
         self.list_layout.addStretch(1)
         self._refresh_row_states()
+        self._refresh_onboarding()
 
     def _create_preset_row(self, preset: LauncherPreset) -> _PresetRowWidgets:
         t = self._i18n.tr
@@ -698,7 +992,22 @@ class RunConsoleView(QWidget):
             return int(host.exec_modal_dialog(dlg))
         return int(dlg.exec())
 
+    def _prompt_no_models_for_preset(self) -> None:
+        t = self._i18n.tr
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(t("run.no_models_dialog.title"))
+        box.setText(t("run.no_models_dialog.body"))
+        btn_go = box.addButton(t("run.no_models_dialog.go"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(t("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_go:
+            self.navigate_requested.emit(1)
+
     def open_new_preset_wizard(self) -> LauncherPreset | None:
+        if not self._has_complete_models():
+            self._prompt_no_models_for_preset()
+            return None
         dlg = self.create_preset_wizard_dialog()
         self._open_wizard = dlg
         try:
@@ -765,5 +1074,10 @@ class RunConsoleView(QWidget):
         self.btn_copy_api.setText(t("run.action.copy_api"))
         self.btn_diag_logs.setText(t("run.logs.diagnose"))
         self.btn_clear_logs.setText(t("run.logs.clear"))
+        self.btn_toggle_logs.setText(
+            t("run.logs.collapse" if self._logs_expanded else "run.logs.expand")
+        )
+        self.txt_logs.setPlaceholderText(t("run.logs.placeholder"))
         self._update_api_badge()
+        self._update_ready_banner()
         self._rebuild_preset_list()

@@ -25,6 +25,7 @@ class LauncherTrayController(QObject):
         on_stop_server: Callable[[], None],
         on_copy_api_url: Callable[[], None],
         on_quit: Callable[[], None],
+        on_open_chat: Callable[[], None] | None = None,
         is_window_visible: Callable[[], bool] | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -34,6 +35,7 @@ class LauncherTrayController(QObject):
         self._on_toggle_window = on_toggle_window
         self._on_start_server = on_start_server
         self._on_stop_server = on_stop_server
+        self._on_open_chat = on_open_chat or (lambda: None)
         self._on_copy_api_url = on_copy_api_url
         self._on_quit = on_quit
         self._is_window_visible = is_window_visible or (lambda: True)
@@ -48,6 +50,7 @@ class LauncherTrayController(QObject):
         self.act_toggle = QAction(self)
         self.act_start = QAction(self)
         self.act_stop = QAction(self)
+        self.act_open_chat = QAction(self)
         self.act_copy_url = QAction(self)
         self.act_open_logs = QAction(self)
         self.act_quit = QAction(self)
@@ -55,6 +58,7 @@ class LauncherTrayController(QObject):
         self.act_toggle.triggered.connect(self._on_toggle_window)
         self.act_start.triggered.connect(self._on_start_server)
         self.act_stop.triggered.connect(self._on_stop_server)
+        self.act_open_chat.triggered.connect(self._on_open_chat)
         self.act_copy_url.triggered.connect(self._on_copy_api_url)
         self.act_open_logs.triggered.connect(self._open_logs_folder)
         self.act_quit.triggered.connect(self._on_quit)
@@ -63,6 +67,7 @@ class LauncherTrayController(QObject):
         self.menu.addSeparator()
         self.menu.addAction(self.act_start)
         self.menu.addAction(self.act_stop)
+        self.menu.addAction(self.act_open_chat)
         self.menu.addAction(self.act_copy_url)
         self.menu.addAction(self.act_open_logs)
         self.menu.addSeparator()
@@ -114,13 +119,16 @@ class LauncherTrayController(QObject):
         if endpoint:
             self._endpoint = endpoint
         self.tray.setIcon(create_app_icon(status))
-        self.act_start.setEnabled(status != "running")
-        self.act_stop.setEnabled(status == "running")
+        self.act_start.setEnabled(status not in {"running", "starting"})
+        self.act_stop.setEnabled(status in {"running", "starting"})
+        self.act_open_chat.setEnabled(status == "running")
         self._update_tooltip()
 
     def _update_tooltip(self) -> None:
         if self._status == "running":
             tip = self._i18n.tr("tray.tooltip.running", endpoint=self._endpoint)
+        elif self._status == "starting":
+            tip = self._i18n.tr("tray.tooltip.loading")
         elif self._status == "building":
             tip = self._i18n.tr("tray.tooltip.building")
         elif self._status == "error":
@@ -134,6 +142,7 @@ class LauncherTrayController(QObject):
         self.act_toggle.setText(self._i18n.tr("tray.hide" if visible else "tray.show"))
         self.act_start.setText(self._i18n.tr("tray.start_server"))
         self.act_stop.setText(self._i18n.tr("tray.stop_server"))
+        self.act_open_chat.setText(self._i18n.tr("tray.open_chat"))
         self.act_copy_url.setText(self._i18n.tr("tray.copy_url"))
         self.act_open_logs.setText(self._i18n.tr("tray.open_logs"))
         self.act_quit.setText(self._i18n.tr("tray.quit"))

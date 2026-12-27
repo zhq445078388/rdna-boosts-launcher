@@ -14,10 +14,11 @@ from PySide6.QtGui import (
     QPixmap,
 )
 
-IconStatus = Literal["idle", "running", "building", "error"]
+IconStatus = Literal["idle", "starting", "running", "building", "error"]
 
 _STATUS_COLORS: dict[str, str] = {
     "idle": "#64748B",
+    "starting": "#F59E0B",
     "running": "#22C55E",
     "building": "#38BDF8",
     "error": "#EF4444",
