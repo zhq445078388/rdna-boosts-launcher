@@ -403,6 +403,7 @@ class MainWindow(QMainWindow):
         self.view_builder.rocm_check_requested.connect(self.check_rocm_versions)
         self.view_builder.rocm_install_requested.connect(self.install_selected_rocm_version)
         self.view_builder.rocm_rollback_requested.connect(self.rollback_selected_rocm_version)
+        self.view_builder.open_settings_requested.connect(self._open_settings_page)
         self.view_builder.import_bin_requested.connect(self.import_local_bin)
         self.view_builder.activate_snapshot_requested.connect(self.activate_snapshot)
         self.view_builder.delete_snapshot_requested.connect(self.delete_snapshot)
@@ -446,6 +447,11 @@ class MainWindow(QMainWindow):
             btn.setProperty("active", "true" if i == idx else "false")
             _repolish(btn)
         self._update_page_header()
+
+    def _open_settings_page(self) -> None:
+        idx = self.stack.indexOf(self.view_settings)
+        if idx >= 0:
+            self.set_page(idx)
 
     def _update_page_header(self) -> None:
         idx = self.stack.currentIndex()
@@ -1076,41 +1082,69 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(dlg)
         lay.setSpacing(10)
 
-        lbl_intro = QLabel(t("builder.install.confirm.intro"))
-        lbl_intro.setWordWrap(True)
-        lay.addWidget(lbl_intro)
+        if plan.is_blocked:
+            if self.i18n.language == "en":
+                reason_txt = (
+                    plan.blocked_reason_en
+                    or (t(plan.blocked_reason_key, path=plan.blocked_path) if plan.blocked_reason_key else "")
+                    or plan.blocked_reason
+                )
+            else:
+                reason_txt = (
+                    plan.blocked_reason
+                    or (t(plan.blocked_reason_key, path=plan.blocked_path) if plan.blocked_reason_key else "")
+                )
+            fix_txt = t("builder.rocm.override_blocked_fix")
+            if reason_txt and fix_txt and fix_txt not in reason_txt:
+                sep = "" if reason_txt.endswith(("。", ".", "!", "！")) else ("。" if self.i18n.language == "zh" else ". ")
+                blocked_msg = f"{reason_txt}{sep}{fix_txt}"
+            else:
+                blocked_msg = reason_txt or t(
+                    "builder.install.confirm.rocm_override_blocked",
+                    path=plan.blocked_path or "-",
+                )
+            lbl_blocked = QLabel(blocked_msg)
+            lbl_blocked.setObjectName("errorLabel")
+            lbl_blocked.setWordWrap(True)
+            lay.addWidget(lbl_blocked)
+            dlg.lbl_blocked = lbl_blocked  # type: ignore[attr-defined]
 
-        card = QFrame()
-        card.setProperty("subcard", "true")
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(12, 10, 12, 10)
-        cl.setSpacing(4)
-        for comp in plan.pending_components:
-            comp_name = t(f"toolchain.component.{comp.id}")
-            extra = f" (~{_fmt_bytes_short(comp.estimated_download_bytes)})" if comp.estimated_download_bytes > 0 else ""
-            lbl_c = QLabel(f"• {comp_name}{extra}")
-            lbl_c.setWordWrap(True)
-            cl.addWidget(lbl_c)
-        lay.addWidget(card)
+        if plan.pending_components:
+            lbl_intro = QLabel(t("builder.install.confirm.intro"))
+            lbl_intro.setWordWrap(True)
+            lay.addWidget(lbl_intro)
 
-        lbl_stats = QLabel(
-            t(
-                "builder.install.confirm.stats",
-                dl=_fmt_bytes_short(plan.total_download_bytes),
-                disk=_fmt_bytes_short(plan.total_disk_bytes),
-                mins=max(1, int(round(plan.estimated_minutes))),
+            card = QFrame()
+            card.setProperty("subcard", "true")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(4)
+            for comp in plan.pending_components:
+                comp_name = t(f"toolchain.component.{comp.id}")
+                extra = f" (~{_fmt_bytes_short(comp.estimated_download_bytes)})" if comp.estimated_download_bytes > 0 else ""
+                lbl_c = QLabel(f"• {comp_name}{extra}")
+                lbl_c.setWordWrap(True)
+                cl.addWidget(lbl_c)
+            lay.addWidget(card)
+
+            lbl_stats = QLabel(
+                t(
+                    "builder.install.confirm.stats",
+                    dl=_fmt_bytes_short(plan.total_download_bytes),
+                    disk=_fmt_bytes_short(plan.total_disk_bytes),
+                    mins=max(1, int(round(plan.estimated_minutes))),
+                )
             )
-        )
-        lbl_stats.setObjectName("mutedLabel")
-        lbl_stats.setWordWrap(True)
-        lay.addWidget(lbl_stats)
+            lbl_stats.setObjectName("mutedLabel")
+            lbl_stats.setWordWrap(True)
+            lay.addWidget(lbl_stats)
 
-        lbl_admin = QLabel(
-            t("builder.install.confirm.admin_yes" if plan.requires_admin else "builder.install.confirm.admin_no")
-        )
-        lbl_admin.setObjectName("warningLabel" if plan.requires_admin else "okLabel")
-        lbl_admin.setWordWrap(True)
-        lay.addWidget(lbl_admin)
+            lbl_admin = QLabel(
+                t("builder.install.confirm.admin_yes" if plan.requires_admin else "builder.install.confirm.admin_no")
+            )
+            lbl_admin.setObjectName("warningLabel" if plan.requires_admin else "okLabel")
+            lbl_admin.setWordWrap(True)
+            lay.addWidget(lbl_admin)
 
         if not plan.disk_space_ok:
             free_str = _fmt_bytes_short(plan.free_disk_bytes) if plan.free_disk_bytes is not None else "?"
@@ -1138,13 +1172,24 @@ class MainWindow(QMainWindow):
             lay.addWidget(lbl_disk)
 
         btn_row = QHBoxLayout()
+        if plan.is_blocked:
+            btn_open_settings = QPushButton(t("builder.open_settings"))
+            btn_open_settings.setProperty("variant", "secondary")
+
+            def _go_settings() -> None:
+                dlg.reject()
+                self._open_settings_page()
+
+            btn_open_settings.clicked.connect(_go_settings)
+            btn_row.addWidget(btn_open_settings)
+            dlg.btn_open_settings = btn_open_settings  # type: ignore[attr-defined]
         btn_row.addStretch(1)
         btn_cancel = QPushButton(t("builder.install.confirm.cancel"))
         btn_cancel.setProperty("variant", "secondary")
         btn_cancel.clicked.connect(dlg.reject)
         btn_start = QPushButton(t("builder.install.confirm.start"))
         btn_start.setProperty("variant", "primary")
-        btn_start.setEnabled(bool(plan.disk_space_ok))
+        btn_start.setEnabled(bool(plan.disk_space_ok) and not plan.is_blocked)
         btn_start.clicked.connect(dlg.accept)
         btn_row.addWidget(btn_cancel)
         btn_row.addWidget(btn_start)
@@ -1243,12 +1288,15 @@ class MainWindow(QMainWindow):
         def _on_plan(plan: object) -> None:
             if not isinstance(plan, InstallPlan):
                 return
-            if not plan.pending_components:
+            if not plan.pending_components and not plan.is_blocked:
                 self.refresh_toolchain(
                     on_done=lambda rep: self.start_self_build(options, extra_patches) if rep.ready else None
                 )
                 return
             if not self._show_toolchain_plan_confirm(plan):
+                self.view_builder.lbl_build_step.setText(self.i18n.tr("builder.stage.idle"))
+                return
+            if plan.is_blocked:
                 self.view_builder.lbl_build_step.setText(self.i18n.tr("builder.stage.idle"))
                 return
             if self._installing_toolchain or self._building or self._build_preparing or self._build_packaging:
@@ -1301,6 +1349,9 @@ class MainWindow(QMainWindow):
 
     def refresh_rocm_card_status(self) -> None:
         preferred = self._preferred_rocm_python()
+        tc_override_blocked = bool(
+            self._last_toolchain is not None and self._last_toolchain.rocm_override_blocked
+        )
 
         def _probe() -> dict[str, Any]:
             state = load_install_state(self.paths.data_dir)
@@ -1309,11 +1360,24 @@ class MainWindow(QMainWindow):
                 custom_py = Path(preferred)
                 has_py = custom_py.is_file()
                 cur = current_rocm_version(custom_py) if has_py else None
-                return {"has_py": has_py, "current": cur, "previous": prev, "custom": preferred}
+                custom_unavail = (not has_py) or tc_override_blocked or (cur is None)
+                return {
+                    "has_py": has_py,
+                    "current": cur,
+                    "previous": prev,
+                    "custom": preferred,
+                    "custom_unavailable": custom_unavail,
+                }
             py = toolchain_python_exe(self.paths.data_dir)
             has_py = py.is_file()
             cur = current_rocm_version(py) if has_py else None
-            return {"has_py": has_py, "current": cur, "previous": prev, "custom": ""}
+            return {
+                "has_py": has_py,
+                "current": cur,
+                "previous": prev,
+                "custom": "",
+                "custom_unavailable": False,
+            }
 
         def _done(info: object) -> None:
             if not isinstance(info, dict):
@@ -1323,6 +1387,7 @@ class MainWindow(QMainWindow):
                 previous_version=info.get("previous"),
                 has_toolchain_python=bool(info.get("has_py")),
                 custom_rocm_python=str(info.get("custom") or "") or None,
+                custom_rocm_unavailable=bool(info.get("custom_unavailable", False)),
             )
 
         self._run_async(_probe, on_ok=_done)
@@ -1495,6 +1560,10 @@ class MainWindow(QMainWindow):
 
     def start_self_build(self, options: BuildOptions, extra_patches: list[str]) -> None:
         if self._installing_toolchain or self._building or self._build_preparing or self._build_packaging:
+            return
+        if self._last_toolchain is not None and self._last_toolchain.rocm_override_blocked:
+            msg = self._last_toolchain.rocm_override_error_zh or self._last_toolchain.rocm_override_error_en
+            self.view_builder.append_build_log(f"[build] Blocked: {msg}")
             return
         if self._last_toolchain is not None and not self._last_toolchain.ready:
             self.start_toolchain_prepare_and_build(options, extra_patches)

@@ -681,6 +681,183 @@ class TestRocmIsolationGui(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_builder_view_override_blocked_disables_hero_and_opens_settings(self) -> None:
+        _app()
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+        try:
+            bad_path = r"C:\missing\rocm\python.exe"
+            blocked_report = ToolchainReport(
+                ready=False,
+                rocm_override_path=bad_path,
+                rocm_override_error_zh=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                rocm_override_error_en=f"Your specified ROCm Python is unavailable: {bad_path} (file does not exist)",
+                items=[
+                    ToolStatus(
+                        name="rocm_sdk_override",
+                        status="missing",
+                        path=bad_path,
+                        detail_zh=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                        detail_en=f"Your specified ROCm Python is unavailable: {bad_path} (file does not exist)",
+                        fix_zh="检查路径，或在设置里清空此项以使用启动器自带的 ROCm。",
+                        fix_en="Check the path, or clear this setting to use the launcher's built-in ROCm.",
+                    ),
+                    ToolStatus(
+                        name="rocm_sdk",
+                        status="missing",
+                        path=bad_path,
+                        detail_zh=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                        detail_en=f"Your specified ROCm Python is unavailable: {bad_path} (file does not exist)",
+                    ),
+                ],
+            )
+            view.set_toolchain(blocked_report)
+
+            # Hero button disabled, plain-language blocked hint + Open Settings button shown
+            self.assertFalse(view.btn_start_build.isEnabled())
+            self.assertFalse(view.lbl_build_blocked_hint.isHidden())
+            self.assertIn(bad_path, view.lbl_build_blocked_hint.text())
+            self.assertIn("不可用", view.lbl_build_blocked_hint.text())
+            self.assertIn(bad_path, view.lbl_hero_env.text())
+            self.assertFalse(view.btn_open_settings_env.isHidden())
+            self.assertEqual(view.btn_open_settings_env.text(), i18n.tr("builder.open_settings"))
+
+            opened: list[bool] = []
+            view.open_settings_requested.connect(lambda: opened.append(True))
+            view.btn_open_settings_env.click()
+            self.assertEqual(opened, [True])
+
+            # Hero click must not emit prepare or build signals while blocked
+            emitted_prepare: list[object] = []
+            emitted_start: list[object] = []
+            view.prepare_and_build_requested.connect(lambda o, p: emitted_prepare.append((o, p)))
+            view.start_build_requested.connect(lambda o, p: emitted_start.append((o, p)))
+            view._on_hero_button_clicked()
+            self.assertEqual(emitted_prepare, [])
+            self.assertEqual(emitted_start, [])
+
+            # ROCm card reports path unavailable and keeps controls disabled
+            view.set_rocm_versions(["10.0.0"], channel="stable")
+            view.set_rocm_state(
+                current_version=None,
+                previous_version="9.2.0",
+                has_toolchain_python=False,
+                custom_rocm_python=bad_path,
+                custom_rocm_unavailable=True,
+            )
+            self.assertFalse(view.lbl_rocm_custom_override.isHidden())
+            self.assertIn(bad_path, view.lbl_rocm_custom_override.text())
+            self.assertIn("不可用", view.lbl_rocm_custom_override.text())
+            self.assertFalse(view.btn_rocm_install.isEnabled())
+            self.assertFalse(view.btn_rocm_rollback.isEnabled())
+
+            # English retranslation preserves blocked hint, Open Settings label, and ROCm card notice
+            i18n.set_language("en")
+            self.assertIn(bad_path, view.lbl_build_blocked_hint.text())
+            self.assertIn("unavailable", view.lbl_build_blocked_hint.text().lower())
+            self.assertEqual(view.btn_open_settings_env.text(), "Open Settings")
+            self.assertIn("unavailable", view.lbl_rocm_custom_override.text().lower())
+        finally:
+            view.close()
+
+    def test_confirm_dialog_and_main_window_block_prepare_and_build_on_bad_override(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = LauncherPaths(repo_root=Path(tmp), data_dir=Path(tmp) / "data")
+            paths.ensure_dirs()
+            settings = LauncherSettings(language="zh", theme="dark", minimize_to_tray=False)
+            win = MainWindow(paths, settings, enable_background_services=False)
+            try:
+                bad_path = str(Path(tmp) / "missing_rocm" / "python.exe")
+                win.settings.last_run_config = {"preferred_rocm_python": bad_path}
+                blocked_plan = InstallPlan(
+                    data_dir=str(win.paths.data_dir),
+                    toolchain_dir=str(win.paths.data_dir / "toolchain"),
+                    gpu_archs=["gfx1201"],
+                    rocm_version="10.0.0",
+                    components=[
+                        InstallComponentPlan(
+                            id="rocm_sdk",
+                            already_installed=False,
+                            skip_reason="blocked_by_preferred_rocm_python",
+                            stage_key="toolchain.component.rocm_sdk",
+                            blocked=True,
+                            blocked_reason=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                        ),
+                    ],
+                    total_download_bytes=0,
+                    total_disk_bytes=0,
+                    estimated_minutes=0.0,
+                    requires_admin=False,
+                    free_disk_bytes=100 * 1024**3,
+                    disk_space_ok=True,
+                    blocked_reason=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                    blocked_reason_en=f"Your specified ROCm Python is unavailable: {bad_path} (file does not exist)",
+                    blocked_reason_key="builder.rocm.override_blocked",
+                    blocked_path=bad_path,
+                )
+
+                # Confirm dialog shows blocked reason, disables start button, and Open Settings navigates to settings
+                dlg, btn_start = win._build_toolchain_plan_dialog(blocked_plan)
+                try:
+                    self.assertFalse(btn_start.isEnabled())
+                    self.assertTrue(hasattr(dlg, "lbl_blocked"))
+                    self.assertIn(bad_path, dlg.lbl_blocked.text())
+                    self.assertTrue(hasattr(dlg, "btn_open_settings"))
+                    win.set_page(win.stack.indexOf(win.view_builder))
+                    self.assertIs(win.stack.currentWidget(), win.view_builder)
+                    dlg.btn_open_settings.click()
+                    self.assertIs(win.stack.currentWidget(), win.view_settings)
+                finally:
+                    dlg.close()
+
+                # start_toolchain_prepare_and_build must show confirm dialog and never invoke install_toolchain
+                def _run_sync(fn, on_ok=None, on_err=None):
+                    res = fn()
+                    if on_ok is not None:
+                        on_ok(res)
+
+                with (
+                    mock.patch("rdna_launcher.gui.main_window.plan_toolchain_install", return_value=blocked_plan),
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch.object(win, "_show_toolchain_plan_confirm", return_value=False) as m_confirm,
+                    mock.patch("rdna_launcher.gui.main_window.install_toolchain") as m_install,
+                    mock.patch.object(win, "start_self_build") as m_build,
+                ):
+                    win.start_toolchain_prepare_and_build(BuildOptions(gpu_targets=["gfx1201"]), [])
+                    m_confirm.assert_called_once_with(blocked_plan)
+                    m_install.assert_not_called()
+                    m_build.assert_not_called()
+
+                # start_self_build must also refuse when last toolchain report is override-blocked
+                win._last_toolchain = ToolchainReport(
+                    ready=False,
+                    rocm_override_path=bad_path,
+                    rocm_override_error_zh=f"你指定的 ROCm Python 不可用：{bad_path}（文件不存在）",
+                    items=[ToolStatus(name="rocm_sdk_override", status="missing", path=bad_path)],
+                )
+                with mock.patch.object(win, "_run_async") as m_async:
+                    win.start_self_build(BuildOptions(gpu_targets=["gfx1201"]), [])
+                    m_async.assert_not_called()
+
+                # refresh_rocm_card_status marks both missing file and existing-without-ROCm as unavailable
+                existing_no_rocm = Path(tmp) / "plain_python.exe"
+                existing_no_rocm.write_bytes(b"py")
+                for test_path in (bad_path, str(existing_no_rocm)):
+                    win.settings.last_run_config = {"preferred_rocm_python": test_path}
+                    with (
+                        mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                        mock.patch("rdna_launcher.gui.main_window.current_rocm_version", return_value=None),
+                    ):
+                        win.refresh_rocm_card_status()
+                    self.assertFalse(win.view_builder.lbl_rocm_custom_override.isHidden())
+                    self.assertIn(test_path, win.view_builder.lbl_rocm_custom_override.text())
+                    self.assertIn("不可用", win.view_builder.lbl_rocm_custom_override.text())
+                    self.assertFalse(win.view_builder.btn_rocm_install.isEnabled())
+                    self.assertFalse(win.view_builder.btn_rocm_rollback.isEnabled())
+            finally:
+                win.close()
+
 
 if __name__ == "__main__":
     unittest.main()

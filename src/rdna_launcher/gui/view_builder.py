@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 from ..builder.compiler import SUPPORTED_GPU_ARCHS, BuildOptions, resolve_build_shape
 from ..builder.patches import ReleaseManifest
 from ..builder.snapshots import BuildSnapshot
-from ..builder.toolchain import ToolchainReport
+from ..builder.toolchain import ToolStatus, ToolchainReport
 from ..builder.toolchain_installer import DEFAULT_ROCM_VERSION, InstallProgress
 from ..hardware.gpu_detect import ArchRecommendation
 from .i18n import I18n
@@ -90,6 +90,7 @@ def format_gpu_summary(rec: ArchRecommendation) -> str:
 
 
 _FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
+    "rocm_sdk_override": "你指定的 ROCm Python",
     "rocm_sdk": "ROCm（TheRock）Python SDK",
     "rocm_sdk_libraries": "ROCm 运行库（libraries）",
     "_rocm_sdk_core": "ROCm 运行库",
@@ -108,6 +109,7 @@ _FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
 }
 
 _FRIENDLY_TOOL_NAMES_EN: dict[str, str] = {
+    "rocm_sdk_override": "Your Specified ROCm Python",
     "rocm_sdk": "ROCm (TheRock) Python SDK",
     "rocm_sdk_libraries": "ROCm Libraries Package",
     "_rocm_sdk_core": "ROCm Runtime",
@@ -149,6 +151,7 @@ TOOLCHAIN_INSTALL_COMMANDS: dict[str, str] = {
 }
 
 _TOOL_ROLE_I18N_KEYS: dict[str, str] = {
+    "rocm_sdk_override": "builder.tool.role.rocm_sdk",
     "rocm_sdk": "builder.tool.role.rocm_sdk",
     "_rocm_sdk_core": "builder.tool.role.rocm_sdk",
     "_rocm_sdk_devel": "builder.tool.role.rocm_sdk",
@@ -170,22 +173,33 @@ _TOOL_ROLE_I18N_KEYS: dict[str, str] = {
 def format_missing_toolchain_details(report: ToolchainReport, *, is_zh: bool) -> list[dict[str, str]]:
     """Deduplicate missing toolchain items into structured dicts for guidance cards."""
     name_map = _FRIENDLY_TOOL_NAMES_ZH if is_zh else _FRIENDLY_TOOL_NAMES_EN
+    has_override_missing = any(
+        item.status == "missing" and item.name.strip().lower() == "rocm_sdk_override"
+        for item in report.items
+    )
     seen: set[str] = set()
     out: list[dict[str, str]] = []
     for item in report.items:
         if item.status != "missing":
             continue
         key = item.name.strip().lower()
+        if has_override_missing and key == "rocm_sdk":
+            continue
         friendly = name_map.get(key, item.name)
         if friendly in seen:
             continue
         seen.add(friendly)
-        fix = (item.fix_zh if is_zh else item.fix_en) or (item.detail_zh if is_zh else item.detail_en) or ""
+        detail = (item.detail_zh if is_zh else item.detail_en) or ""
+        fix = (item.fix_zh if is_zh else item.fix_en) or ""
+        if key == "rocm_sdk_override" and detail and fix:
+            fix_text = f"{detail} {fix}"
+        else:
+            fix_text = fix or detail
         out.append({
             "key": key,
             "name": friendly,
             "role_key": _TOOL_ROLE_I18N_KEYS.get(key, ""),
-            "fix": fix.strip(),
+            "fix": fix_text.strip(),
             "url": TOOLCHAIN_DOWNLOAD_URLS.get(key, ""),
             "install_cmd": TOOLCHAIN_INSTALL_COMMANDS.get(key, ""),
         })
@@ -249,6 +263,7 @@ class BuildCenterView(QWidget):
     rocm_check_requested = Signal(str)  # channel
     rocm_install_requested = Signal(str, str)  # (channel, version)
     rocm_rollback_requested = Signal()
+    open_settings_requested = Signal()
     import_bin_requested = Signal(str)
     activate_snapshot_requested = Signal(str)
     delete_snapshot_requested = Signal(str, bool)  # (snapshot_id, delete_files)
@@ -278,6 +293,7 @@ class BuildCenterView(QWidget):
         self._rocm_current_version: str | None = None
         self._rocm_previous_version: str | None = None
         self._rocm_custom_python: str = ""
+        self._rocm_custom_unavailable = False
         self._rocm_channel = "stable"
         self._rocm_versions: list[str] = []
 
@@ -413,11 +429,19 @@ class BuildCenterView(QWidget):
         act_row.addLayout(prog_col, 1)
         l_hero.addLayout(act_row)
 
+        blocked_row = QHBoxLayout()
+        blocked_row.setSpacing(10)
         self.lbl_build_blocked_hint = QLabel()
         self.lbl_build_blocked_hint.setObjectName("warningLabel")
         self.lbl_build_blocked_hint.setWordWrap(True)
         self.lbl_build_blocked_hint.setVisible(False)
-        l_hero.addWidget(self.lbl_build_blocked_hint)
+        self.btn_open_settings_env = QPushButton()
+        self.btn_open_settings_env.setProperty("variant", "secondary")
+        self.btn_open_settings_env.clicked.connect(self.open_settings_requested.emit)
+        self.btn_open_settings_env.setVisible(False)
+        blocked_row.addWidget(self.lbl_build_blocked_hint, 1)
+        blocked_row.addWidget(self.btn_open_settings_env, 0, Qt.AlignmentFlag.AlignVCenter)
+        l_hero.addLayout(blocked_row)
 
         # Compact log drawer toggle (collapsed when idle; auto-expands on build/error)
         log_hdr = QHBoxLayout()
@@ -724,11 +748,42 @@ class BuildCenterView(QWidget):
             self._i18n.tr("builder.manual.hide" if checked else "builder.manual.show")
         )
 
+    def _rocm_override_blocked_item(self) -> ToolStatus | None:
+        if self._toolchain is None:
+            return None
+        for item in self._toolchain.items:
+            if item.name == "rocm_sdk_override" and item.status == "missing":
+                return item
+        return None
+
+    def _is_rocm_override_blocked(self) -> bool:
+        return self._toolchain is not None and self._toolchain.rocm_override_blocked
+
+    def _rocm_override_blocked_message(self) -> str:
+        if self._toolchain is None:
+            return ""
+        is_zh = self._i18n.language == "zh"
+        item = self._rocm_override_blocked_item()
+        if is_zh:
+            detail = (self._toolchain.rocm_override_error_zh or (item.detail_zh if item else "")).strip()
+            fix = ((item.fix_zh if item else "") or self._i18n.tr("builder.rocm.override_blocked_fix")).strip()
+        else:
+            detail = (self._toolchain.rocm_override_error_en or (item.detail_en if item else "")).strip()
+            fix = ((item.fix_en if item else "") or self._i18n.tr("builder.rocm.override_blocked_fix")).strip()
+        if detail and fix:
+            sep = "" if detail.endswith(("。", ".", "!", "！")) else ("。" if is_zh else ". ")
+            return f"{detail}{sep}{fix}"
+        if detail:
+            return detail
+        return self._i18n.tr("builder.rocm.override_blocked_short")
+
     def _on_hero_button_clicked(self) -> None:
         if self._installing_toolchain:
             self.cancel_toolchain_install_requested.emit()
         elif self._building:
             self.cancel_build_requested.emit()
+        elif self._is_rocm_override_blocked():
+            return
         elif self._toolchain is not None and not self._toolchain.ready:
             self.prepare_and_build_requested.emit(self.build_options(), self._checked_extra_patches())
         else:
@@ -886,9 +941,19 @@ class BuildCenterView(QWidget):
             self.manual_install_panel.setVisible(False)
         else:
             details = format_missing_toolchain_details(report, is_zh=is_zh)
-            names = ("、" if is_zh else ", ").join(d["name"] for d in details) or "-"
-            self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
-            self.lbl_hero_env.setObjectName("warningLabel")
+            if self._is_rocm_override_blocked():
+                override_item = self._rocm_override_blocked_item()
+                override_detail = (
+                    (report.rocm_override_error_zh or (override_item.detail_zh if override_item else ""))
+                    if is_zh
+                    else (report.rocm_override_error_en or (override_item.detail_en if override_item else ""))
+                )
+                self.lbl_hero_env.setText(override_detail or self._rocm_override_blocked_message())
+                self.lbl_hero_env.setObjectName("warningLabel")
+            else:
+                names = ("、" if is_zh else ", ").join(d["name"] for d in details) or "-"
+                self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
+                self.lbl_hero_env.setObjectName("warningLabel")
             summary_lines: list[str] = []
             for d in details:
                 name = d["name"]
@@ -1083,12 +1148,23 @@ class BuildCenterView(QWidget):
             self.btn_start_build.setProperty("variant", "danger")
             self.btn_start_build.setEnabled(True)
             self.lbl_build_blocked_hint.setVisible(False)
+            self.btn_open_settings_env.setVisible(False)
         elif self._building:
             self.btn_start_build.setText(t("builder.cancel"))
             self.btn_start_build.setToolTip("")
             self.btn_start_build.setProperty("variant", "danger")
             self.btn_start_build.setEnabled(True)
             self.lbl_build_blocked_hint.setVisible(False)
+            self.btn_open_settings_env.setVisible(False)
+        elif self._is_rocm_override_blocked():
+            blocked_msg = self._rocm_override_blocked_message()
+            self.btn_start_build.setText(t("builder.prepare_and_build"))
+            self.btn_start_build.setToolTip(blocked_msg)
+            self.btn_start_build.setProperty("variant", "primary")
+            self.btn_start_build.setEnabled(False)
+            self.lbl_build_blocked_hint.setText(blocked_msg)
+            self.lbl_build_blocked_hint.setVisible(True)
+            self.btn_open_settings_env.setVisible(True)
         else:
             env_incomplete = self._toolchain is not None and not self._toolchain.ready
             if env_incomplete:
@@ -1100,6 +1176,7 @@ class BuildCenterView(QWidget):
             self.btn_start_build.setProperty("variant", "primary")
             self.btn_start_build.setEnabled(True)
             self.lbl_build_blocked_hint.setVisible(False)
+            self.btn_open_settings_env.setVisible(False)
         _repolish(self.btn_start_build)
         self._refresh_rocm_controls()
 
@@ -1164,11 +1241,13 @@ class BuildCenterView(QWidget):
         previous_version: str | None,
         has_toolchain_python: bool,
         custom_rocm_python: str | None = None,
+        custom_rocm_unavailable: bool = False,
     ) -> None:
         self._rocm_current_version = current_version or None
         self._rocm_previous_version = previous_version or None
         self._rocm_has_python = bool(has_toolchain_python)
         self._rocm_custom_python = str(custom_rocm_python or "").strip()
+        self._rocm_custom_unavailable = bool(custom_rocm_unavailable)
         self._refresh_rocm_controls()
 
     def set_rocm_versions(self, versions: list[str], channel: str | None = None) -> None:
@@ -1205,9 +1284,17 @@ class BuildCenterView(QWidget):
 
         has_custom = bool(self._rocm_custom_python)
         if has_custom:
-            self.lbl_rocm_custom_override.setText(
-                t("builder.rocm.custom_override", path=self._rocm_custom_python)
+            custom_unavailable = bool(
+                self._rocm_custom_unavailable
+                or (not self._rocm_has_python)
+                or self._is_rocm_override_blocked()
             )
+            msg_key = (
+                "builder.rocm.custom_override_unavailable"
+                if custom_unavailable
+                else "builder.rocm.custom_override"
+            )
+            self.lbl_rocm_custom_override.setText(t(msg_key, path=self._rocm_custom_python))
             self.lbl_rocm_custom_override.setVisible(True)
             self.lbl_rocm_need_prepare.setVisible(False)
         else:
@@ -1399,6 +1486,7 @@ class BuildCenterView(QWidget):
         self.lbl_hero_gpu_key.setText(t("builder.hero.gpu_label"))
         self.lbl_hero_env_key.setText(t("builder.hero.env_label"))
         self.btn_redetect_gpu.setText(t("builder.hero.redetect"))
+        self.btn_open_settings_env.setText(t("builder.open_settings"))
         self._refresh_hero_button()
         if self._build_state == "idle":
             self.lbl_build_step.setText(t("builder.stage.idle"))

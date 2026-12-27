@@ -93,9 +93,19 @@ class ToolchainReport:
     vcvars64: str | None = None
     hip_path_fallback: str | None = None
     items: list[ToolStatus] = field(default_factory=list)
+    rocm_override_path: str | None = None
+    rocm_override_error_zh: str = ""
+    rocm_override_error_en: str = ""
+
+    @property
+    def rocm_override_blocked(self) -> bool:
+        if self.rocm_override_error_zh or self.rocm_override_error_en:
+            return True
+        return any(i.name == "rocm_sdk_override" and i.status == "missing" for i in self.items)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["rocm_override_blocked"] = self.rocm_override_blocked
         return data
 
 
@@ -150,10 +160,13 @@ def _collect_python_candidates(
     data_dir: Path | str | None = None,
 ) -> list[str]:
     raw: list[str] = []
-    if preferred_rocm_python and str(preferred_rocm_python).strip():
-        raw.append(str(preferred_rocm_python).strip())
+    pref = str(preferred_rocm_python or "").strip()
     has_data_dir = data_dir is not None and bool(str(data_dir).strip())
-    if has_data_dir:
+    if pref:
+        # Strict override: when preferred_rocm_python is set, never fall back to
+        # managed toolchain Python or system Python candidates.
+        raw.append(pref)
+    elif has_data_dir:
         py_name = "python.exe" if os.name == "nt" else "python"
         raw.append(str(Path(data_dir) / "toolchain" / "python" / py_name))
     else:
@@ -373,21 +386,69 @@ def detect_toolchain(
 ) -> ToolchainReport:
     """Probe the local machine for Windows ROCm/HIP self-build tools (read-only)."""
     report = ToolchainReport()
+    pref = str(preferred_rocm_python or "").strip()
+    override_reason_zh = ""
+    override_reason_en = ""
 
     # 1. Python ROCm SDK discovery
     best_probe: dict[str, Any] | None = None
     partial_probe: dict[str, Any] | None = None
-    for py_exe in _collect_python_candidates(preferred_rocm_python, data_dir=data_dir):
-        info = _probe_python_rocm_sdk(py_exe)
-        if not info:
-            continue
-        has_core = bool(info.get("core"))
-        has_devel = bool(info.get("devel"))
-        if has_core and has_devel:
-            best_probe = info
-            break
-        if (has_core or has_devel) and partial_probe is None:
-            partial_probe = info
+    if pref:
+        report.rocm_override_path = pref
+        pref_path = Path(pref)
+        is_file = False
+        is_dir = False
+        try:
+            is_file = pref_path.is_file()
+            is_dir = pref_path.is_dir()
+        except OSError:
+            is_file = False
+            is_dir = False
+        if not is_file:
+            if is_dir:
+                override_reason_zh = "指定的是文件夹而非 Python 可执行文件"
+                override_reason_en = "path is a directory, not a Python executable"
+            else:
+                override_reason_zh = "文件不存在"
+                override_reason_en = "file does not exist"
+        else:
+            try:
+                pref_resolved = str(pref_path.resolve())
+            except OSError:
+                pref_resolved = pref
+            info = _probe_python_rocm_sdk(pref_resolved)
+            if not info:
+                override_reason_zh = "无法运行该 Python"
+                override_reason_en = "failed to run this Python executable"
+            else:
+                has_core = bool(info.get("core"))
+                has_devel = bool(info.get("devel"))
+                if has_core and has_devel:
+                    best_probe = info
+                elif not has_core and not has_devel:
+                    override_reason_zh = "未探测到 ROCm SDK"
+                    override_reason_en = "ROCm SDK not detected"
+                else:
+                    missing_pkgs = []
+                    if not has_core:
+                        missing_pkgs.append("_rocm_sdk_core")
+                    if not has_devel:
+                        missing_pkgs.append("_rocm_sdk_devel")
+                    joined = " / ".join(missing_pkgs)
+                    override_reason_zh = f"缺少 {joined}"
+                    override_reason_en = f"missing {joined}"
+    else:
+        for py_exe in _collect_python_candidates(None, data_dir=data_dir):
+            info = _probe_python_rocm_sdk(py_exe)
+            if not info:
+                continue
+            has_core = bool(info.get("core"))
+            has_devel = bool(info.get("devel"))
+            if has_core and has_devel:
+                best_probe = info
+                break
+            if (has_core or has_devel) and partial_probe is None:
+                partial_probe = info
 
     chosen = best_probe or partial_probe
     if chosen:
@@ -405,9 +466,9 @@ def detect_toolchain(
             report.clangxx = report.clangxx or cxx
 
     has_data_dir = data_dir is not None and bool(str(data_dir).strip())
-    # Fallback to HIP_PATH only in legacy (data_dir=None) discovery mode
+    # Fallback to HIP_PATH only in legacy (data_dir=None, no preferred override) discovery mode
     hip_env = os.environ.get("HIP_PATH", "").strip()
-    if not has_data_dir and not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
+    if not pref and not has_data_dir and not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
         hip_root = Path(hip_env)
         if hip_root.is_dir():
             report.hip_path_fallback = str(hip_root)
@@ -417,6 +478,19 @@ def detect_toolchain(
                 report.clangxx = report.clangxx or cxx
 
     # Record ROCm SDK status items
+    if override_reason_zh:
+        report.rocm_override_error_zh = f"你指定的 ROCm Python 不可用：{pref}（{override_reason_zh}）"
+        report.rocm_override_error_en = f"Your specified ROCm Python is unavailable: {pref} ({override_reason_en})"
+        report.items.append(ToolStatus(
+            name="rocm_sdk_override",
+            status="missing",
+            path=pref,
+            detail_zh=report.rocm_override_error_zh,
+            detail_en=report.rocm_override_error_en,
+            fix_zh="检查路径，或在设置里清空此项以使用启动器自带的 ROCm。",
+            fix_en="Check the path, or clear this setting to use the launcher's built-in ROCm.",
+        ))
+
     if report.rocm_sdk_core and report.rocm_sdk_devel:
         report.items.append(ToolStatus(
             name="rocm_sdk",
@@ -434,6 +508,16 @@ def detect_toolchain(
             detail_en="Python ROCm SDK not found; falling back to HIP_PATH environment variable",
             fix_zh="推荐安装 TheRock/ROCm Python wheel（rocm-sdk-core / rocm-sdk-devel / rocm-sdk-libraries）以隔离环境。",
             fix_en="Install ROCm Python wheels (rocm-sdk-core / rocm-sdk-devel / rocm-sdk-libraries) for isolated builds.",
+        ))
+    elif override_reason_zh:
+        report.items.append(ToolStatus(
+            name="rocm_sdk",
+            status="missing",
+            path=pref,
+            detail_zh=report.rocm_override_error_zh,
+            detail_en=report.rocm_override_error_en,
+            fix_zh="检查路径，或在设置里清空此项以使用启动器自带的 ROCm。",
+            fix_en="Check the path, or clear this setting to use the launcher's built-in ROCm.",
         ))
     else:
         report.items.append(ToolStatus(

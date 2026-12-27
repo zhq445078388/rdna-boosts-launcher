@@ -1828,6 +1828,191 @@ class TestRocmIsolationPolicy(unittest.TestCase):
             self.assertNotIn("rocm_sdk", pending_no_cmake)
             self.assertIn("toolchain_python", pending_no_cmake)
             self.assertIn("cmake_ninja", pending_no_cmake)
+            self.assertFalse(plan_no_cmake.is_blocked)
+
+    def test_preferred_rocm_python_missing_file_does_not_fallback_and_blocks_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "data_dir"
+            tc_py = ti.toolchain_python_exe(dd)
+            tc_py.parent.mkdir(parents=True, exist_ok=True)
+            tc_py.write_bytes(b"tc-py")
+            core, devel, _ = self._create_fake_rocm_layout(dd, "tc")
+
+            missing_pref = str(root / "missing_rocm" / ("python.exe" if os.name == "nt" else "python"))
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == tc_py.resolve():
+                    return {
+                        "python": str(tc_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                self.assertEqual(
+                    toolchain_mod._collect_python_candidates(missing_pref, data_dir=dd),
+                    [],
+                )
+                report = detect_toolchain(preferred_rocm_python=missing_pref, data_dir=dd)
+                managed_report = detect_toolchain(data_dir=dd)
+
+            self.assertIsNone(report.rocm_python)
+            self.assertIsNone(report.rocm_sdk_core)
+            self.assertIsNone(report.rocm_sdk_devel)
+            self.assertFalse(report.ready)
+            self.assertTrue(report.rocm_override_blocked)
+            override_item = next(
+                (i for i in report.items if i.name == "rocm_sdk_override"),
+                None,
+            )
+            self.assertIsNotNone(override_item)
+            assert override_item is not None
+            self.assertEqual(override_item.status, "missing")
+            self.assertIn(missing_pref, override_item.detail_zh)
+            self.assertIn("不可用", override_item.detail_zh)
+            self.assertIn("清空", override_item.fix_zh)
+            self.assertIn(missing_pref, override_item.detail_en)
+            self.assertIn("clear", override_item.fix_en.lower())
+
+            self.assertFalse(
+                ti.is_component_usable("rocm_sdk", dd, report, preferred_rocm_python=missing_pref)
+            )
+            # Even if a report from managed toolchain Python is supplied, strict override rejects it
+            self.assertFalse(
+                ti.is_component_usable("rocm_sdk", dd, managed_report, preferred_rocm_python=missing_pref)
+            )
+
+            plan = ti.plan_toolchain_install(
+                dd,
+                report=report,
+                gpu_archs=["gfx1201"],
+                preferred_rocm_python=missing_pref,
+            )
+            self.assertTrue(plan.is_blocked)
+            self.assertIn(missing_pref, plan.blocked_reason)
+            self.assertEqual(plan.blocked_reason_key, "builder.rocm.override_blocked")
+            rocm_comp = next(c for c in plan.components if c.id == "rocm_sdk")
+            self.assertTrue(rocm_comp.blocked)
+            self.assertFalse(rocm_comp.already_installed)
+            self.assertEqual(rocm_comp.skip_reason, "blocked_by_preferred_rocm_python")
+            self.assertNotIn("rocm_sdk", [c.id for c in plan.pending_components])
+
+            res = ti.install_toolchain(plan)
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.failed_component, "rocm_sdk")
+
+    def test_preferred_rocm_python_exists_without_rocm_does_not_fallback_and_blocks_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "data_dir"
+            tc_py = ti.toolchain_python_exe(dd)
+            tc_py.parent.mkdir(parents=True, exist_ok=True)
+            tc_py.write_bytes(b"tc-py")
+            core, devel, _ = self._create_fake_rocm_layout(dd, "tc")
+
+            no_rocm_py = root / "plain_python" / ("python.exe" if os.name == "nt" else "python")
+            no_rocm_py.parent.mkdir(parents=True, exist_ok=True)
+            no_rocm_py.write_bytes(b"plain-py")
+
+            def _fake_probe_no_rocm(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == tc_py.resolve():
+                    return {
+                        "python": str(tc_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                if Path(exe).resolve() == no_rocm_py.resolve():
+                    return {
+                        "python": str(no_rocm_py.resolve()),
+                        "core": None,
+                        "devel": None,
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe_no_rocm),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report = detect_toolchain(preferred_rocm_python=str(no_rocm_py), data_dir=dd)
+
+            self.assertIsNone(report.rocm_python)
+            self.assertFalse(report.ready)
+            self.assertTrue(report.rocm_override_blocked)
+            override_item = next(i for i in report.items if i.name == "rocm_sdk_override")
+            self.assertEqual(override_item.status, "missing")
+            self.assertIn(str(no_rocm_py), override_item.detail_zh)
+            self.assertFalse(
+                ti.is_component_usable("rocm_sdk", dd, report, preferred_rocm_python=str(no_rocm_py))
+            )
+
+            plan = ti.plan_toolchain_install(
+                dd,
+                report=report,
+                gpu_archs=["gfx1201"],
+                preferred_rocm_python=str(no_rocm_py),
+            )
+            self.assertTrue(plan.is_blocked)
+            self.assertNotIn("rocm_sdk", [c.id for c in plan.pending_components])
+            rocm_comp = next(c for c in plan.components if c.id == "rocm_sdk")
+            self.assertTrue(rocm_comp.blocked)
+
+            # Also verify unrunnable preferred Python (probe returns None) does not fall back
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", return_value=None),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report_unrunnable = detect_toolchain(preferred_rocm_python=str(no_rocm_py), data_dir=dd)
+            self.assertTrue(report_unrunnable.rocm_override_blocked)
+            self.assertIsNone(report_unrunnable.rocm_python)
+
+    def test_preferred_rocm_python_empty_preserves_managed_toolchain_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            tc_py = ti.toolchain_python_exe(dd)
+            tc_py.parent.mkdir(parents=True, exist_ok=True)
+            tc_py.write_bytes(b"tc-py")
+            core, devel, _ = self._create_fake_rocm_layout(dd, "tc")
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == tc_py.resolve():
+                    return {
+                        "python": str(tc_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                for empty_val in (None, "", "   "):
+                    report = detect_toolchain(preferred_rocm_python=empty_val, data_dir=dd)
+                    self.assertFalse(report.rocm_override_blocked)
+                    self.assertEqual(Path(report.rocm_python or "").resolve(), tc_py.resolve())
+                    self.assertTrue(ti.is_component_usable("rocm_sdk", dd, report, preferred_rocm_python=empty_val))
+                    plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"], preferred_rocm_python=empty_val)
+                    self.assertFalse(plan.is_blocked)
+                    rocm_comp = next(c for c in plan.components if c.id == "rocm_sdk")
+                    self.assertTrue(rocm_comp.already_installed)
+                    self.assertFalse(rocm_comp.blocked)
 
     def test_legacy_detect_toolchain_without_data_dir_still_scans_system(self) -> None:
         with tempfile.TemporaryDirectory() as td:

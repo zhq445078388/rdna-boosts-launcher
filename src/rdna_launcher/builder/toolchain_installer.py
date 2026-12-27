@@ -219,6 +219,8 @@ class InstallComponentPlan:
     estimated_minutes: float = 0.0
     requires_admin: bool = False
     stage_key: str = ""
+    blocked: bool = False
+    blocked_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -239,14 +241,28 @@ class InstallPlan:
     requires_admin: bool
     free_disk_bytes: int | None
     disk_space_ok: bool
+    blocked_reason: str = ""
+    blocked_reason_en: str = ""
+    blocked_reason_key: str = ""
+    blocked_path: str = ""
 
     @property
     def pending_components(self) -> list[InstallComponentPlan]:
-        return [c for c in self.components if not c.already_installed]
+        return [c for c in self.components if not c.already_installed and not c.blocked]
+
+    @property
+    def is_blocked(self) -> bool:
+        return bool(
+            self.blocked_reason
+            or self.blocked_reason_en
+            or self.blocked_reason_key
+            or any(c.blocked for c in self.components)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["pending_component_ids"] = [c.id for c in self.pending_components]
+        data["is_blocked"] = self.is_blocked
         return data
 
 
@@ -566,14 +582,14 @@ def _is_allowed_rocm_python(
     data_dir: Path,
     preferred_rocm_python: str | None = None,
 ) -> bool:
-    """Return True only if ``rocm_python`` is the managed toolchain Python or explicit preferred Python."""
+    """Return True only if ``rocm_python`` matches the explicit preferred Python (when set) or managed toolchain Python."""
     if not rocm_python or not str(rocm_python).strip():
         return False
     target_key = _norm_path_key(rocm_python)
-    allowed_keys = {_norm_path_key(toolchain_python_exe(data_dir))}
-    if preferred_rocm_python and str(preferred_rocm_python).strip():
-        allowed_keys.add(_norm_path_key(str(preferred_rocm_python).strip()))
-    return target_key in allowed_keys
+    pref = str(preferred_rocm_python or "").strip()
+    if pref:
+        return target_key == _norm_path_key(pref)
+    return target_key == _norm_path_key(toolchain_python_exe(data_dir))
 
 
 def is_component_usable(
@@ -674,17 +690,41 @@ def plan_toolchain_install(
     completed_set = set(state.get("completed_components") or [])
     archs = _normalize_gpu_archs(gpu_archs)
     ver = str(rocm_version or DEFAULT_ROCM_VERSION).strip() or DEFAULT_ROCM_VERSION
+    pref = str(preferred_rocm_python or "").strip()
 
     has_git = is_component_usable("mingit", dd, tc_report)
     has_cmake_ninja = is_component_usable("cmake_ninja", dd, tc_report)
     has_rocm = is_component_usable(
         "rocm_sdk", dd, tc_report, preferred_rocm_python=preferred_rocm_python
     )
+    rocm_override_blocked = bool((pref and not has_rocm) or tc_report.rocm_override_blocked)
+    blocked_path = ""
+    blocked_reason = ""
+    blocked_reason_en = ""
+    blocked_reason_key = ""
+    if rocm_override_blocked:
+        blocked_path = pref or (tc_report.rocm_override_path or "")
+        override_item = next(
+            (i for i in tc_report.items if i.name == "rocm_sdk_override" and i.status == "missing"),
+            None,
+        )
+        blocked_reason = (
+            tc_report.rocm_override_error_zh
+            or (override_item.detail_zh if override_item else "")
+            or f"你指定的 ROCm Python 不可用：{blocked_path}"
+        )
+        blocked_reason_en = (
+            tc_report.rocm_override_error_en
+            or (override_item.detail_en if override_item else "")
+            or f"Your specified ROCm Python is unavailable: {blocked_path}"
+        )
+        blocked_reason_key = "builder.rocm.override_blocked"
+
     has_vs = is_component_usable("vs_buildtools", dd, tc_report)
     has_tc_python_file = is_component_usable("toolchain_python", dd, tc_report)
-    # Only skip toolchain Python when both cmake+ninja and an allowed ROCm SDK
-    # (managed toolchain Python or explicitly specified preferred_rocm_python) are usable.
-    need_tc_python = not (has_cmake_ninja and has_rocm)
+    # Only install toolchain Python when needed for cmake/ninja or for managed ROCm SDK.
+    # When preferred_rocm_python blocks rocm_sdk, never auto-install bundled ROCm.
+    need_tc_python = (not has_cmake_ninja) or (not has_rocm and not rocm_override_blocked)
     has_tc_python = (not need_tc_python) or has_tc_python_file
 
     usable_map: dict[ComponentId, bool] = {
@@ -703,7 +743,14 @@ def plan_toolchain_install(
 
     for comp_id in INSTALL_ORDER:
         est = _COMPONENT_ESTIMATES[comp_id]
-        if usable_map[comp_id]:
+        comp_blocked = False
+        comp_blocked_reason = ""
+        if comp_id == "rocm_sdk" and rocm_override_blocked:
+            already = False
+            comp_blocked = True
+            reason = "blocked_by_preferred_rocm_python"
+            comp_blocked_reason = blocked_reason
+        elif usable_map[comp_id]:
             already = True
             reason = "state_completed" if (comp_id in completed_set and comp_id in ("mingit", "toolchain_python") and not getattr(tc_report, "git" if comp_id == "mingit" else "rocm_python", None)) else "detected"
         else:
@@ -711,10 +758,11 @@ def plan_toolchain_install(
             already = False
             reason = ""
 
-        dl_b = 0 if already else int(est["download_bytes"])
-        disk_b = 0 if already else int(est["disk_bytes"])
-        mins = 0.0 if already else float(est["minutes"])
-        admin = False if already else bool(est["requires_admin"])
+        skip_install = already or comp_blocked
+        dl_b = 0 if skip_install else int(est["download_bytes"])
+        disk_b = 0 if skip_install else int(est["disk_bytes"])
+        mins = 0.0 if skip_install else float(est["minutes"])
+        admin = False if skip_install else bool(est["requires_admin"])
 
         total_dl += dl_b
         total_disk += disk_b
@@ -731,6 +779,8 @@ def plan_toolchain_install(
                 estimated_minutes=mins,
                 requires_admin=admin,
                 stage_key=str(est["stage_key"]),
+                blocked=comp_blocked,
+                blocked_reason=comp_blocked_reason,
             )
         )
 
@@ -750,6 +800,10 @@ def plan_toolchain_install(
         requires_admin=requires_admin,
         free_disk_bytes=free_bytes,
         disk_space_ok=disk_ok,
+        blocked_reason=blocked_reason,
+        blocked_reason_en=blocked_reason_en,
+        blocked_reason_key=blocked_reason_key,
+        blocked_path=blocked_path,
     )
 
 
@@ -2852,6 +2906,13 @@ def install_toolchain(
     dd = Path(plan.data_dir)
     toolchain_root(dd).mkdir(parents=True, exist_ok=True)
     toolchain_downloads_dir(dd).mkdir(parents=True, exist_ok=True)
+
+    if plan.is_blocked:
+        return InstallResult(
+            status="failed",
+            failed_component="rocm_sdk",
+            error=plan.blocked_reason or "Toolchain installation is blocked by an unavailable preferred ROCm Python path",
+        )
 
     if enforce_disk_space and not plan.disk_space_ok:
         return InstallResult(
