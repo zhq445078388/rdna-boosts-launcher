@@ -70,12 +70,12 @@ class _FakeHTTPResponse:
         self._buf.close()
 
 
-def _make_zip(path: Path, files: dict[str, bytes]) -> str:
+def _make_zip(path: Path, files: dict[str, bytes]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for arc, data in files.items():
             zf.writestr(arc, data)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return path
 
 
 def _make_disk_report(
@@ -225,55 +225,101 @@ class TestResumableDownload(unittest.TestCase):
 
 
 class TestMinGitAndPythonInstall(unittest.TestCase):
-    def test_mingit_sha256_mismatch_raises_and_does_not_extract(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dd = Path(td)
-            src_zip = dd / "source_mingit.zip"
-            _make_zip(src_zip, {"cmd/git.exe": b"fake-git"})
-            bad_sha = "0" * 64
-
-            release_json = json.dumps({
-                "body": f"Filename | SHA-256\nMinGit-2.47.1-64-bit.zip | {bad_sha}\n",
-                "assets": [
-                    {
-                        "name": "MinGit-2.47.1-64-bit.zip",
-                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
-                        "size": src_zip.stat().st_size,
-                    }
-                ],
-            })
-
-            def _fake_dl(url: str, dest: Path, **_kw: object) -> Path:
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                Path(dest).write_bytes(src_zip.read_bytes())
-                return Path(dest)
-
-            plan = ti.plan_toolchain_install(dd, report=ToolchainReport(), gpu_archs=["gfx1201"])
-            with (
-                mock.patch.object(ti, "_http_get_text", return_value=release_json),
-                mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
-            ):
-                res = ti.install_toolchain(plan)
-
-            self.assertEqual(res.status, "failed")
-            self.assertEqual(res.failed_component, "mingit")
-            self.assertIn("SHA-256 mismatch", res.error)
-            self.assertFalse((dd / "toolchain" / "git" / "cmd" / "git.exe").exists())
-
-    def test_mingit_missing_sha_in_release_notes_fails_strictly(self) -> None:
+    def test_resolve_mingit_release_without_sha_returns_3_tuple(self) -> None:
         release_json = json.dumps({
             "body": "No checksums listed here.",
             "assets": [
                 {
                     "name": "MinGit-2.47.1-64-bit.zip",
                     "browser_download_url": ti.MINGIT_RELEASES_API_URL,
-                    "size": 100,
+                    "size": 12345,
                 }
             ],
         })
         with mock.patch.object(ti, "_http_get_text", return_value=release_json):
-            with self.assertRaises(ti.ChecksumMismatchError):
-                ti.resolve_mingit_release()
+            res = ti.resolve_mingit_release()
+        self.assertEqual(
+            res,
+            ("MinGit-2.47.1-64-bit.zip", ti.MINGIT_RELEASES_API_URL, 12345),
+        )
+
+    def test_install_flow_skips_powershell_and_hashing(self) -> None:
+        import inspect
+        from rdna_launcher import builder as builder_pkg
+
+        for removed in (
+            "verify_authenticode_microsoft",
+            "parse_mingit_sha256",
+            "DEFAULT_PYTHON_EMBED_SHA256",
+            "ChecksumMismatchError",
+        ):
+            self.assertFalse(hasattr(ti, removed), f"{removed} should be removed from toolchain_installer")
+            self.assertFalse(hasattr(builder_pkg, removed), f"{removed} should be removed from builder")
+        self.assertFalse(hasattr(ti.InstallerConfig(), "python_embed_sha256"))
+        self.assertNotIn("expected_sha256", inspect.signature(ti.download_file_resumable).parameters)
+
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            mingit_zip = _make_zip(dd / "src_mingit.zip", {"cmd/git.exe": b"fake-git"})
+            py_zip = _make_zip(
+                dd / "src_py.zip",
+                {"python.exe": b"fake-py", "python311._pth": b"python311.zip\n.\n#import site\n"},
+            )
+            release_json = json.dumps({
+                "body": "Release notes without hashes.",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": mingit_zip.stat().st_size,
+                    }
+                ],
+            })
+
+            def _fake_dl(url: str, dest: Path, **_kw: object) -> Path:
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                if "MinGit" in str(dest):
+                    Path(dest).write_bytes(mingit_zip.read_bytes())
+                elif "python-" in str(dest):
+                    Path(dest).write_bytes(py_zip.read_bytes())
+                elif "get-pip.py" in str(dest):
+                    Path(dest).write_bytes(b"# fake get-pip\n")
+                else:
+                    Path(dest).write_bytes(b"fake-vs-exe")
+                return Path(dest)
+
+            seen_run_cmds: list[list[str]] = []
+
+            def _fake_subprocess_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+                seen_run_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            full_plan = ti.plan_toolchain_install(dd, report=ToolchainReport(), gpu_archs=["gfx1201"])
+            for c in full_plan.components:
+                if c.id in ("cmake_ninja", "rocm_sdk"):
+                    c.already_installed = True
+                    c.skip_reason = "detected"
+
+            vs_ready = _make_disk_report(dd, vs=True)
+            with (
+                mock.patch.object(ti, "_http_get_text", return_value=release_json),
+                mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
+                mock.patch.object(ti, "_run_subprocess", return_value=(0, "ok")),
+                mock.patch.object(ti, "_shell_execute_runas", return_value=0) as mock_runas,
+                mock.patch.object(ti, "detect_toolchain", return_value=vs_ready),
+                mock.patch.object(ti.subprocess, "run", side_effect=_fake_subprocess_run),
+                mock.patch.object(hashlib, "sha256", side_effect=AssertionError("hashlib.sha256 must not be called")),
+            ):
+                res = ti.install_toolchain(full_plan)
+
+            self.assertEqual(res.status, "succeeded")
+            self.assertEqual(res.completed_components, ["mingit", "toolchain_python", "vs_buildtools"])
+            mock_runas.assert_called_once()
+            for cmd in seen_run_cmds:
+                self.assertFalse(
+                    any("powershell" in str(arg).lower() for arg in cmd),
+                    f"PowerShell must not be called during install: {cmd}",
+                )
 
     def test_checkpoint_resume_skips_completed_and_runs_remaining(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -371,7 +417,6 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
 
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
-                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(
                     ti,
                     "_shell_execute_runas",
@@ -406,7 +451,6 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
             vs_ready = _make_disk_report(dd, vs=True)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
-                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=0),
                 mock.patch.object(ti, "detect_toolchain", return_value=vs_ready),
             ):
@@ -421,7 +465,6 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
             plan = self._plan_vs_only(dd)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
-                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=3010),
             ):
                 res = ti.install_toolchain(plan)
@@ -436,7 +479,6 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
             plan = self._plan_vs_only(dd)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
-                mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
                 mock.patch.object(ti, "_shell_execute_runas", return_value=1603),
             ):
                 res = ti.install_toolchain(plan)
@@ -659,9 +701,9 @@ class TestP1AndP2Regressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dd = Path(td)
             src_zip = dd / "incomplete_mingit.zip"
-            good_sha = _make_zip(src_zip, {"README.txt": b"no git exe here"})
+            _make_zip(src_zip, {"README.txt": b"no git exe here"})
             release_json = json.dumps({
-                "body": f"MinGit-2.47.1-64-bit.zip | {good_sha}\n",
+                "body": "Release notes",
                 "assets": [
                     {
                         "name": "MinGit-2.47.1-64-bit.zip",
@@ -828,70 +870,6 @@ class TestP1AndP2Regressions(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), b"FRESH_BINARY")
             self.assertFalse(meta.exists())
 
-    def test_p2_1_python_embed_sha256_mismatch_fails_when_configured(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dd = Path(td)
-            src_zip = dd / "py_embed.zip"
-            _make_zip(src_zip, {"python.exe": b"fake-py", "python311._pth": b"#import site\n"})
-            cfg = ti.InstallerConfig(python_embed_sha256="f" * 64)
-            report = _make_disk_report(dd, git=True, vs=True)
-            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
-
-            class _FakeOpener:
-                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
-                    data = src_zip.read_bytes()
-                    return _FakeHTTPResponse(
-                        data, status=200, headers={"Content-Length": str(len(data))}
-                    )
-
-            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
-                res = ti.install_toolchain(plan, config=cfg)
-
-            self.assertEqual(res.status, "failed")
-            self.assertEqual(res.failed_component, "toolchain_python")
-            self.assertIn("SHA-256", res.error)
-            self.assertFalse(ti.toolchain_python_exe(dd).exists())
-
-    def test_p2_1_vs_buildtools_rejects_unsigned_and_non_microsoft_signature(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dd = Path(td)
-            report = _make_disk_report(dd, rocm=True, cmake_ninja=True, git=True)
-            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
-
-            def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                Path(dest).write_bytes(b"fake-vs-exe")
-                return Path(dest)
-
-            for ps_payload in (
-                {"Status": "NotSigned", "StatusMessage": "Not signed", "Subject": ""},
-                {
-                    "Status": "Valid",
-                    "StatusMessage": "Valid",
-                    "Subject": "CN=Evil Corp, O=Evil Corp, C=US",
-                },
-            ):
-                fake_proc = subprocess.CompletedProcess(
-                    args=["powershell"],
-                    returncode=0,
-                    stdout=json.dumps(ps_payload),
-                    stderr="",
-                )
-                with (
-                    mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
-                    mock.patch.object(ti.subprocess, "run", return_value=fake_proc) as mock_run,
-                    mock.patch.object(ti, "_shell_execute_runas") as mock_runas,
-                ):
-                    res = ti.install_toolchain(plan)
-
-                self.assertEqual(res.status, "failed")
-                self.assertEqual(res.failed_component, "vs_buildtools")
-                mock_runas.assert_not_called()
-                mock_run.assert_called_once()
-                cmd_arg = mock_run.call_args[0][0]
-                self.assertIsInstance(cmd_arg, list)
-                self.assertFalse(mock_run.call_args[1].get("shell", False))
-
     def test_p2_1_resumable_download_resets_when_accept_ranges_none_or_cr_mismatch(self) -> None:
         for bad_headers in (
             {
@@ -943,89 +921,8 @@ class TestP1AndP2Regressions(unittest.TestCase):
                 self.assertNotIn("Range", calls[1])
                 self.assertEqual(dest.read_bytes(), b"CLEAN_SCRIPT")
 
-    def test_p2_1_vs_buildtools_accepts_valid_microsoft_signature(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dd = Path(td)
-            report = _make_disk_report(dd, rocm=True, cmake_ninja=True, git=True)
-            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
-
-            def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
-                Path(dest).parent.mkdir(parents=True, exist_ok=True)
-                Path(dest).write_bytes(b"fake-vs-exe")
-                return Path(dest)
-
-            valid_proc = subprocess.CompletedProcess(
-                args=["powershell"],
-                returncode=0,
-                stdout=json.dumps({
-                    "Status": "Valid",
-                    "StatusMessage": "Signature verified.",
-                    "Subject": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
-                }),
-                stderr="",
-            )
-            vs_ready = _make_disk_report(dd, vs=True)
-            with (
-                mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
-                mock.patch.object(ti.subprocess, "run", return_value=valid_proc) as mock_run,
-                mock.patch.object(ti, "_shell_execute_runas", return_value=0) as mock_runas,
-                mock.patch.object(ti, "detect_toolchain", return_value=vs_ready),
-            ):
-                res = ti.install_toolchain(plan)
-
-            self.assertEqual(res.status, "succeeded")
-            mock_run.assert_called_once()
-            mock_runas.assert_called_once()
-
 
 class TestRound2ReviewRegressions(unittest.TestCase):
-    def test_r2_p1_authenticode_strict_o_and_rdn_parsing(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            exe = Path(td) / "vs_BuildTools.exe"
-            exe.write_bytes(b"fake-vs-exe")
-
-            def _run_verify(status: str, subject: str) -> None:
-                fake_proc = subprocess.CompletedProcess(
-                    args=["powershell"],
-                    returncode=0,
-                    stdout=json.dumps({
-                        "Status": status,
-                        "StatusMessage": status,
-                        "Subject": subject,
-                    }),
-                    stderr="",
-                )
-                with mock.patch.object(ti.subprocess, "run", return_value=fake_proc):
-                    ti.verify_authenticode_microsoft(exe)
-
-            # Should pass: Status == "Valid" and parsed O == "Microsoft Corporation"
-            for valid_subject in (
-                "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
-                'CN="Microsoft Corporation", O="Microsoft Corporation", L=Redmond, C=US',
-                r'CN=Microsoft\, Build, O="Microsoft Corporation", L=Redmond, C=US',
-            ):
-                _run_verify("Valid", valid_subject)
-
-            # Should reject: non-Valid status
-            for bad_status in ("NotSigned", "HashMismatch", "UnknownError", "valid"):
-                with self.assertRaises(ti.ToolchainInstallError, msg=f"status={bad_status}"):
-                    _run_verify(
-                        bad_status,
-                        "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
-                    )
-
-            # Should reject: O not strictly equal to "Microsoft Corporation" or spoofed via quotes/escapes
-            for bad_subject in (
-                "O=Microsoft Evil Corp",
-                "CN=Microsoft Corporation, O=Microsoft Evil Corp, L=Redmond, C=US",
-                'CN="Evil, O=Microsoft Corporation", O=Evil Corp, C=US',
-                r"CN=Evil\, O=Microsoft Corporation, O=Evil Corp, C=US",
-                r"CN=Microsoft Corporation, O=Microsoft\, Corporation, C=US",
-                "CN=Microsoft Corporation, L=Redmond, C=US",
-            ):
-                with self.assertRaises(ti.ToolchainInstallError, msg=f"subject={bad_subject}"):
-                    _run_verify("Valid", bad_subject)
-
     def test_r2_p2_pep503_trailing_zero_normalization_order_independent(self) -> None:
         links = [
             '<a href="rocm-10.0.tar.gz">rocm-10.0.tar.gz</a>',

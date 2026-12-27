@@ -2,7 +2,7 @@
 
 Installs isolated build dependencies under ``<DataDir>\\toolchain\\`` without
 modifying system PATH or touching any existing system Python installation:
-  1. MinGit (64-bit official zip from git-for-windows, SHA-256 verified)
+  1. MinGit (64-bit official zip from git-for-windows)
   2. Toolchain Python (isolated Python 3.11.9 embeddable + site + pip/setuptools/wheel)
   3. CMake & Ninja (installed into toolchain Python via pip)
   4. ROCm (TheRock) Python SDK (default pinned to 10.0.0 stable + ``rocm-sdk init``)
@@ -36,7 +36,6 @@ import uuid
 import zipfile
 
 from ..core.procman import _CREATE_NO_WINDOW, _tree_kill_pid
-from ..hardware.rocm_runtime import sha256_file
 from ..models.downloader import (
     _build_opener,
     _parse_content_range,
@@ -80,10 +79,6 @@ DEFAULT_PYTHON_EMBED_URL = (
     f"https://www.python.org/ftp/python/{DEFAULT_PYTHON_VERSION}/"
     f"python-{DEFAULT_PYTHON_VERSION}-embed-amd64.zip"
 )
-# SHA-256 for python-3.11.9-embed-amd64.zip. python.org publishes only MD5
-# (6d9aa08531d48fcc261ba667e2df17c4) for this file; the SHA-256 below was computed
-# from an official download whose MD5 matched that published value.
-DEFAULT_PYTHON_EMBED_SHA256 = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b"
 DEFAULT_GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 
 ROCM_STABLE_INDEX_URL = "https://stable.repo.amd.com/rocm/whl-next/"
@@ -154,7 +149,6 @@ _CHUNK_SIZE = 512 * 1024  # 512 KiB
 _PROGRESS_INTERVAL_S = 0.15
 _USER_AGENT = "rdna-boosts-launcher/0.1"
 _GFX_ARCH_RE = re.compile(r"^gfx[0-9a-f]+$")
-_SHA256_HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 _PEP440_VERSION_RE = re.compile(
     r"""^\s*v?
@@ -194,10 +188,6 @@ _PEP440_VERSION_RE = re.compile(
 
 class ToolchainInstallError(RuntimeError):
     """Base error for automated toolchain installation or ROCm version changes."""
-
-
-class ChecksumMismatchError(ToolchainInstallError):
-    """Raised when a required SHA-256 digest is missing or does not match."""
 
 
 class InstallCancelledError(ToolchainInstallError):
@@ -333,7 +323,6 @@ class InstallerConfig:
     """Overridable endpoints and package parameters for ``install_toolchain``."""
 
     python_embed_url: str = DEFAULT_PYTHON_EMBED_URL
-    python_embed_sha256: str = DEFAULT_PYTHON_EMBED_SHA256
     get_pip_url: str = DEFAULT_GET_PIP_URL
     mingit_releases_api_url: str = MINGIT_RELEASES_API_URL
     rocm_index_url: str = ROCM_STABLE_INDEX_URL
@@ -702,7 +691,6 @@ def download_file_resumable(
     *,
     proxy_url: str = "",
     expected_bytes: int = 0,
-    expected_sha256: str = "",
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 60.0,
@@ -715,24 +703,15 @@ def download_file_resumable(
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     meta_path = _part_meta_path(part)
-    want_sha = str(expected_sha256 or "").strip().lower()
 
-    # If the final file already exists and satisfies expected_bytes (and SHA-256 if configured), reuse it.
+    # If the final file already exists and satisfies expected_bytes, reuse it.
     if dest.is_file():
         actual_size = dest.stat().st_size
         size_ok = actual_size > 0 and (expected_bytes <= 0 or actual_size == expected_bytes)
         if size_ok:
-            if want_sha:
-                if sha256_file(dest).lower() == want_sha:
-                    if progress_cb:
-                        progress_cb(actual_size, actual_size)
-                    return dest
-                dest.unlink(missing_ok=True)
-                _cleanup_part(part, meta_path)
-            else:
-                if progress_cb:
-                    progress_cb(actual_size, actual_size)
-                return dest
+            if progress_cb:
+                progress_cb(actual_size, actual_size)
+            return dest
 
     existing = part.stat().st_size if part.is_file() else 0
     meta: dict[str, Any] | None = None
@@ -785,13 +764,6 @@ def download_file_resumable(
                 and (expected_bytes <= 0 or existing == expected_bytes)
             )
             if total_ok and etag_ok and lm_ok:
-                if want_sha:
-                    actual_sha = sha256_file(part).lower()
-                    if actual_sha != want_sha:
-                        _cleanup_part(part, meta_path)
-                        raise ChecksumMismatchError(
-                            f"SHA-256 mismatch for {dest.name}: expected {want_sha}, got {actual_sha}"
-                        )
                 os.replace(part, dest)
                 meta_path.unlink(missing_ok=True)
                 if progress_cb:
@@ -803,7 +775,6 @@ def download_file_resumable(
                 dest,
                 proxy_url=proxy_url,
                 expected_bytes=expected_bytes,
-                expected_sha256=expected_sha256,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 timeout=timeout,
@@ -908,7 +879,6 @@ def download_file_resumable(
             dest,
             proxy_url=proxy_url,
             expected_bytes=expected_bytes,
-            expected_sha256=expected_sha256,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             timeout=timeout,
@@ -922,13 +892,6 @@ def download_file_resumable(
         raise ToolchainInstallError(
             f"Incomplete download for {dest.name}: got {offset} / {target_total} bytes"
         )
-    if want_sha:
-        actual_sha = sha256_file(part).lower()
-        if actual_sha != want_sha:
-            _cleanup_part(part, meta_path)
-            raise ChecksumMismatchError(
-                f"SHA-256 mismatch for {dest.name}: expected {want_sha}, got {actual_sha}"
-            )
     os.replace(part, dest)
     meta_path.unlink(missing_ok=True)
     if progress_cb:
@@ -1229,32 +1192,18 @@ def _run_subprocess(
 
 
 # ---------------------------------------------------------------------------
-# MinGit Resolution & Verification
+# MinGit Resolution
 # ---------------------------------------------------------------------------
-
-def parse_mingit_sha256(release_body: str, asset_name: str) -> str | None:
-    """Extract the 64-hex SHA-256 digest for ``asset_name`` from GitHub release notes."""
-    if not release_body or not asset_name:
-        return None
-    needle = asset_name.lower()
-    for line in release_body.splitlines():
-        if needle in line.lower():
-            m = _SHA256_HEX_RE.search(line)
-            if m:
-                return m.group(1).lower()
-    return None
-
 
 def resolve_mingit_release(
     *,
     api_url: str = MINGIT_RELEASES_API_URL,
     proxy_url: str = "",
     timeout: float = 30.0,
-) -> tuple[str, str, str, int]:
+) -> tuple[str, str, int]:
     """Query GitHub latest release API for 64-bit MinGit asset.
 
-    Returns ``(asset_name, download_url, expected_sha256, size_bytes)``.
-    Raises ``ChecksumMismatchError`` if the SHA-256 cannot be parsed from release notes.
+    Returns ``(asset_name, download_url, size_bytes)``.
     """
     text = _http_get_text(
         api_url,
@@ -1290,13 +1239,7 @@ def resolve_mingit_release(
         raise ToolchainInstallError(f"Missing browser_download_url for {asset_name}")
     size_bytes = int(chosen.get("size") or 0)
 
-    body = str(payload.get("body") or "")
-    expected_sha = parse_mingit_sha256(body, asset_name)
-    if not expected_sha:
-        raise ChecksumMismatchError(
-            f"SHA-256 checksum for {asset_name} not found in release notes; refusing unverified download."
-        )
-    return asset_name, dl_url, expected_sha, size_bytes
+    return asset_name, dl_url, size_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1915,168 +1858,6 @@ def _shell_execute_runas(
             pass
 
 
-def _unescape_x509_value(raw_val: str) -> str:
-    val = raw_val.strip()
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
-        out: list[str] = []
-        i = 0
-        n = len(inner)
-        while i < n:
-            ch = inner[i]
-            if ch == '\\' and i + 1 < n:
-                out.append(inner[i + 1])
-                i += 2
-            elif ch == '"' and i + 1 < n and inner[i + 1] == '"':
-                out.append('"')
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-        return "".join(out).strip()
-    out = []
-    i = 0
-    n = len(val)
-    while i < n:
-        ch = val[i]
-        if ch == '\\' and i + 1 < n:
-            out.append(val[i + 1])
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out).strip()
-
-
-def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
-    """Parse X.509 Distinguished Name ``KEY=VALUE`` pairs (handling quotes and backslash escapes)."""
-    rdns: dict[str, list[str]] = {}
-    if not subject:
-        return rdns
-    parts: list[str] = []
-    buf: list[str] = []
-    in_quotes = False
-    i = 0
-    n = len(subject)
-    while i < n:
-        ch = subject[i]
-        if ch == '\\' and i + 1 < n:
-            buf.append(ch)
-            buf.append(subject[i + 1])
-            i += 2
-            continue
-        if ch == '"':
-            if in_quotes and i + 1 < n and subject[i + 1] == '"':
-                buf.append('""')
-                i += 2
-                continue
-            in_quotes = not in_quotes
-            buf.append(ch)
-        elif ch == "," and not in_quotes:
-            parts.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    if buf:
-        parts.append("".join(buf).strip())
-
-    for part in parts:
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        key = k.strip().upper()
-        val = _unescape_x509_value(v)
-        if key:
-            rdns.setdefault(key, []).append(val)
-    return rdns
-
-
-def _is_microsoft_subject(subject: str) -> bool:
-    rdns = _parse_x509_rdns(subject)
-    o_values = rdns.get("O", [])
-    return bool(o_values) and all(v == "Microsoft Corporation" for v in o_values)
-
-
-def verify_authenticode_microsoft(
-    exe_path: Path | str,
-    *,
-    timeout: float = 30.0,
-) -> None:
-    """Verify Windows Authenticode signature via PowerShell ``Get-AuthenticodeSignature``.
-
-    Passes arguments as a list without shell interpolation and rejects any executable
-    whose signature status is not ``Valid`` or whose signer is not Microsoft.
-    """
-    target = Path(exe_path)
-    if not target.is_file():
-        raise ToolchainInstallError(f"Executable missing before Authenticode verification: {target}")
-
-    ps_script = (
-        "& { param([string]$Path) "
-        "$ProgressPreference = 'SilentlyContinue'; "
-        "$sig = Get-AuthenticodeSignature -LiteralPath $Path; "
-        "[pscustomobject]@{"
-        "Status = [string]$sig.Status; "
-        "StatusMessage = [string]$sig.StatusMessage; "
-        "Subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' }"
-        "} | ConvertTo-Json -Compress }"
-    )
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        ps_script,
-        str(target),
-    ]
-    kwargs: dict[str, Any] = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-        "stdin": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = _CREATE_NO_WINDOW
-
-    try:
-        res = subprocess.run(cmd, **kwargs)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ToolchainInstallError(
-            f"Authenticode verification failed to run for {target.name}: {exc}"
-        ) from exc
-
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or "").strip()[-300:]
-        raise ToolchainInstallError(
-            f"Authenticode verification exited with code {res.returncode} for {target.name}: {detail}"
-        )
-
-    raw_out = (res.stdout or "").strip()
-    try:
-        payload = json.loads(raw_out)
-    except json.JSONDecodeError as exc:
-        raise ToolchainInstallError(
-            f"Invalid Authenticode verification output for {target.name}: {raw_out[:200]!r}"
-        ) from exc
-    if not isinstance(payload, dict):
-        raise ToolchainInstallError(f"Unexpected Authenticode verification payload for {target.name}")
-
-    status = str(payload.get("Status") or "").strip()
-    subject = str(payload.get("Subject") or "").strip()
-    if status != "Valid":
-        msg = str(payload.get("StatusMessage") or "").strip()
-        raise ToolchainInstallError(
-            f"Authenticode signature for {target.name} is not Valid (status={status!r}, detail={msg!r})"
-        )
-    if not _is_microsoft_subject(subject):
-        raise ToolchainInstallError(
-            f"Authenticode signer for {target.name} is not Microsoft (subject={subject!r})"
-        )
-
-
 # ---------------------------------------------------------------------------
 # Individual Component Installers
 # ---------------------------------------------------------------------------
@@ -2123,7 +1904,7 @@ def _install_mingit(
     _check_cancel(cancel_event)
     if log_cb:
         log_cb("[toolchain] Resolving latest MinGit 64-bit release from GitHub...")
-    asset_name, dl_url, expected_sha, expected_size = resolve_mingit_release(
+    asset_name, dl_url, expected_size = resolve_mingit_release(
         api_url=config.mingit_releases_api_url,
         proxy_url=proxy_url,
         timeout=config.http_timeout,
@@ -2150,23 +1931,10 @@ def _install_mingit(
         zip_dest,
         proxy_url=proxy_url,
         expected_bytes=expected_size,
-        expected_sha256=expected_sha,
         progress_cb=_on_dl,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
-
-    _emit_progress(
-        progress_cb, step_idx, total_steps, "mingit", "toolchain.stage.mingit.verify", step_fraction=0.75
-    )
-    actual_sha = sha256_file(zip_dest).lower()
-    if actual_sha != expected_sha.lower():
-        zip_dest.unlink(missing_ok=True)
-        raise ChecksumMismatchError(
-            f"SHA-256 mismatch for {asset_name}: expected {expected_sha}, got {actual_sha}"
-        )
-    if log_cb:
-        log_cb(f"[toolchain] SHA-256 verified for {asset_name}.")
 
     _emit_progress(
         progress_cb, step_idx, total_steps, "mingit", "toolchain.stage.mingit.extract", step_fraction=0.85
@@ -2214,7 +1982,6 @@ def _install_toolchain_python(
     py_dir = toolchain_python_dir(data_dir)
     py_exe = toolchain_python_exe(data_dir)
     zip_dest = toolchain_downloads_dir(data_dir) / f"python-{DEFAULT_PYTHON_VERSION}-embed-amd64.zip"
-    expected_py_sha = str(config.python_embed_sha256 or "").strip().lower()
 
     def _on_dl(done: int, total: int) -> None:
         frac = (done / total) * 0.45 if total > 0 else 0.1
@@ -2235,20 +2002,10 @@ def _install_toolchain_python(
         config.python_embed_url,
         zip_dest,
         proxy_url=proxy_url,
-        expected_sha256=expected_py_sha,
         progress_cb=_on_dl,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
-    if expected_py_sha:
-        actual_sha = sha256_file(zip_dest).lower()
-        if actual_sha != expected_py_sha:
-            zip_dest.unlink(missing_ok=True)
-            raise ChecksumMismatchError(
-                f"SHA-256 mismatch for {zip_dest.name}: expected {expected_py_sha}, got {actual_sha}"
-            )
-        if log_cb:
-            log_cb(f"[toolchain] SHA-256 verified for {zip_dest.name}.")
 
     _emit_progress(
         progress_cb,
@@ -2501,10 +2258,6 @@ def _install_vs_buildtools(
     )
 
     _check_cancel(cancel_event)
-    if log_cb:
-        log_cb("[toolchain] Verifying Authenticode signature of vs_BuildTools.exe...")
-    verify_authenticode_microsoft(installer_dest, timeout=config.http_timeout)
-
     _emit_progress(
         progress_cb,
         step_idx,
