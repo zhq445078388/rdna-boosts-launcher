@@ -93,9 +93,19 @@ class ToolchainReport:
     vcvars64: str | None = None
     hip_path_fallback: str | None = None
     items: list[ToolStatus] = field(default_factory=list)
+    rocm_override_path: str | None = None
+    rocm_override_error_zh: str = ""
+    rocm_override_error_en: str = ""
+
+    @property
+    def rocm_override_blocked(self) -> bool:
+        if self.rocm_override_error_zh or self.rocm_override_error_en:
+            return True
+        return any(i.name == "rocm_sdk_override" and i.status == "missing" for i in self.items)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["rocm_override_blocked"] = self.rocm_override_blocked
         return data
 
 
@@ -144,57 +154,69 @@ def _probe_tool_version(exe_path: str | None, args: tuple[str, ...] = ("--versio
     return _extract_version(out or err)
 
 
-def _collect_python_candidates(preferred_rocm_python: str | None = None) -> list[str]:
+def _collect_python_candidates(
+    preferred_rocm_python: str | None = None,
+    *,
+    data_dir: Path | str | None = None,
+) -> list[str]:
     raw: list[str] = []
-    if preferred_rocm_python and str(preferred_rocm_python).strip():
-        raw.append(str(preferred_rocm_python).strip())
-    if sys.executable:
-        raw.append(sys.executable)
-
-    # Query Windows Python launcher (`py -0p`)
-    py_launcher = shutil.which("py")
-    if py_launcher:
-        rc, out, _ = _run_readonly([py_launcher, "-0p"], timeout=4.0)
-        if rc == 0:
-            for line in out.splitlines():
-                m = re.search(r"([A-Za-z]:\\.+?python(?:\d+(?:\.\d+)*)?\.exe)\s*$", line.strip(), re.IGNORECASE)
-                if m:
-                    raw.append(m.group(1).strip())
-                else:
-                    parts = line.strip().split()
-                    if parts and parts[-1].lower().endswith(".exe") and Path(parts[-1]).is_file():
-                        raw.append(parts[-1])
-
-    # Query `where python` / PATH
-    if os.name == "nt":
-        rc, out, _ = _run_readonly(["where", "python"], timeout=4.0)
-        if rc == 0:
-            for line in out.splitlines():
-                cand = line.strip()
-                if cand:
-                    raw.append(cand)
+    pref = str(preferred_rocm_python or "").strip()
+    has_data_dir = data_dir is not None and bool(str(data_dir).strip())
+    if pref:
+        # Strict override: when preferred_rocm_python is set, never fall back to
+        # managed toolchain Python or system Python candidates.
+        raw.append(pref)
+    elif has_data_dir:
+        py_name = "python.exe" if os.name == "nt" else "python"
+        raw.append(str(Path(data_dir) / "toolchain" / "python" / py_name))
     else:
-        wp = shutil.which("python3") or shutil.which("python")
-        if wp:
-            raw.append(wp)
+        if sys.executable:
+            raw.append(sys.executable)
 
-    # Standard Windows Python install directories
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            la_path = Path(local_app)
-            for pattern in (
-                "Programs/Python/Python*/python.exe",
-                "Python/pythoncore-*/python.exe",
-                "Python/bin/python.exe",
-            ):
-                for match in sorted(la_path.glob(pattern)):
-                    raw.append(str(match))
-        for env_name in ("ProgramFiles", "ProgramW6432"):
-            pf = os.environ.get(env_name, "")
-            if pf:
-                for match in sorted(Path(pf).glob("Python*/python.exe")):
-                    raw.append(str(match))
+        # Query Windows Python launcher (`py -0p`)
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            rc, out, _ = _run_readonly([py_launcher, "-0p"], timeout=4.0)
+            if rc == 0:
+                for line in out.splitlines():
+                    m = re.search(r"([A-Za-z]:\\.+?python(?:\d+(?:\.\d+)*)?\.exe)\s*$", line.strip(), re.IGNORECASE)
+                    if m:
+                        raw.append(m.group(1).strip())
+                    else:
+                        parts = line.strip().split()
+                        if parts and parts[-1].lower().endswith(".exe") and Path(parts[-1]).is_file():
+                            raw.append(parts[-1])
+
+        # Query `where python` / PATH
+        if os.name == "nt":
+            rc, out, _ = _run_readonly(["where", "python"], timeout=4.0)
+            if rc == 0:
+                for line in out.splitlines():
+                    cand = line.strip()
+                    if cand:
+                        raw.append(cand)
+        else:
+            wp = shutil.which("python3") or shutil.which("python")
+            if wp:
+                raw.append(wp)
+
+        # Standard Windows Python install directories
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            if local_app:
+                la_path = Path(local_app)
+                for pattern in (
+                    "Programs/Python/Python*/python.exe",
+                    "Python/pythoncore-*/python.exe",
+                    "Python/bin/python.exe",
+                ):
+                    for match in sorted(la_path.glob(pattern)):
+                        raw.append(str(match))
+            for env_name in ("ProgramFiles", "ProgramW6432"):
+                pf = os.environ.get(env_name, "")
+                if pf:
+                    for match in sorted(Path(pf).glob("Python*/python.exe")):
+                        raw.append(str(match))
 
     # Deduplicate while preserving order; skip missing files and Store stubs if empty
     seen: set[str] = set()
@@ -242,11 +264,21 @@ def _find_rocm_clang(root_dir: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _find_exe(name: str, extra_dirs: list[Path]) -> str | None:
+def _find_exe(
+    name: str,
+    extra_dirs: list[Path],
+    preferred_dirs: list[Path] | None = None,
+) -> str | None:
+    exe_name = name if (os.name != "nt" or name.lower().endswith(".exe")) else f"{name}.exe"
+    for d in preferred_dirs or ():
+        if not d.is_dir():
+            continue
+        cand = d / exe_name
+        if cand.is_file():
+            return str(cand.resolve())
     found = shutil.which(name)
     if found and Path(found).is_file():
         return str(Path(found).resolve())
-    exe_name = name if (os.name != "nt" or name.lower().endswith(".exe")) else f"{name}.exe"
     for d in extra_dirs:
         if not d.is_dir():
             continue
@@ -347,24 +379,76 @@ def _find_vs_build_tools() -> tuple[str | None, str | None]:
     return vswhere_path, None
 
 
-def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainReport:
+def detect_toolchain(
+    preferred_rocm_python: str | None = None,
+    *,
+    data_dir: Path | str | None = None,
+) -> ToolchainReport:
     """Probe the local machine for Windows ROCm/HIP self-build tools (read-only)."""
     report = ToolchainReport()
+    pref = str(preferred_rocm_python or "").strip()
+    override_reason_zh = ""
+    override_reason_en = ""
 
     # 1. Python ROCm SDK discovery
     best_probe: dict[str, Any] | None = None
     partial_probe: dict[str, Any] | None = None
-    for py_exe in _collect_python_candidates(preferred_rocm_python):
-        info = _probe_python_rocm_sdk(py_exe)
-        if not info:
-            continue
-        has_core = bool(info.get("core"))
-        has_devel = bool(info.get("devel"))
-        if has_core and has_devel:
-            best_probe = info
-            break
-        if (has_core or has_devel) and partial_probe is None:
-            partial_probe = info
+    if pref:
+        report.rocm_override_path = pref
+        pref_path = Path(pref)
+        is_file = False
+        is_dir = False
+        try:
+            is_file = pref_path.is_file()
+            is_dir = pref_path.is_dir()
+        except OSError:
+            is_file = False
+            is_dir = False
+        if not is_file:
+            if is_dir:
+                override_reason_zh = "指定的是文件夹而非 Python 可执行文件"
+                override_reason_en = "path is a directory, not a Python executable"
+            else:
+                override_reason_zh = "文件不存在"
+                override_reason_en = "file does not exist"
+        else:
+            try:
+                pref_resolved = str(pref_path.resolve())
+            except OSError:
+                pref_resolved = pref
+            info = _probe_python_rocm_sdk(pref_resolved)
+            if not info:
+                override_reason_zh = "无法运行该 Python"
+                override_reason_en = "failed to run this Python executable"
+            else:
+                has_core = bool(info.get("core"))
+                has_devel = bool(info.get("devel"))
+                if has_core and has_devel:
+                    best_probe = info
+                elif not has_core and not has_devel:
+                    override_reason_zh = "未探测到 ROCm SDK"
+                    override_reason_en = "ROCm SDK not detected"
+                else:
+                    missing_pkgs = []
+                    if not has_core:
+                        missing_pkgs.append("_rocm_sdk_core")
+                    if not has_devel:
+                        missing_pkgs.append("_rocm_sdk_devel")
+                    joined = " / ".join(missing_pkgs)
+                    override_reason_zh = f"缺少 {joined}"
+                    override_reason_en = f"missing {joined}"
+    else:
+        for py_exe in _collect_python_candidates(None, data_dir=data_dir):
+            info = _probe_python_rocm_sdk(py_exe)
+            if not info:
+                continue
+            has_core = bool(info.get("core"))
+            has_devel = bool(info.get("devel"))
+            if has_core and has_devel:
+                best_probe = info
+                break
+            if (has_core or has_devel) and partial_probe is None:
+                partial_probe = info
 
     chosen = best_probe or partial_probe
     if chosen:
@@ -381,9 +465,10 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
             report.clang = report.clang or c
             report.clangxx = report.clangxx or cxx
 
-    # Fallback to HIP_PATH if no Python ROCm SDK was discovered
+    has_data_dir = data_dir is not None and bool(str(data_dir).strip())
+    # Fallback to HIP_PATH only in legacy (data_dir=None, no preferred override) discovery mode
     hip_env = os.environ.get("HIP_PATH", "").strip()
-    if not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
+    if not pref and not has_data_dir and not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
         hip_root = Path(hip_env)
         if hip_root.is_dir():
             report.hip_path_fallback = str(hip_root)
@@ -393,6 +478,19 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
                 report.clangxx = report.clangxx or cxx
 
     # Record ROCm SDK status items
+    if override_reason_zh:
+        report.rocm_override_error_zh = f"你指定的 ROCm Python 不可用：{pref}（{override_reason_zh}）"
+        report.rocm_override_error_en = f"Your specified ROCm Python is unavailable: {pref} ({override_reason_en})"
+        report.items.append(ToolStatus(
+            name="rocm_sdk_override",
+            status="missing",
+            path=pref,
+            detail_zh=report.rocm_override_error_zh,
+            detail_en=report.rocm_override_error_en,
+            fix_zh="检查路径，或在设置里清空此项以使用启动器自带的 ROCm。",
+            fix_en="Check the path, or clear this setting to use the launcher's built-in ROCm.",
+        ))
+
     if report.rocm_sdk_core and report.rocm_sdk_devel:
         report.items.append(ToolStatus(
             name="rocm_sdk",
@@ -410,6 +508,16 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
             detail_en="Python ROCm SDK not found; falling back to HIP_PATH environment variable",
             fix_zh="推荐安装 TheRock/ROCm Python wheel（rocm-sdk-core / rocm-sdk-devel / rocm-sdk-libraries）以隔离环境。",
             fix_en="Install ROCm Python wheels (rocm-sdk-core / rocm-sdk-devel / rocm-sdk-libraries) for isolated builds.",
+        ))
+    elif override_reason_zh:
+        report.items.append(ToolStatus(
+            name="rocm_sdk",
+            status="missing",
+            path=pref,
+            detail_zh=report.rocm_override_error_zh,
+            detail_en=report.rocm_override_error_en,
+            fix_zh="检查路径，或在设置里清空此项以使用启动器自带的 ROCm。",
+            fix_en="Check the path, or clear this setting to use the launcher's built-in ROCm.",
         ))
     else:
         report.items.append(ToolStatus(
@@ -461,9 +569,18 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
         ))
 
     # 2. CMake / Ninja / Git discovery
-    extra_tool_dirs: list[Path] = []
+    preferred_tool_dirs: list[Path] = []
     if report.rocm_python:
-        extra_tool_dirs.append(Path(report.rocm_python).parent / "Scripts")
+        preferred_tool_dirs.append(Path(report.rocm_python).parent / "Scripts")
+    if has_data_dir:
+        tc_root = Path(data_dir) / "toolchain"
+        tc_scripts = tc_root / "python" / "Scripts"
+        if tc_scripts not in preferred_tool_dirs:
+            preferred_tool_dirs.append(tc_scripts)
+        preferred_tool_dirs.append(tc_root / "git" / "cmd")
+        preferred_tool_dirs.append(tc_root / "git" / "mingw64" / "bin")
+
+    extra_tool_dirs: list[Path] = []
     if os.name == "nt":
         for env_name in ("ProgramFiles", "ProgramW6432"):
             pf = os.environ.get(env_name, "")
@@ -472,9 +589,9 @@ def detect_toolchain(preferred_rocm_python: str | None = None) -> ToolchainRepor
                 extra_tool_dirs.append(Path(pf) / "Git" / "mingw64" / "bin")
                 extra_tool_dirs.append(Path(pf) / "CMake" / "bin")
 
-    report.cmake = _find_exe("cmake", extra_tool_dirs)
-    report.ninja = _find_exe("ninja", extra_tool_dirs)
-    report.git = _find_exe("git", extra_tool_dirs)
+    report.cmake = _find_exe("cmake", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
+    report.ninja = _find_exe("ninja", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
+    report.git = _find_exe("git", extra_tool_dirs, preferred_dirs=preferred_tool_dirs)
 
     for tool_name, exe_path, fix_zh, fix_en in (
         (
@@ -611,7 +728,15 @@ def build_clean_cmake_env(
             break
 
     prepend_dirs: list[str] = []
-    for tool_path in (report.mt_exe, report.rc_exe, report.clangxx, report.clang, report.cmake, report.ninja):
+    for tool_path in (
+        report.mt_exe,
+        report.rc_exe,
+        report.clangxx,
+        report.clang,
+        report.cmake,
+        report.ninja,
+        report.git,
+    ):
         if not tool_path:
             continue
         parent = str(Path(tool_path).parent)

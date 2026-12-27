@@ -7,13 +7,13 @@
 ## 3 步快速上手（新手必看）
 
 1. **双击 `start.bat`**：不需要提前安装 Python。第一次启动会自动下载内置的 Python 运行环境和界面组件，需要联网，请稍等几分钟。
-2. **跟着「首次设置」向导走**：选择语言与外观 → 准备引擎（推荐「一键自动编译」，第一次可能需要几十分钟；缺少编译工具时，「自编译中心」会逐项给出下载链接和安装说明）→ 选一个要下载的模型，或添加电脑里已有的模型文件夹。
+2. **跟着「首次设置」向导走**：选择语言与外观 → 准备引擎（推荐「一键准备编译环境并编译」；缺少编译组件时，启动器会自动下载安装到 `<DataDir>\toolchain\`，其中 VS 2022 生成工具需要你点一次管理员确认，完成后自动开始编译）→ 选一个要下载的模型，或添加电脑里已有的模型文件夹。
 3. **按首页「上手清单」完成剩下的步骤**：在「运行控制台」点 **新建预设**，跟着 4 步向导选模型、显卡和上下文长度（向导会直接告诉你显存和内存够不够用），然后在预设卡片上点 **启动**。顶部状态变成「已就绪」后，点 **在浏览器中打开聊天** 即可开始对话；也可以点 **复制 API 地址**，填到其他支持「OpenAI 兼容」接口的聊天软件里。
 
 ## 常见问题（FAQ）
 
 - **编译引擎需要安装哪些软件？**
-  需要 CMake、Ninja、Git、Visual Studio 2022 生成工具（含 Windows SDK）以及 AMD ROCm（TheRock）Python SDK。启动器会自动检测，缺什么就在「自编译中心」列出来，并附带官方下载页；装好后点「我装好了，重新检测」。详细说明见 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)。
+  无需提前手动安装。在「自编译中心」点击 **一键准备编译环境并编译**（或在首次设置向导中保持勾选），启动器会自动把 Git（MinGit）、独立 Python 3.11 环境、CMake、Ninja、AMD ROCm（TheRock）SDK（默认 `10.0.0`）和 Visual Studio 2022 生成工具（含 Windows SDK）下载安装到 `<DataDir>\toolchain\`。安装过程中只有 VS 生成工具会弹出一次 Windows 管理员确认框。其中 **ROCm 始终只使用启动器自己安装在 `<DataDir>\toolchain\python` 里的那一套，不会使用系统里已有的 Python ROCm**（Git、VS 生成工具、Windows SDK 等通用工具仍可复用系统已有版本）；开发者如需改用自己安装的 ROCm Python，可在「设置 → 高级 → 使用我自己的 ROCm（开发者选项）」里手动指定（指定后自编译中心的「ROCm 版本管理」将不可用）。留空时，你可以直接在「自编译中心」切换或回退 ROCm 版本（正式版 / 测试版），也可以在「设置 → 高级 → 自定义下载源」填写镜像/内网地址。如需手动安装，可展开「高级：手动安装」或查阅 [WINDOWS-BUILD.md](WINDOWS-BUILD.md)。
 - **我已经有编译好的 `llama-server.exe` 了怎么办？**
   在首次设置向导的「准备引擎」一步，或「自编译中心」里，选择 **导入本地已有引擎目录**，指向包含 `llama-server.exe` 的文件夹即可，无需重新编译。
 - **我已经有 GGUF 模型文件了怎么办？**
@@ -40,7 +40,7 @@
   - 首次引导向导与自编译中心均默认采用**零术语一键自编译**（大白话展示自动识别的显卡与环境状态 + 单一「一键同步源码并编译最新版」主按钮驱动「同步源码 → 应用优化补丁 → 编译引擎 → 打包并启用」4 步流程；向导第 2 步自动检测本机已有模型并避免重复下载）。
   - 全部专家参数（`gfx*` 架构多选、Shape A/B 说明、`GGML_HIP_*` CMake 开关、`wip/` 与本地 `.patch` 补丁、仅同步源码以及 7 行工具链路径表）默认收进**「▶ 高级编译选项」**折叠面板；导入本地已有引擎目录作为次选按钮保留。
   - **零显存 DXGI AMD 显卡自动识别（`hardware/gpu_detect.py`）**：在 `llama-server.exe` 编译前即可自动识别本机 AMD 显卡与 `gfx` 架构（支持 `gfx1201`/`gfx1200`/`gfx1100`/`gfx1101`/`gfx1102`/`gfx1151`/`gfx1150`）并自动预选；Windows 2–3 张混合架构卡（如 R9700 + RX 7800 XT）自动推荐 **Shape A 合并单库**（`-DAMDGPU_TARGETS="gfx1201;gfx1101"`，安全低于 4–5 架构 ~2 GiB 的 TLS 链接上限，并避开 Windows `CXX_IS_HIPCC` 跳过 `ggml-multi-ar.dll` 的限制）。
-  - 工具链体检：检测 Python ROCm SDK（`_rocm_sdk_core`、`_rocm_sdk_devel`、`_rocm_sdk_libraries*`）、CMake、Ninja、Git 以及 Windows Kits 的 `mt.exe` / `rc.exe`。
+  - 工具链体检：检测受管 Python ROCm SDK（默认仅使用 `<DataDir>\toolchain\python`，或开发者在设置中指定的 ROCm Python；覆盖 `_rocm_sdk_core`、`_rocm_sdk_devel`、`_rocm_sdk_libraries*`）、CMake、Ninja、Git 以及 Windows Kits 的 `mt.exe` / `rc.exe`。
   - 源码同步与补丁：校验 `release.json` 中的 SHA-256，严格使用 `git am` 按 `00xx` -> `03xx` 顺序打补丁。
   - Shape A（单架构 / Windows 2–3 混合卡合并单库）与 Shape B（4+ 架构分架构库 / 非 Windows 多架构）构建规划、版本化快照管理，以及可选的本地已有 `bin/` 目录即插即用导入。
   - 按优先级与 SHA-256 校验 ROCm 运行时 DLL，并强制检查与打包 `rocblas/library/` 与 `hipblaslt/library/`。

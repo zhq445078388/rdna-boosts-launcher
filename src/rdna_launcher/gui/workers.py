@@ -177,3 +177,11 @@ class DownloadSignalBridge(QObject):
 
     def _on_job_updated(self, status: Any) -> None:
         self.job_updated.emit(status)
+
+
+class ToolchainSignalBridge(QObject):
+    """Thread-safe Qt signal adapter for toolchain_installer callbacks."""
+
+    progress = Signal(object)  # InstallProgress
+    log_line = Signal(str)
+    admin_prompt = Signal(object)  # dict {event, approved, key}

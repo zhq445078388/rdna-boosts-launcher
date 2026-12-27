@@ -34,6 +34,7 @@ class LauncherSettings:
     server_host: str = "127.0.0.1"
     server_port: int = 8080
     last_run_config: dict[str, Any] = field(default_factory=dict)
+    toolchain_sources: dict[str, Any] = field(default_factory=dict)
 
     def normalize(self) -> "LauncherSettings":
         """Sanitize loaded or edited fields into valid ranges/types."""
@@ -58,6 +59,8 @@ class LauncherSettings:
         self.server_port = port if 1 <= port <= 65535 else 8080
         if not isinstance(self.last_run_config, dict):
             self.last_run_config = {}
+        if not isinstance(self.toolchain_sources, dict):
+            self.toolchain_sources = {}
         return self
 
     def effective_proxy(self) -> str:
@@ -87,6 +90,7 @@ class LauncherSettings:
             "server_host": data.get("server_host", "127.0.0.1"),
             "server_port": data.get("server_port", 8080),
             "last_run_config": data.get("last_run_config", {}),
+            "toolchain_sources": data.get("toolchain_sources", {}),
         }
         return cls(**known).normalize()
 

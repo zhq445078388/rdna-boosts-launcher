@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Literal, Sequence
 
 from ..core.procman import _CREATE_NO_WINDOW, _WindowsJobObject, _tree_kill_pid
@@ -180,6 +180,13 @@ def _on_off(flag: bool) -> str:
     return "ON" if flag else "OFF"
 
 
+def _cmake_path(value: str) -> str:
+    """Use CMake-safe separators for Windows toolchain paths."""
+    if os.name == "nt" or PureWindowsPath(value).drive:
+        return PureWindowsPath(value).as_posix()
+    return Path(value).as_posix()
+
+
 def _build_cmake_prefix_path(toolchain: ToolchainReport) -> str:
     """Join `rocm_sdk_devel;rocm_sdk_libraries...;rocm_sdk_core` (or HIP_PATH fallback)."""
     raw_entries: list[str] = []
@@ -199,7 +206,7 @@ def _build_cmake_prefix_path(toolchain: ToolchainReport) -> str:
         norm = os.path.normcase(os.path.normpath(str(item)))
         if norm not in seen:
             seen.add(norm)
-            deduped.append(str(item))
+            deduped.append(_cmake_path(item))
     return ";".join(deduped)
 
 
@@ -229,12 +236,15 @@ def generate_cmake_configure_cmd(
         "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
     ]
-    if toolchain.clang:
-        cmd.append(f"-DCMAKE_C_COMPILER={toolchain.clang}")
-    if toolchain.clangxx:
-        cmd.append(f"-DCMAKE_CXX_COMPILER={toolchain.clangxx}")
-    if toolchain.rc_exe:
-        cmd.append(f"-DCMAKE_RC_COMPILER={toolchain.rc_exe}")
+    # CMake embeds these values in scripts; Windows backslashes can be parsed
+    # as invalid escapes (for example, `\P` in Program Files).
+    for variable, value in (
+        ("CMAKE_C_COMPILER", toolchain.clang),
+        ("CMAKE_CXX_COMPILER", toolchain.clangxx),
+        ("CMAKE_RC_COMPILER", toolchain.rc_exe),
+    ):
+        if value:
+            cmd.append(f"-D{variable}={_cmake_path(value)}")
 
     prefix_path = _build_cmake_prefix_path(toolchain)
     if prefix_path:

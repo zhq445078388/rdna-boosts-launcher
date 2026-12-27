@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -36,9 +37,19 @@ from PySide6.QtWidgets import (
 from ..builder.compiler import SUPPORTED_GPU_ARCHS, BuildOptions, resolve_build_shape
 from ..builder.patches import ReleaseManifest
 from ..builder.snapshots import BuildSnapshot
-from ..builder.toolchain import ToolchainReport
+from ..builder.toolchain import ToolStatus, ToolchainReport
+from ..builder.toolchain_installer import DEFAULT_ROCM_VERSION, InstallProgress
 from ..hardware.gpu_detect import ArchRecommendation
 from .i18n import I18n
+
+
+def _fmt_bytes_short(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
 
 
 def _repolish(widget: QWidget) -> None:
@@ -79,6 +90,7 @@ def format_gpu_summary(rec: ArchRecommendation) -> str:
 
 
 _FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
+    "rocm_sdk_override": "你指定的 ROCm Python",
     "rocm_sdk": "ROCm（TheRock）Python SDK",
     "rocm_sdk_libraries": "ROCm 运行库（libraries）",
     "_rocm_sdk_core": "ROCm 运行库",
@@ -97,6 +109,7 @@ _FRIENDLY_TOOL_NAMES_ZH: dict[str, str] = {
 }
 
 _FRIENDLY_TOOL_NAMES_EN: dict[str, str] = {
+    "rocm_sdk_override": "Your Specified ROCm Python",
     "rocm_sdk": "ROCm (TheRock) Python SDK",
     "rocm_sdk_libraries": "ROCm Libraries Package",
     "_rocm_sdk_core": "ROCm Runtime",
@@ -138,6 +151,7 @@ TOOLCHAIN_INSTALL_COMMANDS: dict[str, str] = {
 }
 
 _TOOL_ROLE_I18N_KEYS: dict[str, str] = {
+    "rocm_sdk_override": "builder.tool.role.rocm_sdk",
     "rocm_sdk": "builder.tool.role.rocm_sdk",
     "_rocm_sdk_core": "builder.tool.role.rocm_sdk",
     "_rocm_sdk_devel": "builder.tool.role.rocm_sdk",
@@ -159,22 +173,33 @@ _TOOL_ROLE_I18N_KEYS: dict[str, str] = {
 def format_missing_toolchain_details(report: ToolchainReport, *, is_zh: bool) -> list[dict[str, str]]:
     """Deduplicate missing toolchain items into structured dicts for guidance cards."""
     name_map = _FRIENDLY_TOOL_NAMES_ZH if is_zh else _FRIENDLY_TOOL_NAMES_EN
+    has_override_missing = any(
+        item.status == "missing" and item.name.strip().lower() == "rocm_sdk_override"
+        for item in report.items
+    )
     seen: set[str] = set()
     out: list[dict[str, str]] = []
     for item in report.items:
         if item.status != "missing":
             continue
         key = item.name.strip().lower()
+        if has_override_missing and key == "rocm_sdk":
+            continue
         friendly = name_map.get(key, item.name)
         if friendly in seen:
             continue
         seen.add(friendly)
-        fix = (item.fix_zh if is_zh else item.fix_en) or (item.detail_zh if is_zh else item.detail_en) or ""
+        detail = (item.detail_zh if is_zh else item.detail_en) or ""
+        fix = (item.fix_zh if is_zh else item.fix_en) or ""
+        if key == "rocm_sdk_override" and detail and fix:
+            fix_text = f"{detail} {fix}"
+        else:
+            fix_text = fix or detail
         out.append({
             "key": key,
             "name": friendly,
             "role_key": _TOOL_ROLE_I18N_KEYS.get(key, ""),
-            "fix": fix.strip(),
+            "fix": fix_text.strip(),
             "url": TOOLCHAIN_DOWNLOAD_URLS.get(key, ""),
             "install_cmd": TOOLCHAIN_INSTALL_COMMANDS.get(key, ""),
         })
@@ -232,7 +257,13 @@ class BuildCenterView(QWidget):
     redetect_gpu_requested = Signal()
     sync_repos_requested = Signal()
     start_build_requested = Signal(object, list)  # (BuildOptions, list[str] extra_patch_paths)
+    prepare_and_build_requested = Signal(object, list)  # (BuildOptions, list[str] extra_patch_paths)
     cancel_build_requested = Signal()
+    cancel_toolchain_install_requested = Signal()
+    rocm_check_requested = Signal(str)  # channel
+    rocm_install_requested = Signal(str, str)  # (channel, version)
+    rocm_rollback_requested = Signal()
+    open_settings_requested = Signal()
     import_bin_requested = Signal(str)
     activate_snapshot_requested = Signal(str)
     delete_snapshot_requested = Signal(str, bool)  # (snapshot_id, delete_files)
@@ -253,9 +284,18 @@ class BuildCenterView(QWidget):
         self._toolchain: ToolchainReport | None = None
         self._gpu_recommendation: ArchRecommendation | None = None
         self._building = False
+        self._installing_toolchain = False
         self._build_state = "idle"
         self._local_patches: list[str] = []
         self._missing_item_rows: list[QFrame] = []
+        self._rocm_busy = False
+        self._rocm_has_python = False
+        self._rocm_current_version: str | None = None
+        self._rocm_previous_version: str | None = None
+        self._rocm_custom_python: str = ""
+        self._rocm_custom_unavailable = False
+        self._rocm_channel = "stable"
+        self._rocm_versions: list[str] = []
 
         self._build_ui()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
@@ -329,7 +369,25 @@ class BuildCenterView(QWidget):
         env_row.addWidget(self.lbl_hero_env, 1)
         hs_lay.addLayout(env_row)
 
-        # Per-item missing-tools install guide (hidden when environment is ready)
+        # Per-item missing-tools manual install guide (moved to default-collapsed section)
+        self.btn_toggle_manual_install = QPushButton()
+        self.btn_toggle_manual_install.setProperty("variant", "ghost")
+        self.btn_toggle_manual_install.setCheckable(True)
+        self.btn_toggle_manual_install.setChecked(False)
+        self.btn_toggle_manual_install.setStyleSheet("text-align: left; padding: 4px 2px;")
+        self.btn_toggle_manual_install.toggled.connect(self._on_toggle_manual_install)
+        self.btn_toggle_manual_install.setVisible(False)
+        hs_lay.addWidget(self.btn_toggle_manual_install)
+
+        self.manual_install_panel = QWidget()
+        mi_lay = QVBoxLayout(self.manual_install_panel)
+        mi_lay.setContentsMargins(0, 0, 0, 0)
+        mi_lay.setSpacing(6)
+        self.lbl_manual_install_hint = QLabel()
+        self.lbl_manual_install_hint.setObjectName("mutedLabel")
+        self.lbl_manual_install_hint.setWordWrap(True)
+        mi_lay.addWidget(self.lbl_manual_install_hint)
+
         self.callout_missing_env = _MissingEnvGuideBox()
         self.btn_recheck_done = QPushButton()
         self.btn_recheck_done.setProperty("variant", "secondary")
@@ -341,7 +399,9 @@ class BuildCenterView(QWidget):
         self.callout_missing_env.footer_row.addWidget(self.btn_open_build_docs)
         self.callout_missing_env.footer_row.addStretch(1)
         self.callout_missing_env.setVisible(False)
-        hs_lay.addWidget(self.callout_missing_env)
+        mi_lay.addWidget(self.callout_missing_env)
+        self.manual_install_panel.setVisible(False)
+        hs_lay.addWidget(self.manual_install_panel)
 
         l_hero.addWidget(self.card_hero_status)
 
@@ -369,11 +429,19 @@ class BuildCenterView(QWidget):
         act_row.addLayout(prog_col, 1)
         l_hero.addLayout(act_row)
 
+        blocked_row = QHBoxLayout()
+        blocked_row.setSpacing(10)
         self.lbl_build_blocked_hint = QLabel()
         self.lbl_build_blocked_hint.setObjectName("warningLabel")
         self.lbl_build_blocked_hint.setWordWrap(True)
         self.lbl_build_blocked_hint.setVisible(False)
-        l_hero.addWidget(self.lbl_build_blocked_hint)
+        self.btn_open_settings_env = QPushButton()
+        self.btn_open_settings_env.setProperty("variant", "secondary")
+        self.btn_open_settings_env.clicked.connect(self.open_settings_requested.emit)
+        self.btn_open_settings_env.setVisible(False)
+        blocked_row.addWidget(self.lbl_build_blocked_hint, 1)
+        blocked_row.addWidget(self.btn_open_settings_env, 0, Qt.AlignmentFlag.AlignVCenter)
+        l_hero.addLayout(blocked_row)
 
         # Compact log drawer toggle (collapsed when idle; auto-expands on build/error)
         log_hdr = QHBoxLayout()
@@ -432,6 +500,77 @@ class BuildCenterView(QWidget):
         self.snap_table.setFixedHeight(160)
         l_snap.addWidget(self.snap_table)
         lay.addWidget(c_snap)
+
+        # =====================================================================
+        # ROCm Version Management Card
+        # =====================================================================
+        c_rocm, l_rocm, self.lbl_c_rocm = _card()
+        rocm_hdr = QHBoxLayout()
+        rocm_hdr.setSpacing(8)
+        rocm_hdr.addWidget(self.lbl_c_rocm)
+        rocm_hdr.addStretch(1)
+        self.lbl_rocm_current_key = QLabel()
+        self.lbl_rocm_current_key.setObjectName("mutedLabel")
+        self.badge_rocm_current = QLabel()
+        self.badge_rocm_current.setProperty("pill", "info")
+        rocm_hdr.addWidget(self.lbl_rocm_current_key)
+        rocm_hdr.addWidget(self.badge_rocm_current)
+        l_rocm.removeWidget(self.lbl_c_rocm)
+        l_rocm.insertLayout(0, rocm_hdr)
+
+        self.lbl_rocm_need_prepare = QLabel()
+        self.lbl_rocm_need_prepare.setObjectName("warningLabel")
+        self.lbl_rocm_need_prepare.setWordWrap(True)
+        self.lbl_rocm_need_prepare.setVisible(False)
+        l_rocm.addWidget(self.lbl_rocm_need_prepare)
+
+        self.lbl_rocm_custom_override = QLabel()
+        self.lbl_rocm_custom_override.setObjectName("warningLabel")
+        self.lbl_rocm_custom_override.setWordWrap(True)
+        self.lbl_rocm_custom_override.setVisible(False)
+        l_rocm.addWidget(self.lbl_rocm_custom_override)
+
+        rocm_ch_row = QHBoxLayout()
+        rocm_ch_row.setSpacing(10)
+        self.lbl_rocm_channel = QLabel()
+        self.combo_rocm_channel = QComboBox()
+        self.combo_rocm_channel.addItem("", "stable")
+        self.combo_rocm_channel.addItem("", "nightly")
+        self.combo_rocm_channel.currentIndexChanged.connect(self._on_rocm_channel_changed)
+        self.btn_rocm_check = QPushButton()
+        self.btn_rocm_check.setProperty("variant", "secondary")
+        self.btn_rocm_check.clicked.connect(self._on_rocm_check_clicked)
+        rocm_ch_row.addWidget(self.lbl_rocm_channel)
+        rocm_ch_row.addWidget(self.combo_rocm_channel)
+        rocm_ch_row.addWidget(self.btn_rocm_check)
+        rocm_ch_row.addStretch(1)
+        l_rocm.addLayout(rocm_ch_row)
+
+        self.lbl_rocm_nightly_warn = QLabel()
+        self.lbl_rocm_nightly_warn.setObjectName("warningLabel")
+        self.lbl_rocm_nightly_warn.setWordWrap(True)
+        self.lbl_rocm_nightly_warn.setVisible(False)
+        l_rocm.addWidget(self.lbl_rocm_nightly_warn)
+
+        rocm_ver_row = QHBoxLayout()
+        rocm_ver_row.setSpacing(10)
+        self.lbl_rocm_versions = QLabel()
+        self.combo_rocm_versions = QComboBox()
+        self.combo_rocm_versions.setMinimumWidth(180)
+        self.btn_rocm_install = QPushButton()
+        self.btn_rocm_install.setProperty("variant", "primary")
+        self.btn_rocm_install.clicked.connect(self._on_rocm_install_clicked)
+        self.btn_rocm_rollback = QPushButton()
+        self.btn_rocm_rollback.setProperty("variant", "secondary")
+        self.btn_rocm_rollback.clicked.connect(self.rocm_rollback_requested.emit)
+        rocm_ver_row.addWidget(self.lbl_rocm_versions)
+        rocm_ver_row.addWidget(self.combo_rocm_versions)
+        rocm_ver_row.addWidget(self.btn_rocm_install)
+        rocm_ver_row.addWidget(self.btn_rocm_rollback)
+        rocm_ver_row.addStretch(1)
+        l_rocm.addLayout(rocm_ver_row)
+
+        lay.addWidget(c_rocm)
 
         # =====================================================================
         # LAYER 3 (Collapsed by Default!): Advanced Build Options
@@ -603,9 +742,50 @@ class BuildCenterView(QWidget):
             self._i18n.tr("builder.log.hide" if checked else "builder.log.show")
         )
 
+    def _on_toggle_manual_install(self, checked: bool) -> None:
+        self.manual_install_panel.setVisible(bool(checked))
+        self.btn_toggle_manual_install.setText(
+            self._i18n.tr("builder.manual.hide" if checked else "builder.manual.show")
+        )
+
+    def _rocm_override_blocked_item(self) -> ToolStatus | None:
+        if self._toolchain is None:
+            return None
+        for item in self._toolchain.items:
+            if item.name == "rocm_sdk_override" and item.status == "missing":
+                return item
+        return None
+
+    def _is_rocm_override_blocked(self) -> bool:
+        return self._toolchain is not None and self._toolchain.rocm_override_blocked
+
+    def _rocm_override_blocked_message(self) -> str:
+        if self._toolchain is None:
+            return ""
+        is_zh = self._i18n.language == "zh"
+        item = self._rocm_override_blocked_item()
+        if is_zh:
+            detail = (self._toolchain.rocm_override_error_zh or (item.detail_zh if item else "")).strip()
+            fix = ((item.fix_zh if item else "") or self._i18n.tr("builder.rocm.override_blocked_fix")).strip()
+        else:
+            detail = (self._toolchain.rocm_override_error_en or (item.detail_en if item else "")).strip()
+            fix = ((item.fix_en if item else "") or self._i18n.tr("builder.rocm.override_blocked_fix")).strip()
+        if detail and fix:
+            sep = "" if detail.endswith(("。", ".", "!", "！")) else ("。" if is_zh else ". ")
+            return f"{detail}{sep}{fix}"
+        if detail:
+            return detail
+        return self._i18n.tr("builder.rocm.override_blocked_short")
+
     def _on_hero_button_clicked(self) -> None:
-        if self._building:
+        if self._installing_toolchain:
+            self.cancel_toolchain_install_requested.emit()
+        elif self._building:
             self.cancel_build_requested.emit()
+        elif self._is_rocm_override_blocked():
+            return
+        elif self._toolchain is not None and not self._toolchain.ready:
+            self.prepare_and_build_requested.emit(self.build_options(), self._checked_extra_patches())
         else:
             self._on_start_build()
 
@@ -741,6 +921,8 @@ class BuildCenterView(QWidget):
             self.callout_missing_env.clear_rows()
             self._missing_item_rows.clear()
             self.callout_missing_env.setVisible(False)
+            self.btn_toggle_manual_install.setVisible(False)
+            self.manual_install_panel.setVisible(False)
             _repolish(self.lbl_hero_env)
             self._refresh_hero_button()
             return
@@ -755,11 +937,23 @@ class BuildCenterView(QWidget):
             self.lbl_hero_env.setText(t("builder.hero.env_ready"))
             self.lbl_hero_env.setObjectName("okLabel")
             self.callout_missing_env.setVisible(False)
+            self.btn_toggle_manual_install.setVisible(False)
+            self.manual_install_panel.setVisible(False)
         else:
             details = format_missing_toolchain_details(report, is_zh=is_zh)
-            names = ("、" if is_zh else ", ").join(d["name"] for d in details) or "-"
-            self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
-            self.lbl_hero_env.setObjectName("warningLabel")
+            if self._is_rocm_override_blocked():
+                override_item = self._rocm_override_blocked_item()
+                override_detail = (
+                    (report.rocm_override_error_zh or (override_item.detail_zh if override_item else ""))
+                    if is_zh
+                    else (report.rocm_override_error_en or (override_item.detail_en if override_item else ""))
+                )
+                self.lbl_hero_env.setText(override_detail or self._rocm_override_blocked_message())
+                self.lbl_hero_env.setObjectName("warningLabel")
+            else:
+                names = ("、" if is_zh else ", ").join(d["name"] for d in details) or "-"
+                self.lbl_hero_env.setText(t("builder.hero.env_missing", items=names))
+                self.lbl_hero_env.setObjectName("warningLabel")
             summary_lines: list[str] = []
             for d in details:
                 name = d["name"]
@@ -819,8 +1013,12 @@ class BuildCenterView(QWidget):
             if summary_lines:
                 self.callout_missing_env.set_summary_text("\n".join(summary_lines))
                 self.callout_missing_env.setVisible(True)
+                self.btn_toggle_manual_install.setVisible(True)
+                self.manual_install_panel.setVisible(self.btn_toggle_manual_install.isChecked())
             else:
                 self.callout_missing_env.setVisible(False)
+                self.btn_toggle_manual_install.setVisible(False)
+                self.manual_install_panel.setVisible(False)
         _repolish(self.lbl_hero_env)
         self._refresh_hero_button()
 
@@ -944,24 +1142,180 @@ class BuildCenterView(QWidget):
 
     def _refresh_hero_button(self) -> None:
         t = self._i18n.tr
-        if self._building:
-            self.btn_start_build.setText(t("builder.cancel"))
+        if self._installing_toolchain:
+            self.btn_start_build.setText(t("builder.cancel_install"))
+            self.btn_start_build.setToolTip(t("builder.cancel_install.tip"))
             self.btn_start_build.setProperty("variant", "danger")
             self.btn_start_build.setEnabled(True)
             self.lbl_build_blocked_hint.setVisible(False)
-        else:
-            self.btn_start_build.setText(t("builder.start"))
+            self.btn_open_settings_env.setVisible(False)
+        elif self._building:
+            self.btn_start_build.setText(t("builder.cancel"))
+            self.btn_start_build.setToolTip("")
+            self.btn_start_build.setProperty("variant", "danger")
+            self.btn_start_build.setEnabled(True)
+            self.lbl_build_blocked_hint.setVisible(False)
+            self.btn_open_settings_env.setVisible(False)
+        elif self._is_rocm_override_blocked():
+            blocked_msg = self._rocm_override_blocked_message()
+            self.btn_start_build.setText(t("builder.prepare_and_build"))
+            self.btn_start_build.setToolTip(blocked_msg)
             self.btn_start_build.setProperty("variant", "primary")
+            self.btn_start_build.setEnabled(False)
+            self.lbl_build_blocked_hint.setText(blocked_msg)
+            self.lbl_build_blocked_hint.setVisible(True)
+            self.btn_open_settings_env.setVisible(True)
+        else:
             env_incomplete = self._toolchain is not None and not self._toolchain.ready
-            self.btn_start_build.setEnabled(not env_incomplete)
             if env_incomplete:
-                is_zh = self._i18n.language == "zh"
-                missing_cnt = max(1, len(format_missing_toolchain_details(self._toolchain, is_zh=is_zh)))
-                self.lbl_build_blocked_hint.setText(t("builder.hero.build_blocked", count=missing_cnt))
-                self.lbl_build_blocked_hint.setVisible(True)
+                self.btn_start_build.setText(t("builder.prepare_and_build"))
+                self.btn_start_build.setToolTip(t("builder.prepare_and_build.tip"))
             else:
-                self.lbl_build_blocked_hint.setVisible(False)
+                self.btn_start_build.setText(t("builder.start"))
+                self.btn_start_build.setToolTip(t("builder.start.tip"))
+            self.btn_start_build.setProperty("variant", "primary")
+            self.btn_start_build.setEnabled(True)
+            self.lbl_build_blocked_hint.setVisible(False)
+            self.btn_open_settings_env.setVisible(False)
         _repolish(self.btn_start_build)
+        self._refresh_rocm_controls()
+
+    def set_toolchain_installing(self, active: bool) -> None:
+        self._installing_toolchain = bool(active)
+        if active:
+            self._build_state = "installing_env"
+            self.btn_toggle_log.setChecked(True)
+            self.bar_build.setValue(0)
+            self.lbl_build_step.setText(self._i18n.tr("builder.install.planning"))
+        elif self._build_state == "installing_env":
+            self._build_state = "idle"
+        self._refresh_hero_button()
+
+    def set_toolchain_progress(self, progress: InstallProgress) -> None:
+        t = self._i18n.tr
+        pct = int(round(max(0.0, min(1.0, float(progress.fraction))) * 100.0))
+        self.bar_build.setValue(pct)
+        stage_label = t(progress.stage_key)
+        step = max(1, int(progress.step_index))
+        total = max(1, int(progress.total_steps))
+        if int(progress.bytes_total) > 0:
+            self.lbl_build_step.setText(
+                t(
+                    "builder.install.progress_step_dl",
+                    step=step,
+                    total=total,
+                    stage=stage_label,
+                    done=_fmt_bytes_short(int(progress.bytes_downloaded)),
+                    total_size=_fmt_bytes_short(int(progress.bytes_total)),
+                )
+            )
+        else:
+            self.lbl_build_step.setText(
+                t(
+                    "builder.install.progress_step",
+                    step=step,
+                    total=total,
+                    stage=stage_label,
+                )
+            )
+
+    def _on_rocm_channel_changed(self) -> None:
+        self._rocm_channel = str(self.combo_rocm_channel.currentData() or "stable")
+        self.lbl_rocm_nightly_warn.setVisible(self._rocm_channel == "nightly")
+
+    def _on_rocm_check_clicked(self) -> None:
+        ch = str(self.combo_rocm_channel.currentData() or "stable")
+        self.rocm_check_requested.emit(ch)
+
+    def _on_rocm_install_clicked(self) -> None:
+        ver = str(self.combo_rocm_versions.currentData() or self.combo_rocm_versions.currentText() or "").strip()
+        if not ver:
+            return
+        ch = str(self.combo_rocm_channel.currentData() or "stable")
+        self.rocm_install_requested.emit(ch, ver)
+
+    def set_rocm_state(
+        self,
+        *,
+        current_version: str | None,
+        previous_version: str | None,
+        has_toolchain_python: bool,
+        custom_rocm_python: str | None = None,
+        custom_rocm_unavailable: bool = False,
+    ) -> None:
+        self._rocm_current_version = current_version or None
+        self._rocm_previous_version = previous_version or None
+        self._rocm_has_python = bool(has_toolchain_python)
+        self._rocm_custom_python = str(custom_rocm_python or "").strip()
+        self._rocm_custom_unavailable = bool(custom_rocm_unavailable)
+        self._refresh_rocm_controls()
+
+    def set_rocm_versions(self, versions: list[str], channel: str | None = None) -> None:
+        if channel in {"stable", "nightly"}:
+            self._rocm_channel = channel
+            idx = self.combo_rocm_channel.findData(channel)
+            if idx >= 0:
+                self.combo_rocm_channel.blockSignals(True)
+                self.combo_rocm_channel.setCurrentIndex(idx)
+                self.combo_rocm_channel.blockSignals(False)
+        self._rocm_versions = list(versions)
+        self.combo_rocm_versions.clear()
+        for ver in self._rocm_versions:
+            self.combo_rocm_versions.addItem(ver, ver)
+        if DEFAULT_ROCM_VERSION in self._rocm_versions:
+            idx_def = self.combo_rocm_versions.findData(DEFAULT_ROCM_VERSION)
+            if idx_def >= 0:
+                self.combo_rocm_versions.setCurrentIndex(idx_def)
+        self._refresh_rocm_controls()
+
+    def set_rocm_busy(self, busy: bool) -> None:
+        self._rocm_busy = bool(busy)
+        self._refresh_rocm_controls()
+
+    def _refresh_rocm_controls(self) -> None:
+        t = self._i18n.tr
+        if self._rocm_current_version:
+            self.badge_rocm_current.setText(self._rocm_current_version)
+            self.badge_rocm_current.setProperty("pill", "ok")
+        else:
+            self.badge_rocm_current.setText(t("builder.rocm.not_installed"))
+            self.badge_rocm_current.setProperty("pill", "warn")
+        _repolish(self.badge_rocm_current)
+
+        has_custom = bool(self._rocm_custom_python)
+        if has_custom:
+            custom_unavailable = bool(
+                self._rocm_custom_unavailable
+                or (not self._rocm_has_python)
+                or self._is_rocm_override_blocked()
+            )
+            msg_key = (
+                "builder.rocm.custom_override_unavailable"
+                if custom_unavailable
+                else "builder.rocm.custom_override"
+            )
+            self.lbl_rocm_custom_override.setText(t(msg_key, path=self._rocm_custom_python))
+            self.lbl_rocm_custom_override.setVisible(True)
+            self.lbl_rocm_need_prepare.setVisible(False)
+        else:
+            self.lbl_rocm_custom_override.setVisible(False)
+            self.lbl_rocm_need_prepare.setVisible(not self._rocm_has_python)
+
+        self.lbl_rocm_nightly_warn.setVisible(self._rocm_channel == "nightly")
+
+        busy_any = self._rocm_busy or self._installing_toolchain or self._building
+        can_query = self._rocm_has_python and not busy_any and not has_custom
+        self.combo_rocm_channel.setEnabled(can_query)
+        self.btn_rocm_check.setEnabled(can_query)
+        self.combo_rocm_versions.setEnabled(can_query and self.combo_rocm_versions.count() > 0)
+        self.btn_rocm_install.setEnabled(can_query and self.combo_rocm_versions.count() > 0)
+
+        if self._rocm_previous_version:
+            self.btn_rocm_rollback.setText(t("builder.rocm.rollback_btn", version=self._rocm_previous_version))
+            self.btn_rocm_rollback.setEnabled(can_query)
+        else:
+            self.btn_rocm_rollback.setText(t("builder.rocm.rollback_btn_none"))
+            self.btn_rocm_rollback.setEnabled(False)
 
     def set_build_state(self, state: str) -> None:
         self._build_state = state
@@ -1132,6 +1486,7 @@ class BuildCenterView(QWidget):
         self.lbl_hero_gpu_key.setText(t("builder.hero.gpu_label"))
         self.lbl_hero_env_key.setText(t("builder.hero.env_label"))
         self.btn_redetect_gpu.setText(t("builder.hero.redetect"))
+        self.btn_open_settings_env.setText(t("builder.open_settings"))
         self._refresh_hero_button()
         if self._build_state == "idle":
             self.lbl_build_step.setText(t("builder.stage.idle"))
@@ -1145,6 +1500,10 @@ class BuildCenterView(QWidget):
         self.btn_toggle_log.setText(
             t("builder.log.hide" if self.btn_toggle_log.isChecked() else "builder.log.show")
         )
+        self.btn_toggle_manual_install.setText(
+            t("builder.manual.hide" if self.btn_toggle_manual_install.isChecked() else "builder.manual.show")
+        )
+        self.lbl_manual_install_hint.setText(t("builder.manual.hint"))
         self.btn_toggle_advanced.setText(
             t("builder.advanced.hide" if self.btn_toggle_advanced.isChecked() else "builder.advanced.show")
         )
@@ -1159,6 +1518,29 @@ class BuildCenterView(QWidget):
             t("builder.snap.col.active"),
             t("builder.snap.col.actions"),
         ])
+
+        # ROCm Version Management card
+        self.lbl_c_rocm.setText(t("builder.rocm.title"))
+        self.lbl_rocm_current_key.setText(t("builder.rocm.current_label"))
+        self.lbl_rocm_need_prepare.setText(t("builder.rocm.need_prepare"))
+        self.lbl_rocm_channel.setText(t("builder.rocm.channel_label"))
+        prev_idx = self.combo_rocm_channel.currentIndex()
+        self.combo_rocm_channel.blockSignals(True)
+        self.combo_rocm_channel.setItemText(0, t("builder.rocm.channel_stable"))
+        self.combo_rocm_channel.setItemText(1, t("builder.rocm.channel_nightly"))
+        if prev_idx >= 0:
+            self.combo_rocm_channel.setCurrentIndex(prev_idx)
+        self.combo_rocm_channel.blockSignals(False)
+        self.combo_rocm_channel.setToolTip(t("builder.rocm.channel.tip"))
+        self.lbl_rocm_nightly_warn.setText(t("builder.rocm.nightly_warn"))
+        self.btn_rocm_check.setText(t("builder.rocm.check_btn"))
+        self.btn_rocm_check.setToolTip(t("builder.rocm.check.tip"))
+        self.lbl_rocm_versions.setText(t("builder.rocm.versions_label"))
+        self.combo_rocm_versions.setToolTip(t("builder.rocm.versions.tip"))
+        self.btn_rocm_install.setText(t("builder.rocm.install_btn"))
+        self.btn_rocm_install.setToolTip(t("builder.rocm.install.tip"))
+        self.btn_rocm_rollback.setToolTip(t("builder.rocm.rollback.tip"))
+        self._refresh_rocm_controls()
 
         # Layer 3 (Advanced)
         self.lbl_adv_opt.setText(t("builder.arch.label"))

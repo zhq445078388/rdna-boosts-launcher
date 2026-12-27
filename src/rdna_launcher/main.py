@@ -160,11 +160,20 @@ def run_selftest(paths: LauncherPaths) -> tuple[bool, dict[str, Any]]:
     }
 
 
+def _preferred_rocm_python(settings: LauncherSettings) -> str | None:
+    if isinstance(settings.last_run_config, dict):
+        val = str(settings.last_run_config.get("preferred_rocm_python") or "").strip()
+        if val:
+            return val
+    return None
+
+
 def _print_info(paths: LauncherPaths) -> int:
     settings = load_settings(paths.settings_file)
+    preferred = _preferred_rocm_python(settings)
     host = collect_host_info(probe_paths=[paths.data_dir, paths.repo_root])
     try:
-        tc = detect_toolchain()
+        tc = detect_toolchain(preferred_rocm_python=preferred, data_dir=paths.data_dir)
         toolchain_summary: dict[str, Any] = {
             "ready": tc.ready,
             "rocm_python": tc.rocm_python,
@@ -190,8 +199,11 @@ def _print_info(paths: LauncherPaths) -> int:
     return 0
 
 
-def _check_toolchain() -> int:
-    report = detect_toolchain()
+def _check_toolchain(paths: LauncherPaths | None = None) -> int:
+    resolved = paths if paths is not None else resolve_paths()
+    settings = load_settings(resolved.settings_file)
+    preferred = _preferred_rocm_python(settings)
+    report = detect_toolchain(preferred_rocm_python=preferred, data_dir=resolved.data_dir)
     print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     return 0
 
@@ -248,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         return _print_info(paths)
 
     if args.check_toolchain:
-        return _check_toolchain()
+        return _check_toolchain(paths)
 
     if args.stop_server:
         return _stop_server()

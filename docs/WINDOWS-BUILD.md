@@ -4,9 +4,13 @@ This guide describes the Windows 11 toolchain, patch pipeline, build shapes, and
 
 ## 1. Prerequisites
 
-The launcher's Build Center probes these components automatically (`python -m rdna_launcher --check-toolchain`):
+In the launcher UI, click **Prepare Build Environment & Build** in the **Build Center** (or leave it checked in the First-Run Setup Wizard) to automatically download and install all missing components below into `<DataDir>\toolchain\`. Only **Visual Studio 2022 Build Tools** prompts once for Windows administrator (UAC) confirmation. You can override any download URL or PEP 503 index under **Settings → Advanced → Custom Download Sources** (both `http://` and `https://` are supported), and switch or roll back ROCm versions (default `10.0.0`, stable/nightly) from the **ROCm Version Management** card.
 
-1. **Python ROCm SDK wheels** (from AMD ROCm / TheRock):
+> **ROCm Isolation Policy**: The launcher **always uses its own ROCm installation** inside `<DataDir>\toolchain\python` and never scans or reuses system Python ROCm installations (this keeps the default `10.0.0` version pinned and ensures **ROCm Version Management** matches the compiler actually used). General tools such as Git, Visual Studio Build Tools, Windows SDK, and fallback CMake/Ninja can still be reused from the system. Developers who want to build with their own ROCm Python environment can explicitly set its `python.exe` path under **Settings → Advanced → Use my own ROCm (Developer Option)** (when set, the Build Center's **ROCm Version Management** is disabled).
+
+If you prefer installing prerequisites manually, the launcher's Build Center probes these components automatically (`python -m rdna_launcher --check-toolchain --data-dir <DataDir>`):
+
+1. **Python ROCm SDK wheels** (from AMD ROCm / TheRock, installed into `<DataDir>\toolchain\python` or the developer-specified ROCm Python):
    - `_rocm_sdk_core` — core runtime libraries and compiler tools
    - `_rocm_sdk_devel` — headers, CMake config files, and development libs
    - `_rocm_sdk_libraries*` — math libraries (`rocblas`, `hipblaslt`, etc.)

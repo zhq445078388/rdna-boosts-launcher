@@ -20,8 +20,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..builder.toolchain_installer import InstallerConfig
 from ..core.settings import LauncherSettings
 from .i18n import I18n
+
+_SOURCE_FIELD_SPECS: tuple[tuple[str, str], ...] = (
+    ("python_embed_url", "settings.sources.python_embed"),
+    ("get_pip_url", "settings.sources.get_pip"),
+    ("mingit_releases_api_url", "settings.sources.mingit_api"),
+    ("mingit_zip_url", "settings.sources.mingit_zip"),
+    ("vs_buildtools_url", "settings.sources.vs_buildtools"),
+    ("rocm_stable_index_url", "settings.sources.rocm_stable"),
+    ("rocm_nightly_index_url", "settings.sources.rocm_nightly"),
+    ("rocm_extra_index_url", "settings.sources.rocm_extra"),
+)
 
 
 def _card(title: str = "") -> tuple[QFrame, QVBoxLayout, QLabel]:
@@ -48,6 +60,7 @@ class SettingsView(QWidget):
         self._data_dir = data_dir
         self._loading = False
         self._last_emitted: dict[str, object] = {}
+        self._default_cfg = InstallerConfig()
 
         self._build_ui()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
@@ -147,6 +160,9 @@ class SettingsView(QWidget):
         l_tc.addWidget(self.lbl_tc_note)
         f_tc = QFormLayout()
         self.lbl_rocm_py = QLabel()
+        rocm_field_col = QVBoxLayout()
+        rocm_field_col.setContentsMargins(0, 0, 0, 0)
+        rocm_field_col.setSpacing(4)
         tc_row = QHBoxLayout()
         self.edit_rocm_py = QLineEdit()
         self.edit_rocm_py.editingFinished.connect(self._emit_changes)
@@ -154,10 +170,98 @@ class SettingsView(QWidget):
         self.btn_browse_rocm_py.clicked.connect(self._browse_rocm_py)
         tc_row.addWidget(self.edit_rocm_py, 1)
         tc_row.addWidget(self.btn_browse_rocm_py)
-        f_tc.addRow(self.lbl_rocm_py, tc_row)
+        rocm_field_col.addLayout(tc_row)
+        self.lbl_rocm_py_hint = QLabel()
+        self.lbl_rocm_py_hint.setObjectName("mutedLabel")
+        self.lbl_rocm_py_hint.setWordWrap(True)
+        rocm_field_col.addWidget(self.lbl_rocm_py_hint)
+        f_tc.addRow(self.lbl_rocm_py, rocm_field_col)
         l_tc.addLayout(f_tc)
+
+        # Collapsible custom download sources (mirror / intranet server)
+        self.btn_toggle_sources = QPushButton()
+        self.btn_toggle_sources.setProperty("variant", "disclosure")
+        self.btn_toggle_sources.setCheckable(True)
+        self.btn_toggle_sources.setChecked(False)
+        self.btn_toggle_sources.toggled.connect(self._on_toggle_sources)
+        l_tc.addWidget(self.btn_toggle_sources)
+
+        self.sources_panel = QFrame()
+        self.sources_panel.setProperty("subcard", "true")
+        src_lay = QVBoxLayout(self.sources_panel)
+        src_lay.setContentsMargins(14, 12, 14, 12)
+        src_lay.setSpacing(8)
+
+        self.lbl_sources_note = QLabel()
+        self.lbl_sources_note.setObjectName("mutedLabel")
+        self.lbl_sources_note.setWordWrap(True)
+        src_lay.addWidget(self.lbl_sources_note)
+
+        self.source_edits: dict[str, QLineEdit] = {}
+        self.source_labels: dict[str, QLabel] = {}
+        self.source_defaults: dict[str, QLabel] = {}
+
+        for field_name, i18n_key in _SOURCE_FIELD_SPECS:
+            row_wrap = QVBoxLayout()
+            row_wrap.setSpacing(2)
+            lbl = QLabel()
+            self.source_labels[field_name] = lbl
+            edit = QLineEdit()
+            edit.setProperty("mono", "true")
+            edit.editingFinished.connect(self._emit_changes)
+            self.source_edits[field_name] = edit
+            def_lbl = QLabel()
+            def_lbl.setObjectName("mutedLabel")
+            def_lbl.setWordWrap(True)
+            self.source_defaults[field_name] = def_lbl
+            row_wrap.addWidget(lbl)
+            row_wrap.addWidget(edit)
+            row_wrap.addWidget(def_lbl)
+            src_lay.addLayout(row_wrap)
+
+        self.chk_try_sidecar = QCheckBox()
+        self.chk_try_sidecar.toggled.connect(self._emit_changes)
+        src_lay.addWidget(self.chk_try_sidecar)
+
+        src_btn_row = QHBoxLayout()
+        self.btn_reset_sources = QPushButton()
+        self.btn_reset_sources.setProperty("variant", "secondary")
+        self.btn_reset_sources.clicked.connect(self._reset_sources_to_default)
+        src_btn_row.addWidget(self.btn_reset_sources)
+        src_btn_row.addStretch(1)
+        src_lay.addLayout(src_btn_row)
+
+        self.sources_panel.setVisible(False)
+        l_tc.addWidget(self.sources_panel)
+
         lay.addWidget(c_tc)
         lay.addStretch(1)
+
+    def _on_toggle_sources(self, checked: bool) -> None:
+        self.sources_panel.setVisible(bool(checked))
+        self.btn_toggle_sources.setText(
+            self._i18n.tr("settings.sources.hide" if checked else "settings.sources.show")
+        )
+
+    def _collect_toolchain_sources(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        defaults = self._default_cfg
+        for field_name, _key in _SOURCE_FIELD_SPECS:
+            val = self.source_edits[field_name].text().strip()
+            default_val = str(getattr(defaults, field_name) or "")
+            if val and val != default_val:
+                out[field_name] = val
+        if bool(self.chk_try_sidecar.isChecked()) != bool(defaults.try_sidecar_digest):
+            out["try_sidecar_digest"] = bool(self.chk_try_sidecar.isChecked())
+        return out
+
+    def _reset_sources_to_default(self) -> None:
+        self._loading = True
+        for field_name, _key in _SOURCE_FIELD_SPECS:
+            self.source_edits[field_name].setText("")
+        self.chk_try_sidecar.setChecked(bool(self._default_cfg.try_sidecar_digest))
+        self._loading = False
+        self._emit_changes()
 
     def load_settings(self, settings: LauncherSettings) -> None:
         self._loading = True
@@ -174,6 +278,20 @@ class SettingsView(QWidget):
         if isinstance(settings.last_run_config, dict):
             preferred_py = str(settings.last_run_config.get("preferred_rocm_python") or "")
         self.edit_rocm_py.setText(preferred_py)
+
+        src_map = settings.toolchain_sources if isinstance(settings.toolchain_sources, dict) else {}
+        for field_name, _key in _SOURCE_FIELD_SPECS:
+            raw_val = src_map.get(field_name)
+            default_val = str(getattr(self._default_cfg, field_name) or "")
+            if raw_val is not None and str(raw_val).strip() != default_val:
+                self.source_edits[field_name].setText(str(raw_val).strip())
+            else:
+                self.source_edits[field_name].setText("")
+        raw_sidecar = src_map.get("try_sidecar_digest")
+        self.chk_try_sidecar.setChecked(
+            bool(raw_sidecar) if raw_sidecar is not None else bool(self._default_cfg.try_sidecar_digest)
+        )
+
         self._last_emitted = {
             "theme": str(self.combo_theme.currentData() or "dark"),
             "language": str(self.combo_lang.currentData() or "zh"),
@@ -182,6 +300,7 @@ class SettingsView(QWidget):
             "proxy_enabled": bool(self.chk_proxy.isChecked()),
             "proxy_url": self.edit_proxy_url.text().strip(),
             "preferred_rocm_python": self.edit_rocm_py.text().strip(),
+            "toolchain_sources": self._collect_toolchain_sources(),
         }
         self._loading = False
 
@@ -203,7 +322,7 @@ class SettingsView(QWidget):
     def _emit_changes(self) -> None:
         if self._loading:
             return
-        payload = {
+        payload: dict[str, object] = {
             "theme": str(self.combo_theme.currentData() or "dark"),
             "language": str(self.combo_lang.currentData() or "zh"),
             "minimize_to_tray": bool(self.chk_min_tray.isChecked()),
@@ -211,6 +330,7 @@ class SettingsView(QWidget):
             "proxy_enabled": bool(self.chk_proxy.isChecked()),
             "proxy_url": self.edit_proxy_url.text().strip(),
             "preferred_rocm_python": self.edit_rocm_py.text().strip(),
+            "toolchain_sources": self._collect_toolchain_sources(),
         }
         changed: dict[str, object] = {}
         for k, v in payload.items():
@@ -249,10 +369,33 @@ class SettingsView(QWidget):
         self.lbl_c_tc.setText(t("settings.card.toolchain"))
         self.lbl_tc_note.setText(t("settings.advanced.note"))
         self.lbl_rocm_py.setText(t("settings.tc.rocm_py"))
+        self.lbl_rocm_py.setToolTip(t("settings.rocm_py.tip"))
+        self.lbl_rocm_py_hint.setText(t("settings.tc.rocm_py_hint"))
+        self.lbl_rocm_py_hint.setToolTip(t("settings.rocm_py.tip"))
         self.edit_rocm_py.setPlaceholderText(t("settings.tc.rocm_py_ph"))
         self.edit_rocm_py.setToolTip(t("settings.rocm_py.tip"))
         self.btn_browse_rocm_py.setText(t("common.browse"))
         self.btn_browse_rocm_py.setToolTip(t("settings.rocm_py.tip"))
+        self.btn_toggle_sources.setText(
+            t("settings.sources.hide" if self.btn_toggle_sources.isChecked() else "settings.sources.show")
+        )
+        self.lbl_sources_note.setText(t("settings.sources.note"))
+        for field_name, i18n_key in _SOURCE_FIELD_SPECS:
+            self.source_labels[field_name].setText(t(i18n_key))
+            default_val = str(getattr(self._default_cfg, field_name) or "")
+            if field_name == "mingit_zip_url":
+                self.source_defaults[field_name].setText(t("settings.sources.mingit_hint"))
+                self.source_edits[field_name].setPlaceholderText("http(s)://.../MinGit-*-64-bit.zip")
+            else:
+                self.source_defaults[field_name].setText(
+                    t("settings.sources.default_fmt", value=default_val)
+                )
+                self.source_edits[field_name].setPlaceholderText(default_val)
+            self.source_edits[field_name].setToolTip(t(f"{i18n_key}.tip"))
+        self.chk_try_sidecar.setText(t("settings.sources.try_sidecar"))
+        self.chk_try_sidecar.setToolTip(t("settings.sources.try_sidecar.tip"))
+        self.btn_reset_sources.setText(t("settings.sources.reset_all"))
+        self.btn_reset_sources.setToolTip(t("settings.sources.reset_all.tip"))
         self.lbl_c_wiz.setText(t("settings.card.wizard"))
         self.btn_reopen_wiz.setText(t("settings.wizard.reopen"))
         self.btn_reopen_wiz.setToolTip(t("settings.reopen_wizard.tip"))
