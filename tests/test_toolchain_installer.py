@@ -78,6 +78,55 @@ def _make_zip(path: Path, files: dict[str, bytes]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _make_disk_report(
+    root: Path | str,
+    *,
+    rocm: bool = False,
+    vs: bool = False,
+    git: bool = False,
+    cmake_ninja: bool = False,
+    ready: bool = False,
+) -> ToolchainReport:
+    base = Path(root) / "_disk_tc"
+    base.mkdir(parents=True, exist_ok=True)
+    kw: dict[str, object] = {"ready": ready}
+    if rocm:
+        core = base / "core"
+        devel = base / "devel"
+        core.mkdir(exist_ok=True)
+        devel.mkdir(exist_ok=True)
+        py = base / "python.exe"
+        clang = base / "clang.exe"
+        clangxx = base / "clang++.exe"
+        for f in (py, clang, clangxx):
+            f.write_bytes(b"fake")
+        kw.update(
+            rocm_python=str(py),
+            rocm_sdk_core=str(core),
+            rocm_sdk_devel=str(devel),
+            clang=str(clang),
+            clangxx=str(clangxx),
+        )
+    if vs:
+        vcvars = base / "vcvars64.bat"
+        mt = base / "mt.exe"
+        rc = base / "rc.exe"
+        for f in (vcvars, mt, rc):
+            f.write_bytes(b"fake")
+        kw.update(vcvars64=str(vcvars), mt_exe=str(mt), rc_exe=str(rc))
+    if git:
+        git_exe = base / "git.exe"
+        git_exe.write_bytes(b"fake")
+        kw["git"] = str(git_exe)
+    if cmake_ninja:
+        cmake = base / "cmake.exe"
+        ninja = base / "ninja.exe"
+        cmake.write_bytes(b"fake")
+        ninja.write_bytes(b"fake")
+        kw.update(cmake=str(cmake), ninja=str(ninja))
+    return ToolchainReport(**kw)
+
+
 class TestPlanToolchainInstall(unittest.TestCase):
     def test_all_missing_plans_every_component_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -95,20 +144,7 @@ class TestPlanToolchainInstall(unittest.TestCase):
 
     def test_all_detected_skips_everything_and_no_admin(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            report = ToolchainReport(
-                ready=True,
-                rocm_python="C:/fake/python.exe",
-                rocm_sdk_core="C:/fake/core",
-                rocm_sdk_devel="C:/fake/devel",
-                clang="C:/fake/clang.exe",
-                clangxx="C:/fake/clang++.exe",
-                cmake="C:/fake/cmake.exe",
-                ninja="C:/fake/ninja.exe",
-                git="C:/fake/git.exe",
-                vcvars64="C:/fake/vcvars64.bat",
-                mt_exe="C:/fake/mt.exe",
-                rc_exe="C:/fake/rc.exe",
-            )
+            report = _make_disk_report(td, rocm=True, vs=True, git=True, cmake_ninja=True, ready=True)
             plan = ti.plan_toolchain_install(td, report=report, gpu_archs=["gfx1201"])
             self.assertEqual(plan.pending_components, [])
             self.assertFalse(plan.requires_admin)
@@ -120,12 +156,7 @@ class TestPlanToolchainInstall(unittest.TestCase):
 
     def test_partial_detected_and_low_disk_space(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            report = ToolchainReport(
-                git="C:/fake/git.exe",
-                vcvars64="C:/fake/vcvars64.bat",
-                mt_exe="C:/fake/mt.exe",
-                rc_exe="C:/fake/rc.exe",
-            )
+            report = _make_disk_report(td, git=True, vs=True)
             with mock.patch.object(ti, "query_free_disk_bytes", return_value=100 * 1024 * 1024):
                 plan = ti.plan_toolchain_install(td, report=report, gpu_archs=["gfx1100"])
             self.assertEqual(
@@ -260,12 +291,10 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
             py_exe.parent.mkdir(parents=True, exist_ok=True)
             py_exe.write_bytes(b"fake")
 
-            report = ToolchainReport(
-                vcvars64="C:/vs/vcvars64.bat",
-                mt_exe="C:/sdk/mt.exe",
-                rc_exe="C:/sdk/rc.exe",
-            )
-            plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
+            report = _make_disk_report(dd, vs=True)
+            ok_py = subprocess.CompletedProcess(args=[str(py_exe)], returncode=0, stdout="", stderr="")
+            with mock.patch.object(ti.subprocess, "run", return_value=ok_py):
+                plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
             self.assertEqual([c.id for c in plan.pending_components], ["cmake_ninja", "rocm_sdk"])
 
             executed_cmds: list[list[str]] = []
@@ -284,15 +313,11 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
 
             def _fake_detect(**_kw: object) -> ToolchainReport:
                 if rocm_installed["done"]:
-                    return ToolchainReport(
-                        rocm_sdk_core="C:/fake/core",
-                        rocm_sdk_devel="C:/fake/devel",
-                        clang="C:/fake/clang.exe",
-                        clangxx="C:/fake/clang++.exe",
-                    )
+                    return _make_disk_report(dd, rocm=True)
                 return ToolchainReport()
 
             with (
+                mock.patch.object(ti.subprocess, "run", return_value=ok_py),
                 mock.patch.object(ti, "_run_subprocess", side_effect=_fake_subproc),
                 mock.patch.object(ti, "detect_toolchain", side_effect=_fake_detect),
             ):
@@ -330,16 +355,7 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
 
 class TestVsBuildToolsAndCancel(unittest.TestCase):
     def _plan_vs_only(self, dd: Path) -> ti.InstallPlan:
-        report = ToolchainReport(
-            rocm_python="C:/fake/python.exe",
-            rocm_sdk_core="C:/fake/core",
-            rocm_sdk_devel="C:/fake/devel",
-            clang="C:/fake/clang.exe",
-            clangxx="C:/fake/clang++.exe",
-            cmake="C:/fake/cmake.exe",
-            ninja="C:/fake/ninja.exe",
-            git="C:/fake/git.exe",
-        )
+        report = _make_disk_report(dd, rocm=True, cmake_ninja=True, git=True)
         return ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
 
     def _fake_download(self, _url: str, dest: Path, **_kw: object) -> Path:
@@ -387,11 +403,7 @@ class TestVsBuildToolsAndCancel(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dd = Path(td)
             plan = self._plan_vs_only(dd)
-            vs_ready = ToolchainReport(
-                vcvars64="C:/vs/vcvars64.bat",
-                mt_exe="C:/sdk/mt.exe",
-                rc_exe="C:/sdk/rc.exe",
-            )
+            vs_ready = _make_disk_report(dd, vs=True)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=self._fake_download),
                 mock.patch.object(ti, "verify_authenticode_microsoft", return_value=None),
@@ -822,12 +834,7 @@ class TestP1AndP2Regressions(unittest.TestCase):
             src_zip = dd / "py_embed.zip"
             _make_zip(src_zip, {"python.exe": b"fake-py", "python311._pth": b"#import site\n"})
             cfg = ti.InstallerConfig(python_embed_sha256="f" * 64)
-            report = ToolchainReport(
-                git="C:/fake/git.exe",
-                vcvars64="C:/fake/vcvars64.bat",
-                mt_exe="C:/fake/mt.exe",
-                rc_exe="C:/fake/rc.exe",
-            )
+            report = _make_disk_report(dd, git=True, vs=True)
             plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
 
             class _FakeOpener:
@@ -848,16 +855,7 @@ class TestP1AndP2Regressions(unittest.TestCase):
     def test_p2_1_vs_buildtools_rejects_unsigned_and_non_microsoft_signature(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dd = Path(td)
-            report = ToolchainReport(
-                rocm_python="C:/fake/python.exe",
-                rocm_sdk_core="C:/fake/core",
-                rocm_sdk_devel="C:/fake/devel",
-                clang="C:/fake/clang.exe",
-                clangxx="C:/fake/clang++.exe",
-                cmake="C:/fake/cmake.exe",
-                ninja="C:/fake/ninja.exe",
-                git="C:/fake/git.exe",
-            )
+            report = _make_disk_report(dd, rocm=True, cmake_ninja=True, git=True)
             plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
 
             def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
@@ -948,16 +946,7 @@ class TestP1AndP2Regressions(unittest.TestCase):
     def test_p2_1_vs_buildtools_accepts_valid_microsoft_signature(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dd = Path(td)
-            report = ToolchainReport(
-                rocm_python="C:/fake/python.exe",
-                rocm_sdk_core="C:/fake/core",
-                rocm_sdk_devel="C:/fake/devel",
-                clang="C:/fake/clang.exe",
-                clangxx="C:/fake/clang++.exe",
-                cmake="C:/fake/cmake.exe",
-                ninja="C:/fake/ninja.exe",
-                git="C:/fake/git.exe",
-            )
+            report = _make_disk_report(dd, rocm=True, cmake_ninja=True, git=True)
             plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
 
             def _fake_dl(_url: str, dest: Path, **_kw: object) -> Path:
@@ -975,11 +964,7 @@ class TestP1AndP2Regressions(unittest.TestCase):
                 }),
                 stderr="",
             )
-            vs_ready = ToolchainReport(
-                vcvars64="C:/vs/vcvars64.bat",
-                mt_exe="C:/sdk/mt.exe",
-                rc_exe="C:/sdk/rc.exe",
-            )
+            vs_ready = _make_disk_report(dd, vs=True)
             with (
                 mock.patch.object(ti, "download_file_resumable", side_effect=_fake_dl),
                 mock.patch.object(ti.subprocess, "run", return_value=valid_proc) as mock_run,
@@ -991,6 +976,153 @@ class TestP1AndP2Regressions(unittest.TestCase):
             self.assertEqual(res.status, "succeeded")
             mock_run.assert_called_once()
             mock_runas.assert_called_once()
+
+
+class TestRound2ReviewRegressions(unittest.TestCase):
+    def test_r2_p1_authenticode_strict_o_and_rdn_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "vs_BuildTools.exe"
+            exe.write_bytes(b"fake-vs-exe")
+
+            def _run_verify(status: str, subject: str) -> None:
+                fake_proc = subprocess.CompletedProcess(
+                    args=["powershell"],
+                    returncode=0,
+                    stdout=json.dumps({
+                        "Status": status,
+                        "StatusMessage": status,
+                        "Subject": subject,
+                    }),
+                    stderr="",
+                )
+                with mock.patch.object(ti.subprocess, "run", return_value=fake_proc):
+                    ti.verify_authenticode_microsoft(exe)
+
+            # Should pass: Status == "Valid" and parsed O == "Microsoft Corporation"
+            for valid_subject in (
+                "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                'CN="Microsoft Corporation", O="Microsoft Corporation", L=Redmond, C=US',
+                r'CN=Microsoft\, Build, O="Microsoft Corporation", L=Redmond, C=US',
+            ):
+                _run_verify("Valid", valid_subject)
+
+            # Should reject: non-Valid status
+            for bad_status in ("NotSigned", "HashMismatch", "UnknownError", "valid"):
+                with self.assertRaises(ti.ToolchainInstallError, msg=f"status={bad_status}"):
+                    _run_verify(
+                        bad_status,
+                        "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+                    )
+
+            # Should reject: O not strictly equal to "Microsoft Corporation" or spoofed via quotes/escapes
+            for bad_subject in (
+                "O=Microsoft Evil Corp",
+                "CN=Microsoft Corporation, O=Microsoft Evil Corp, L=Redmond, C=US",
+                'CN="Evil, O=Microsoft Corporation", O=Evil Corp, C=US',
+                r"CN=Evil\, O=Microsoft Corporation, O=Evil Corp, C=US",
+                r"CN=Microsoft Corporation, O=Microsoft\, Corporation, C=US",
+                "CN=Microsoft Corporation, L=Redmond, C=US",
+            ):
+                with self.assertRaises(ti.ToolchainInstallError, msg=f"subject={bad_subject}"):
+                    _run_verify("Valid", bad_subject)
+
+    def test_r2_p2_pep503_trailing_zero_normalization_order_independent(self) -> None:
+        links = [
+            '<a href="rocm-10.0.tar.gz">rocm-10.0.tar.gz</a>',
+            '<a href="rocm-10.0.0.tar.gz">rocm-10.0.0.tar.gz</a>',
+            '<a href="rocm-10.0rc1.tar.gz">rocm-10.0rc1.tar.gz</a>',
+            '<a href="rocm-10.0.0-rc1.tar.gz">rocm-10.0.0-rc1.tar.gz</a>',
+            '<a href="rocm-9.2.tar.gz">rocm-9.2.tar.gz</a>',
+            '<a href="rocm-9.2.0.tar.gz">rocm-9.2.0.tar.gz</a>',
+            '<a href="rocm-9.2.0.0.tar.gz">rocm-9.2.0.0.tar.gz</a>',
+        ]
+        orderings = [
+            links,
+            list(reversed(links)),
+            [links[1], links[6], links[3], links[0], links[4], links[2], links[5]],
+            [links[4], links[0], links[2], links[5], links[1], links[6], links[3]],
+        ]
+        stable_results = []
+        all_results = []
+        for order in orderings:
+            html = "<!DOCTYPE html><html><body>\n" + "\n".join(order) + "\n</body></html>"
+            stable_results.append(ti.parse_pep503_versions(html, include_prerelease=False))
+            all_results.append(ti.parse_pep503_versions(html, include_prerelease=True))
+
+        for res in stable_results:
+            self.assertEqual(res, ["10.0.0", "9.2.0.0"])
+        for res in all_results:
+            self.assertEqual(res, ["10.0.0", "10.0.0rc1", "9.2.0.0"])
+
+    def test_r2_s1_toolchain_python_usability_checks_pip_and_setuptools(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            py_exe = ti.toolchain_python_exe(dd)
+            py_exe.parent.mkdir(parents=True, exist_ok=True)
+            py_exe.write_bytes(b"fake-python")
+
+            ok_proc = subprocess.CompletedProcess(args=[str(py_exe)], returncode=0, stdout="", stderr="")
+            with mock.patch.object(ti.subprocess, "run", return_value=ok_proc) as mock_run:
+                self.assertTrue(ti.is_component_usable("toolchain_python", dd))
+                mock_run.assert_called_once()
+                cmd = mock_run.call_args[0][0]
+                self.assertEqual(cmd, [str(py_exe), "-c", "import pip, setuptools"])
+                self.assertGreater(mock_run.call_args[1].get("timeout", 0), 0)
+
+            fail_proc = subprocess.CompletedProcess(args=[str(py_exe)], returncode=1, stdout="", stderr="No module")
+            with mock.patch.object(ti.subprocess, "run", return_value=fail_proc):
+                self.assertFalse(ti.is_component_usable("toolchain_python", dd))
+
+            with mock.patch.object(
+                ti.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=[str(py_exe)], timeout=10.0),
+            ):
+                self.assertFalse(ti.is_component_usable("toolchain_python", dd))
+
+    def test_r2_s2_report_rocm_and_vs_require_paths_on_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            fake_report = ToolchainReport(
+                rocm_sdk_core=str(dd / "missing_core"),
+                rocm_sdk_devel=str(dd / "missing_devel"),
+                clang=str(dd / "missing_clang.exe"),
+                clangxx=str(dd / "missing_clang++.exe"),
+                vcvars64=str(dd / "missing_vcvars64.bat"),
+                mt_exe=str(dd / "missing_mt.exe"),
+                rc_exe=str(dd / "missing_rc.exe"),
+            )
+            self.assertFalse(ti.is_component_usable("rocm_sdk", dd, fake_report))
+            self.assertFalse(ti.is_component_usable("vs_buildtools", dd, fake_report))
+
+            core = dd / "core"
+            devel = dd / "devel"
+            core.mkdir()
+            devel.mkdir()
+            clang = dd / "clang.exe"
+            clangxx = dd / "clang++.exe"
+            vcvars64 = dd / "vcvars64.bat"
+            mt_exe = dd / "mt.exe"
+            rc_exe = dd / "rc.exe"
+            for p in (clang, clangxx, vcvars64, mt_exe, rc_exe):
+                p.write_bytes(b"ok")
+
+            real_report = ToolchainReport(
+                rocm_sdk_core=str(core),
+                rocm_sdk_devel=str(devel),
+                clang=str(clang),
+                clangxx=str(clangxx),
+                vcvars64=str(vcvars64),
+                mt_exe=str(mt_exe),
+                rc_exe=str(rc_exe),
+            )
+            self.assertTrue(ti.is_component_usable("rocm_sdk", dd, real_report))
+            self.assertTrue(ti.is_component_usable("vs_buildtools", dd, real_report))
+
+            clang.unlink()
+            rc_exe.unlink()
+            self.assertFalse(ti.is_component_usable("rocm_sdk", dd, real_report))
+            self.assertFalse(ti.is_component_usable("vs_buildtools", dd, real_report))
 
 
 if __name__ == "__main__":

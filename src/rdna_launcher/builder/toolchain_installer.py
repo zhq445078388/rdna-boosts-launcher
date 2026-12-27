@@ -455,6 +455,24 @@ def _unmark_component_completed(
     return state
 
 
+def _path_is_file(val: str | Path | None) -> bool:
+    if not val:
+        return False
+    try:
+        return Path(val).is_file()
+    except OSError:
+        return False
+
+
+def _path_is_dir(val: str | Path | None) -> bool:
+    if not val:
+        return False
+    try:
+        return Path(val).is_dir()
+    except OSError:
+        return False
+
+
 def is_component_usable(
     component_id: ComponentId,
     data_dir: Path | str,
@@ -468,7 +486,22 @@ def is_component_usable(
         tc = report if report is not None else detect_toolchain(data_dir=dd)
         return bool(tc.git)
     if component_id == "toolchain_python":
-        return toolchain_python_exe(dd).is_file()
+        py_exe = toolchain_python_exe(dd)
+        if not py_exe.is_file():
+            return False
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 10.0,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = _CREATE_NO_WINDOW
+        try:
+            res = subprocess.run([str(py_exe), "-c", "import pip, setuptools"], **kwargs)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
     if component_id == "cmake_ninja":
         scripts_dir = toolchain_python_dir(dd) / "Scripts"
         cmake_name = "cmake.exe" if os.name == "nt" else "cmake"
@@ -479,10 +512,19 @@ def is_component_usable(
         return bool(tc.cmake and tc.ninja)
     if component_id == "rocm_sdk":
         tc = report if report is not None else detect_toolchain(data_dir=dd)
-        return bool(tc.rocm_sdk_core and tc.rocm_sdk_devel and tc.clang and tc.clangxx)
+        return (
+            _path_is_dir(tc.rocm_sdk_core)
+            and _path_is_dir(tc.rocm_sdk_devel)
+            and _path_is_file(tc.clang)
+            and _path_is_file(tc.clangxx)
+        )
     if component_id == "vs_buildtools":
         tc = report if report is not None else detect_toolchain(data_dir=dd)
-        return bool(tc.vcvars64 and tc.mt_exe and tc.rc_exe)
+        return (
+            _path_is_file(tc.vcvars64)
+            and _path_is_file(tc.mt_exe)
+            and _path_is_file(tc.rc_exe)
+        )
     return False
 
 
@@ -1484,6 +1526,13 @@ def _extract_version_from_filename(filename: str, package_name: str = "rocm") ->
     return None
 
 
+def _canonical_release_len(canonical: str) -> int:
+    m = _PEP440_VERSION_RE.match(canonical)
+    if not m:
+        return 0
+    return len(m.group("release").split("."))
+
+
 def parse_pep503_versions(
     html_text: str,
     package_name: str = "rocm",
@@ -1493,8 +1542,7 @@ def parse_pep503_versions(
     """Parse a PEP 503 simple repository HTML page and return canonical PEP 440 versions newest-first."""
     parser = _Pep503LinkParser()
     parser.feed(html_text or "")
-    seen_keys: set[tuple[Any, ...]] = set()
-    parsed_items: list[tuple[tuple[Any, ...], str]] = []
+    best_by_key: dict[tuple[Any, ...], tuple[int, str]] = {}
     for href, text in parser.links:
         ver = _extract_version_from_filename(text, package_name) or _extract_version_from_filename(
             href, package_name
@@ -1507,11 +1555,12 @@ def parse_pep503_versions(
         canonical, sort_key, is_prerelease = parsed
         if not include_prerelease and is_prerelease:
             continue
-        if sort_key not in seen_keys:
-            seen_keys.add(sort_key)
-            parsed_items.append((sort_key, canonical))
-    parsed_items.sort(key=lambda item: item[0], reverse=True)
-    return [canonical for _key, canonical in parsed_items]
+        candidate = (_canonical_release_len(canonical), canonical)
+        prev = best_by_key.get(sort_key)
+        if prev is None or candidate > prev:
+            best_by_key[sort_key] = candidate
+    ordered = sorted(best_by_key.items(), key=lambda item: item[0], reverse=True)
+    return [canonical for _key, (_rel_len, canonical) in ordered]
 
 
 def list_rocm_versions(
@@ -1866,16 +1915,61 @@ def _shell_execute_runas(
             pass
 
 
+def _unescape_x509_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == '\\' and i + 1 < n:
+                out.append(inner[i + 1])
+                i += 2
+            elif ch == '"' and i + 1 < n and inner[i + 1] == '"':
+                out.append('"')
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out).strip()
+    out = []
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if ch == '\\' and i + 1 < n:
+            out.append(val[i + 1])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).strip()
+
+
 def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
-    """Parse X.509 Distinguished Name ``KEY=VALUE`` pairs (handling quoted commas)."""
+    """Parse X.509 Distinguished Name ``KEY=VALUE`` pairs (handling quotes and backslash escapes)."""
     rdns: dict[str, list[str]] = {}
     if not subject:
         return rdns
     parts: list[str] = []
     buf: list[str] = []
     in_quotes = False
-    for ch in subject:
+    i = 0
+    n = len(subject)
+    while i < n:
+        ch = subject[i]
+        if ch == '\\' and i + 1 < n:
+            buf.append(ch)
+            buf.append(subject[i + 1])
+            i += 2
+            continue
         if ch == '"':
+            if in_quotes and i + 1 < n and subject[i + 1] == '"':
+                buf.append('""')
+                i += 2
+                continue
             in_quotes = not in_quotes
             buf.append(ch)
         elif ch == "," and not in_quotes:
@@ -1883,6 +1977,7 @@ def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
             buf = []
         else:
             buf.append(ch)
+        i += 1
     if buf:
         parts.append("".join(buf).strip())
 
@@ -1891,7 +1986,7 @@ def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
             continue
         k, v = part.split("=", 1)
         key = k.strip().upper()
-        val = v.strip().strip('"').strip()
+        val = _unescape_x509_value(v)
         if key:
             rdns.setdefault(key, []).append(val)
     return rdns
@@ -1899,12 +1994,8 @@ def _parse_x509_rdns(subject: str) -> dict[str, list[str]]:
 
 def _is_microsoft_subject(subject: str) -> bool:
     rdns = _parse_x509_rdns(subject)
-    for key in ("O", "CN"):
-        for val in rdns.get(key, ()):
-            low = val.strip().lower()
-            if low in ("microsoft corporation", "microsoft") or low.startswith("microsoft "):
-                return True
-    return False
+    o_values = rdns.get("O", [])
+    return bool(o_values) and all(v == "Microsoft Corporation" for v in o_values)
 
 
 def verify_authenticode_microsoft(
@@ -1975,7 +2066,7 @@ def verify_authenticode_microsoft(
 
     status = str(payload.get("Status") or "").strip()
     subject = str(payload.get("Subject") or "").strip()
-    if status.lower() != "valid":
+    if status != "Valid":
         msg = str(payload.get("StatusMessage") or "").strip()
         raise ToolchainInstallError(
             f"Authenticode signature for {target.name} is not Valid (status={status!r}, detail={msg!r})"
