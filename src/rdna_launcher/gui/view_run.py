@@ -122,6 +122,7 @@ class RunConsoleView(QWidget):
         self._host_ram_available_mib: int = 0
         self._executable: str = "llama-server.exe"
         self._has_active_build: bool = False
+        self._build_runtime_ok: bool = False
         self._build_label: str = ""
         self._build_state: str = "idle"
         self._build_pct: float = 0.0
@@ -486,9 +487,11 @@ class RunConsoleView(QWidget):
         executable: str,
         has_active_build: bool,
         build_label: str = "",
+        runtime_ok: bool = True,
     ) -> None:
         self._executable = executable or "llama-server.exe"
         self._has_active_build = bool(has_active_build)
+        self._build_runtime_ok = bool(runtime_ok) if self._has_active_build else False
         self._build_label = str(build_label or "").strip()
         self.lbl_build_warn.setVisible(False)
         self._refresh_onboarding()
@@ -654,7 +657,7 @@ class RunConsoleView(QWidget):
         complete_models = self._complete_model_count()
         preset_count = len(self._presets)
         step_done = [
-            self._has_active_build,
+            self._has_active_build and self._build_runtime_ok,
             complete_models > 0,
             preset_count > 0,
             self._server_ready,
@@ -679,6 +682,8 @@ class RunConsoleView(QWidget):
                 s1_status = t("run.onboarding.step1.ready_plain")
         elif self._build_state in {"preparing", "running"}:
             s1_status = t("run.onboarding.step1.building", pct=int(round(self._build_pct)))
+        elif self._has_active_build and not self._build_runtime_ok:
+            s1_status = t("run.onboarding.step1.runtime_bad")
         else:
             s1_status = t("run.onboarding.step1.none")
 

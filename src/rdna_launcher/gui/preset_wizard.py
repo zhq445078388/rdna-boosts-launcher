@@ -100,9 +100,14 @@ def resolve_fit_badge(budget: VramBudget, tr: Callable[[str], str]) -> tuple[str
 
 def resolve_budget_verdict(budget: VramBudget, tr: Callable[[str], str]) -> tuple[str, str, str]:
     """Return plain-language ``(title, advice, tone)`` consistent with ``resolve_fit_badge``."""
+    vram_over = bool(budget.total_vram_mib > 0 and budget.estimated_total_mib > budget.usable_vram_mib)
     ram_over = bool(budget.host_ram_overflow)
-    if ram_over or budget.fit_mode == "oom_risk":
+    if ram_over and vram_over:
         return tr("budget.verdict.oom.title"), tr("budget.verdict.oom.advice"), "error"
+    if ram_over:
+        return tr("budget.verdict.ram_oom.title"), tr("budget.verdict.ram_oom.advice"), "error"
+    if budget.fit_mode == "oom_risk":
+        return tr("budget.verdict.vram_oom.title"), tr("budget.verdict.vram_oom.advice"), "error"
     if budget.wddm_shared_risk:
         return tr("budget.verdict.ram_tight.title"), tr("budget.verdict.ram_tight.advice"), "warn"
     if budget.fit_mode == "moe_spill" or budget.moe_spill_active or budget.estimated_host_spill_mib > 0:

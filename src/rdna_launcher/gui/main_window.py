@@ -101,7 +101,9 @@ class MainWindow(QMainWindow):
         self._explicit_quit = False
         self._server_state = "stopped"
         self._server_ready = False
-        self._health_probe_in_flight = False
+        self._health_probe_gen = 0
+        self._health_probe_in_flight_gen: int | None = None
+        self._health_probe_in_flight_target: tuple[str, int] | None = None
         self._building = False
         self._build_preparing = False
         self._build_packaging = False
@@ -488,13 +490,13 @@ class MainWindow(QMainWindow):
         if active is None:
             self.badge_build.setText(self.i18n.tr("top.build_none"))
             self.badge_build.setProperty("pill", "warn")
-            self.view_run.set_executable_state("llama-server.exe", False, "")
+            self.view_run.set_executable_state("llama-server.exe", False, "", runtime_ok=False)
         else:
             label = active.label or active.id
             self.badge_build.setText(self.i18n.tr("top.build_label", label=label))
             self.badge_build.setProperty("pill", "ok" if active.runtime_ok else "warn")
             exe = str(Path(active.bin_dir) / "llama-server.exe")
-            self.view_run.set_executable_state(exe, True, label)
+            self.view_run.set_executable_state(exe, True, label, runtime_ok=active.runtime_ok)
         _repolish(self.badge_build)
 
     def _sync_snapshots_ui(self) -> None:
@@ -541,20 +543,54 @@ class MainWindow(QMainWindow):
             host = "127.0.0.1"
         return host, port
 
+    @property
+    def _health_probe_in_flight(self) -> bool:
+        return self._health_probe_in_flight_gen == self._health_probe_gen
+
+    @_health_probe_in_flight.setter
+    def _health_probe_in_flight(self, value: bool) -> None:
+        if value:
+            self._health_probe_in_flight_gen = self._health_probe_gen
+        else:
+            self._health_probe_in_flight_gen = None
+            self._health_probe_in_flight_target = None
+
     def _poll_server_health(self) -> None:
-        if self._server_state != "running" or self._server_ready or self._health_probe_in_flight:
+        if self._server_state != "running" or self._server_ready:
             return
-        self._health_probe_in_flight = True
         host, port = self._current_probe_host_port()
+        target = (host, port)
+        if (
+            self._health_probe_in_flight_gen == self._health_probe_gen
+            and self._health_probe_in_flight_target == target
+        ):
+            return
+        gen = self._health_probe_gen
+        self._health_probe_in_flight_gen = gen
+        self._health_probe_in_flight_target = target
         self._run_async(
-            lambda: LlamaServerManager.probe_health(host, port),
-            on_ok=self._on_health_probe_result,
-            on_err=self._on_health_probe_error,
+            lambda h=host, p=port: LlamaServerManager.probe_health(h, p),
+            on_ok=lambda res, g=gen, tgt=target: self._on_health_probe_result(res, g, tgt),
+            on_err=lambda err, g=gen, tgt=target: self._on_health_probe_error(err, g, tgt),
         )
 
-    def _on_health_probe_result(self, res: object) -> None:
-        self._health_probe_in_flight = False
+    def _on_health_probe_result(
+        self,
+        res: object,
+        probe_gen: int | None = None,
+        probe_target: tuple[str, int] | None = None,
+    ) -> None:
+        if probe_gen is None or (
+            probe_gen == self._health_probe_in_flight_gen
+            and (probe_target is None or probe_target == self._health_probe_in_flight_target)
+        ):
+            self._health_probe_in_flight_gen = None
+            self._health_probe_in_flight_target = None
         if self._server_state != "running":
+            return
+        if probe_gen is not None and probe_gen != self._health_probe_gen:
+            return
+        if probe_target is not None and probe_target != self._current_probe_host_port():
             return
         if isinstance(res, dict) and res.get("ok"):
             self._server_ready = True
@@ -562,14 +598,27 @@ class MainWindow(QMainWindow):
             self.view_run.set_server_ready(True)
             self._update_server_badge()
 
-    def _on_health_probe_error(self, _err: str) -> None:
-        self._health_probe_in_flight = False
+    def _on_health_probe_error(
+        self,
+        _err: str,
+        probe_gen: int | None = None,
+        probe_target: tuple[str, int] | None = None,
+    ) -> None:
+        if probe_gen is None or (
+            probe_gen == self._health_probe_in_flight_gen
+            and (probe_target is None or probe_target == self._health_probe_in_flight_target)
+        ):
+            self._health_probe_in_flight_gen = None
+            self._health_probe_in_flight_target = None
 
     def open_chat_in_browser(self) -> None:
         self.view_run.open_chat_in_browser()
 
     def _on_server_state_changed(self, state: str) -> None:
         self._server_state = state
+        self._health_probe_gen += 1
+        self._health_probe_in_flight_gen = None
+        self._health_probe_in_flight_target = None
         if state == "running":
             self._server_ready = False
             self.view_run.set_server_ready(False)
@@ -662,9 +711,24 @@ class MainWindow(QMainWindow):
         if active is None:
             self.view_diagnostics.set_runtime_report(None)
             return
+        active_id = active.id
+        active_bin_dir = active.bin_dir
+        active_label = active.label or active.id
+        expected_sha = active.rocm_dll_sha256 or None
+
+        def _on_ok(report: object) -> None:
+            self.view_diagnostics.set_runtime_report(report)
+            cur = self.snapshots_mgr.get_active_snapshot(self.settings.active_build_id)
+            if cur is not None and cur.id == active_id and hasattr(report, "ok"):
+                ok = bool(getattr(report, "ok"))
+                self.badge_build.setProperty("pill", "ok" if ok else "warn")
+                _repolish(self.badge_build)
+                exe = str(Path(active_bin_dir) / "llama-server.exe")
+                self.view_run.set_executable_state(exe, True, active_label, runtime_ok=ok)
+
         self._run_async(
-            lambda: validate_bin_dir(Path(active.bin_dir), expected_sha256=active.rocm_dll_sha256 or None),
-            on_ok=self.view_diagnostics.set_runtime_report,
+            lambda: validate_bin_dir(Path(active_bin_dir), expected_sha256=expected_sha),
+            on_ok=_on_ok,
         )
 
     def refresh_hip_devices(self) -> None:
@@ -818,6 +882,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, self.i18n.tr("app.title"), f"Missing executable: {exe}")
             return False
         argv = [str(exe)] + list(plan.argv[1:])
+        self._health_probe_gen += 1
+        self._health_probe_in_flight_gen = None
+        self._health_probe_in_flight_target = None
         try:
             self.server_mgr.start(argv, env=plan.env, cwd=active.bin_dir)
         except Exception as exc:

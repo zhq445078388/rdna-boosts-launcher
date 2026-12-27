@@ -3578,6 +3578,364 @@ class TestNativeGui(unittest.TestCase):
             finally:
                 ed.close()
 
+    def test_revise1_p1_1_stale_health_probe_does_not_mark_new_server_ready(self) -> None:
+        import threading
+        import time
+        from unittest import mock
+
+        from rdna_launcher.core.presets import LauncherPreset
+        from rdna_launcher.derive.types import LaunchConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            win, _ = self._make_window(Path(td))
+            try:
+                p_a = LauncherPreset(
+                    id="p-a",
+                    name="Preset A",
+                    config={"model_path": r"D:\m\a.gguf", "host": "127.0.0.1", "port": 8091},
+                )
+                p_b = LauncherPreset(
+                    id="p-b",
+                    name="Preset B",
+                    config={"model_path": r"D:\m\b.gguf", "host": "127.0.0.1", "port": 8092},
+                )
+                win.view_run.set_presets([p_a, p_b], selected_id="p-a")
+                win.view_run.set_active_preset_id("p-a")
+
+                # 1) A's probe hangs -> A stopped -> B running -> A's stale OK arrives
+                entered_a = threading.Event()
+                release_a = threading.Event()
+                entered_b = threading.Event()
+                release_b = threading.Event()
+                call_idx = 0
+
+                def _fake_probe(host: str, port: int) -> dict[str, object]:
+                    nonlocal call_idx
+                    call_idx += 1
+                    if call_idx == 1:
+                        entered_a.set()
+                        release_a.wait(timeout=3.0)
+                        return {"ok": True, "status": 200}
+                    entered_b.set()
+                    release_b.wait(timeout=3.0)
+                    return {"ok": True, "status": 200}
+
+                with mock.patch(
+                    "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
+                    side_effect=_fake_probe,
+                ):
+                    win._on_server_state_changed("running")
+                    self.assertTrue(entered_a.wait(timeout=2.0))
+                    # Server A stops, Server B starts and enters running
+                    win._on_server_state_changed("stopped")
+                    win._on_server_state_changed("running")
+                    self.assertTrue(entered_b.wait(timeout=2.0))
+                    self.assertTrue(win._health_probe_in_flight)
+
+                    # Release stale Probe A -> must NOT mark B ready or clear B's in-flight flag
+                    release_a.set()
+                    for _ in range(25):
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertFalse(win._server_ready)
+                    self.assertTrue(win._health_probe_timer.isActive())
+                    self.assertTrue(win._health_probe_in_flight)
+
+                    # Release Probe B -> now B becomes ready
+                    release_b.set()
+                    deadline = time.monotonic() + 3.0
+                    while not win._server_ready and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertTrue(win._server_ready)
+                    self.assertFalse(win._health_probe_timer.isActive())
+
+                # 2) Preset switch changes host/port while probe is in flight
+                win._on_server_state_changed("stopped")
+                win.view_run.set_active_preset_id("p-a")
+                entered_port_a = threading.Event()
+                release_port_a = threading.Event()
+
+                def _fake_probe_port(host: str, port: int) -> dict[str, object]:
+                    if port == 8091:
+                        entered_port_a.set()
+                        release_port_a.wait(timeout=3.0)
+                        return {"ok": True, "status": 200}
+                    return {"ok": False, "status": 503}
+
+                with mock.patch(
+                    "rdna_launcher.gui.main_window.LlamaServerManager.probe_health",
+                    side_effect=_fake_probe_port,
+                ):
+                    win._on_server_state_changed("running")
+                    self.assertTrue(entered_port_a.wait(timeout=2.0))
+                    # Switch active preset to port 8092 before 8091 probe returns
+                    win.view_run.set_active_preset_id("p-b")
+                    release_port_a.set()
+                    for _ in range(25):
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertFalse(win._server_ready)
+                    self.assertTrue(win._health_probe_timer.isActive())
+            finally:
+                win.quit_application()
+
+    def test_revise1_p1_2_budget_verdict_distinguishes_vram_ram_and_both_oom(self) -> None:
+        from rdna_launcher.derive.budget import estimate_vram_budget
+        from rdna_launcher.derive.types import LaunchConfig, VramBudget
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import BudgetVerdictBanner, resolve_budget_verdict
+        from rdna_launcher.hardware.devices import HipDevice
+        from rdna_launcher.models.gguf import GgufInfo
+
+        # Dense 36 GiB model on a single 24 GiB GPU -> VRAM overflow, no host RAM overflow
+        dense_info = GgufInfo(
+            path=Path("/models/dense-36g.gguf"),
+            architecture="llama",
+            block_count=64,
+            context_length=131072,
+            embedding_length=5120,
+            head_count=40,
+            head_count_kv=8,
+            key_length=128,
+            value_length=128,
+            is_moe=False,
+            quant_label="Q6_K",
+            dense_and_emb_bytes=int(36 * 1024 ** 3),
+            expert_bytes=0,
+            total_size_bytes=int(36 * 1024 ** 3),
+        )
+        cfg = LaunchConfig(model_path=str(dense_info.path), context_size=32768, n_parallel=1)
+        devs = [HipDevice(id="ROCm0", index=0, name="RX 7900 XTX", arch="gfx1100", vram_total_mib=24576, vram_free_mib=23000)]
+
+        # Both host_ram_available_mib=0 (unknown) and ample RAM (128 GiB) must NOT say "RAM also insufficient"
+        for host_ram in (0, 128 * 1024):
+            b_dense = estimate_vram_budget(cfg, devs, dense_info, host_ram_available_mib=host_ram)
+            self.assertEqual(b_dense.fit_mode, "oom_risk")
+            self.assertFalse(b_dense.host_ram_overflow)
+
+            title_zh, advice_zh, tone_zh = resolve_budget_verdict(b_dense, I18n("zh").tr)
+            self.assertEqual(tone_zh, "error")
+            self.assertIn("显存放不下", title_zh)
+            self.assertNotIn("显存和内存都不够", title_zh)
+            self.assertIn("不支持把一部分放到内存", advice_zh)
+
+            title_en, advice_en, tone_en = resolve_budget_verdict(b_dense, I18n("en").tr)
+            self.assertEqual(tone_en, "error")
+            self.assertIn("does not fit in VRAM", title_en)
+            self.assertNotIn("VRAM and system RAM", title_en)
+            self.assertIn("cannot spill", advice_en)
+
+            banner = BudgetVerdictBanner()
+            try:
+                banner.update_verdict(b_dense, I18n("zh").tr)
+                self.assertEqual(banner.property("verdictBanner"), "error")
+                self.assertEqual(banner.lbl_title.text(), title_zh)
+                self.assertEqual(banner.lbl_advice.text(), advice_zh)
+            finally:
+                banner.close()
+
+        # RAM-only overflow (fits in VRAM, but host_ram_overflow=True)
+        b_ram_only = VramBudget(
+            total_vram_mib=32768,
+            usable_vram_mib=30000,
+            per_card_reserve_mib=1024,
+            model_weights_mib=18000,
+            kv_cache_mib=2000,
+            compute_scratch_mib=1000,
+            mtp_overhead_mib=0,
+            mmproj_overhead_mib=0,
+            estimated_total_mib=21000,
+            headroom_mib=9000,
+            host_ram_available_mib=8192,
+            estimated_host_spill_mib=0,
+            fit_mode="oom_risk",
+            host_ram_overflow=True,
+            wddm_shared_risk=True,
+        )
+        t_ram_zh, a_ram_zh, tone_ram = resolve_budget_verdict(b_ram_only, I18n("zh").tr)
+        self.assertEqual(tone_ram, "error")
+        self.assertIn("内存不够", t_ram_zh)
+        self.assertNotIn("显存和内存", t_ram_zh)
+        self.assertTrue(a_ram_zh.strip())
+
+        t_ram_en, _, _ = resolve_budget_verdict(b_ram_only, I18n("en").tr)
+        self.assertIn("Not enough system RAM", t_ram_en)
+
+        # Both VRAM and RAM overflow
+        b_both = estimate_vram_budget(cfg, devs, dense_info, host_ram_available_mib=4096)
+        self.assertTrue(b_both.host_ram_overflow)
+        self.assertGreater(b_both.estimated_total_mib, b_both.usable_vram_mib)
+        t_both_zh, _, tone_both = resolve_budget_verdict(b_both, I18n("zh").tr)
+        self.assertEqual(tone_both, "error")
+        self.assertIn("显存和内存都不够", t_both_zh)
+        t_both_en, _, _ = resolve_budget_verdict(b_both, I18n("en").tr)
+        self.assertIn("VRAM and system RAM", t_both_en)
+
+    def test_revise1_p2_1_onboarding_respects_engine_runtime_ok(self) -> None:
+        import time
+        from unittest import mock
+
+        from rdna_launcher.builder.snapshots import BuildSnapshot
+        from rdna_launcher.hardware.rocm_runtime import RuntimeValidationReport
+
+        with tempfile.TemporaryDirectory() as td:
+            win, _ = self._make_window(Path(td))
+            try:
+                bad_snap = BuildSnapshot(
+                    id="snap-bad",
+                    label="Broken Import",
+                    source="imported",
+                    bin_dir=str(Path(td) / "bin"),
+                    runtime_ok=False,
+                )
+                with mock.patch.object(win.snapshots_mgr, "get_active_snapshot", return_value=bad_snap):
+                    win._sync_build_badge()
+                self.assertEqual(win.badge_build.property("pill"), "warn")
+                row0 = win.view_run._onboarding_rows[0]
+                self.assertNotEqual(row0.lbl_icon.text(), "✓")
+                self.assertIn("运行库不完整", row0.lbl_status.text())
+                self.assertEqual(row0.frame.property("onboardingRow"), "current")
+                self.assertFalse(win.view_run.onboarding_card.isHidden())
+
+                # Runtime validation completing with ok=False also marks step 1 incomplete
+                good_meta_snap = BuildSnapshot(
+                    id="snap-stale",
+                    label="Stale Snap",
+                    source="imported",
+                    bin_dir=str(Path(td) / "bin"),
+                    runtime_ok=True,
+                )
+                win.settings.active_build_id = "snap-stale"
+                fail_report = RuntimeValidationReport(
+                    bin_dir=Path(td) / "bin",
+                    ok=False,
+                    missing_binaries=["llama-server.exe"],
+                    missing_rocm_dlls=["amdhip64_7.dll"],
+                    missing_library_dirs=[],
+                    library_file_counts={},
+                )
+                with (
+                    mock.patch.object(win.snapshots_mgr, "get_active_snapshot", return_value=good_meta_snap),
+                    mock.patch("rdna_launcher.gui.main_window.validate_bin_dir", return_value=fail_report),
+                ):
+                    win._sync_build_badge()
+                    self.assertEqual(win.view_run._onboarding_rows[0].lbl_icon.text(), "✓")
+                    win._refresh_runtime_validation()
+                    deadline = time.monotonic() + 3.0
+                    while win.view_run._onboarding_rows[0].lbl_icon.text() == "✓" and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                self.assertEqual(win.badge_build.property("pill"), "warn")
+                self.assertNotEqual(win.view_run._onboarding_rows[0].lbl_icon.text(), "✓")
+                self.assertEqual(win.view_run._onboarding_rows[0].frame.property("onboardingRow"), "current")
+                self.assertIn("运行库不完整", win.view_run._onboarding_rows[0].lbl_status.text())
+            finally:
+                win.quit_application()
+
+    def test_revise1_p2_2_wizard_disk_probe_pending_and_unavailable(self) -> None:
+        import threading
+        import time
+        from unittest import mock
+
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.wizard import FirstRunWizard
+
+        with tempfile.TemporaryDirectory() as td:
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_unavailable(_path: Path) -> int | None:
+                entered.set()
+                release.wait(timeout=3.0)
+                return None
+
+            with mock.patch("rdna_launcher.gui.wizard.query_free_disk_bytes", side_effect=_slow_unavailable):
+                wiz = FirstRunWizard(I18n("zh"), models_dir=Path(td), probe_toolchain=False)
+                try:
+                    wiz._next_step()
+                    wiz._next_step()
+                    self.assertEqual(wiz.stack.currentIndex(), 2)
+                    # While pending with "start download now" checked -> Finish disabled & checking text shown
+                    self.assertEqual(wiz._disk_probe_state, "pending")
+                    self.assertFalse(wiz.lbl_disk_free.isHidden())
+                    self.assertIn("正在检查磁盘空间", wiz.lbl_disk_free.text())
+                    self.assertFalse(wiz.btn_next.isEnabled())
+                    with mock.patch.object(wiz, "accept") as mock_acc:
+                        wiz._next_step()
+                        self.assertEqual(mock_acc.call_count, 0)
+
+                    # Unchecking start_now unblocks even while pending
+                    wiz.chk_start_now.setChecked(False)
+                    self.assertTrue(wiz.btn_next.isEnabled())
+                    wiz.chk_start_now.setChecked(True)
+                    self.assertFalse(wiz.btn_next.isEnabled())
+
+                    # Let async probe finish returning None -> unavailable: Finish enabled with warning
+                    deadline = time.monotonic() + 3.0
+                    while not entered.is_set() and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    release.set()
+                    deadline = time.monotonic() + 3.0
+                    while wiz._disk_probe_state == "pending" and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.app.processEvents()
+
+                    self.assertEqual(wiz._disk_probe_state, "unavailable")
+                    self.assertTrue(wiz.btn_next.isEnabled())
+                    self.assertFalse(wiz.lbl_disk_warn.isHidden())
+                    self.assertIn("无法检查剩余空间", wiz.lbl_disk_warn.text())
+                    with mock.patch.object(wiz, "accept") as mock_acc:
+                        wiz._next_step()
+                        self.assertEqual(mock_acc.call_count, 1)
+                finally:
+                    release.set()
+                    wiz.close()
+
+    def test_revise1_p2_3_copy_install_command_safe_after_card_rebuild(self) -> None:
+        import time
+
+        from PySide6.QtWidgets import QPushButton
+
+        from rdna_launcher.builder.toolchain import ToolStatus, ToolchainReport
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.view_builder import BuildCenterView
+
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+        view._COPY_RESET_MS = 30
+        try:
+            report = ToolchainReport(
+                ready=False,
+                items=[
+                    ToolStatus("cmake", "missing", fix_zh="pip install cmake", fix_en="pip install cmake"),
+                ],
+            )
+            view.set_toolchain(report)
+            self.assertGreaterEqual(len(view._missing_item_rows), 1)
+            row = view._missing_item_rows[0]
+            copy_btns = [b for b in row.findChildren(QPushButton) if "复制" in b.text()]
+            self.assertEqual(len(copy_btns), 1)
+            btn = copy_btns[0]
+
+            # Click copy -> text changes to "已复制", timer armed
+            btn.click()
+            self.assertEqual(btn.text(), i18n.tr("common.copied"))
+
+            # Rebuild guide cards before the reset timer fires (both via set_toolchain and language switch)
+            view.set_toolchain(report)
+            i18n.set_language("en")
+
+            # Wait past _COPY_RESET_MS and pump events -> must NOT raise RuntimeError on deleted QPushButton
+            deadline = time.monotonic() + 0.12
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+        finally:
+            view.close()
+
 
 if __name__ == "__main__":
     unittest.main()
