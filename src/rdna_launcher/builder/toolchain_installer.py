@@ -552,10 +552,36 @@ def _path_is_dir(val: str | Path | None) -> bool:
         return False
 
 
+def _norm_path_key(val: str | Path) -> str:
+    try:
+        resolved = str(Path(val).resolve())
+    except OSError:
+        resolved = os.path.abspath(str(val))
+    norm = os.path.normpath(resolved)
+    return norm.lower() if os.name == "nt" else norm
+
+
+def _is_allowed_rocm_python(
+    rocm_python: str | None,
+    data_dir: Path,
+    preferred_rocm_python: str | None = None,
+) -> bool:
+    """Return True only if ``rocm_python`` is the managed toolchain Python or explicit preferred Python."""
+    if not rocm_python or not str(rocm_python).strip():
+        return False
+    target_key = _norm_path_key(rocm_python)
+    allowed_keys = {_norm_path_key(toolchain_python_exe(data_dir))}
+    if preferred_rocm_python and str(preferred_rocm_python).strip():
+        allowed_keys.add(_norm_path_key(str(preferred_rocm_python).strip()))
+    return target_key in allowed_keys
+
+
 def is_component_usable(
     component_id: ComponentId,
     data_dir: Path | str,
     report: ToolchainReport | None = None,
+    *,
+    preferred_rocm_python: str | None = None,
 ) -> bool:
     """Verify via live filesystem/toolchain detection that ``component_id`` is usable."""
     dd = Path(data_dir)
@@ -590,9 +616,14 @@ def is_component_usable(
         tc = report if report is not None else detect_toolchain(data_dir=dd)
         return bool(tc.cmake and tc.ninja)
     if component_id == "rocm_sdk":
-        tc = report if report is not None else detect_toolchain(data_dir=dd)
+        tc = (
+            report
+            if report is not None
+            else detect_toolchain(preferred_rocm_python=preferred_rocm_python, data_dir=dd)
+        )
         return (
-            _path_is_dir(tc.rocm_sdk_core)
+            _is_allowed_rocm_python(tc.rocm_python, dd, preferred_rocm_python)
+            and _path_is_dir(tc.rocm_sdk_core)
             and _path_is_dir(tc.rocm_sdk_devel)
             and _path_is_file(tc.clang)
             and _path_is_file(tc.clangxx)
@@ -629,10 +660,16 @@ def plan_toolchain_install(
     report: ToolchainReport | None = None,
     gpu_archs: Sequence[str] | None = None,
     rocm_version: str = DEFAULT_ROCM_VERSION,
+    *,
+    preferred_rocm_python: str | None = None,
 ) -> InstallPlan:
     """Compute which toolchain components need installation and estimate sizes/time."""
     dd = Path(data_dir)
-    tc_report = report if report is not None else detect_toolchain(data_dir=dd)
+    tc_report = (
+        report
+        if report is not None
+        else detect_toolchain(preferred_rocm_python=preferred_rocm_python, data_dir=dd)
+    )
     state = load_install_state(dd)
     completed_set = set(state.get("completed_components") or [])
     archs = _normalize_gpu_archs(gpu_archs)
@@ -640,11 +677,13 @@ def plan_toolchain_install(
 
     has_git = is_component_usable("mingit", dd, tc_report)
     has_cmake_ninja = is_component_usable("cmake_ninja", dd, tc_report)
-    has_rocm = is_component_usable("rocm_sdk", dd, tc_report)
+    has_rocm = is_component_usable(
+        "rocm_sdk", dd, tc_report, preferred_rocm_python=preferred_rocm_python
+    )
     has_vs = is_component_usable("vs_buildtools", dd, tc_report)
     has_tc_python_file = is_component_usable("toolchain_python", dd, tc_report)
-    # If both cmake+ninja and ROCm SDK are already present via another environment,
-    # we do not need to provision toolchain Python.
+    # Only skip toolchain Python when both cmake+ninja and an allowed ROCm SDK
+    # (managed toolchain Python or explicitly specified preferred_rocm_python) are usable.
     need_tc_python = not (has_cmake_ninja and has_rocm)
     has_tc_python = (not need_tc_python) or has_tc_python_file
 

@@ -591,5 +591,96 @@ class TestFirstRunWizardToolchain(unittest.TestCase):
                 wiz.close()
 
 
+class TestRocmIsolationGui(unittest.TestCase):
+    def test_settings_view_custom_rocm_copy_and_tooltip_zh_and_en(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            i18n = I18n("zh")
+            view = SettingsView(i18n, Path(tmp))
+            try:
+                self.assertIn("使用我自己的 ROCm", view.lbl_rocm_py.text())
+                self.assertIn("开发者选项", view.lbl_rocm_py.text())
+                self.assertIn("留空则使用启动器自带的 ROCm（推荐）", view.lbl_rocm_py_hint.text())
+                self.assertIn("ROCm 版本管理", view.edit_rocm_py.toolTip())
+
+                i18n.set_language("en")
+                self.assertIn("Use my own ROCm", view.lbl_rocm_py.text())
+                self.assertIn("Developer Option", view.lbl_rocm_py.text())
+                self.assertIn("Leave blank to use the launcher's built-in ROCm", view.lbl_rocm_py_hint.text())
+                self.assertIn("ROCm Version Management", view.edit_rocm_py.toolTip())
+            finally:
+                view.close()
+
+    def test_rocm_card_disables_controls_and_shows_notice_when_preferred_set(self) -> None:
+        _app()
+        i18n = I18n("zh")
+        view = BuildCenterView(i18n)
+        try:
+            custom_path = r"C:\dev\my-rocm\python.exe"
+            view.set_rocm_versions(["10.0.0", "10.1.0"], channel="stable")
+            view.set_rocm_state(
+                current_version="10.0.0",
+                previous_version="9.0.0",
+                has_toolchain_python=True,
+                custom_rocm_python=custom_path,
+            )
+            self.assertFalse(view.lbl_rocm_custom_override.isHidden())
+            self.assertIn(custom_path, view.lbl_rocm_custom_override.text())
+            self.assertIn("版本管理不可用", view.lbl_rocm_custom_override.text())
+            self.assertFalse(view.btn_rocm_install.isEnabled())
+            self.assertFalse(view.btn_rocm_rollback.isEnabled())
+            self.assertFalse(view.btn_rocm_check.isEnabled())
+            self.assertFalse(view.combo_rocm_channel.isEnabled())
+
+            # English retranslation updates the override notice cleanly
+            i18n.set_language("en")
+            self.assertIn(custom_path, view.lbl_rocm_custom_override.text())
+            self.assertIn("Version management is unavailable", view.lbl_rocm_custom_override.text())
+
+            # Clearing custom override restores normal button states
+            view.set_rocm_state(
+                current_version="10.0.0",
+                previous_version="9.0.0",
+                has_toolchain_python=True,
+                custom_rocm_python=None,
+            )
+            self.assertTrue(view.lbl_rocm_custom_override.isHidden())
+            self.assertTrue(view.btn_rocm_install.isEnabled())
+            self.assertTrue(view.btn_rocm_rollback.isEnabled())
+        finally:
+            view.close()
+
+    def test_main_window_refresh_rocm_card_applies_preferred_override(self) -> None:
+        _app()
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = LauncherPaths(repo_root=Path(tmp), data_dir=Path(tmp) / "data")
+            paths.ensure_dirs()
+            settings = LauncherSettings(language="zh", theme="dark", minimize_to_tray=False)
+            win = MainWindow(paths, settings, enable_background_services=False)
+            try:
+                custom_py = Path(tmp) / "custom_python.exe"
+                custom_py.write_bytes(b"py")
+                win.settings.last_run_config = {"preferred_rocm_python": str(custom_py)}
+                win.view_builder.set_rocm_versions(["10.0.0"], channel="stable")
+
+                def _run_sync(fn, on_ok=None, on_err=None):
+                    res = fn()
+                    if on_ok is not None:
+                        on_ok(res)
+
+                with (
+                    mock.patch.object(win, "_run_async", side_effect=_run_sync),
+                    mock.patch("rdna_launcher.gui.main_window.current_rocm_version", return_value="10.0.0"),
+                ):
+                    win.refresh_rocm_card_status()
+
+                self.assertFalse(win.view_builder.lbl_rocm_custom_override.isHidden())
+                self.assertIn(str(custom_py), win.view_builder.lbl_rocm_custom_override.text())
+                self.assertFalse(win.view_builder.btn_rocm_install.isEnabled())
+                self.assertFalse(win.view_builder.btn_rocm_rollback.isEnabled())
+            finally:
+                win.close()
+
+
 if __name__ == "__main__":
     unittest.main()

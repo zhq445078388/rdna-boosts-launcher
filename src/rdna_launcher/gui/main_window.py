@@ -743,10 +743,13 @@ class MainWindow(QMainWindow):
             on_ok=self.view_diagnostics.set_host_info,
         )
 
-    def refresh_toolchain(self, on_done: Any = None) -> None:
-        preferred = ""
+    def _preferred_rocm_python(self) -> str:
         if isinstance(self.settings.last_run_config, dict):
-            preferred = str(self.settings.last_run_config.get("preferred_rocm_python") or "")
+            return str(self.settings.last_run_config.get("preferred_rocm_python") or "").strip()
+        return ""
+
+    def refresh_toolchain(self, on_done: Any = None) -> None:
+        preferred = self._preferred_rocm_python()
 
         def _done(report: object) -> None:
             if isinstance(report, ToolchainReport):
@@ -1227,11 +1230,14 @@ class MainWindow(QMainWindow):
         self.view_builder.btn_toggle_log.setChecked(True)
         self.view_builder.append_build_log("[toolchain] Planning required components...")
 
+        preferred = self._preferred_rocm_python()
+
         def _plan() -> InstallPlan:
             return plan_toolchain_install(
                 self.paths.data_dir,
                 report=self._last_toolchain,
                 gpu_archs=list(options.gpu_targets),
+                preferred_rocm_python=preferred or None,
             )
 
         def _on_plan(plan: object) -> None:
@@ -1294,13 +1300,20 @@ class MainWindow(QMainWindow):
         self._run_async(_plan, on_ok=_on_plan, on_err=_on_plan_err)
 
     def refresh_rocm_card_status(self) -> None:
+        preferred = self._preferred_rocm_python()
+
         def _probe() -> dict[str, Any]:
+            state = load_install_state(self.paths.data_dir)
+            prev = str(state.get("previous_rocm_version") or "").strip() or None
+            if preferred:
+                custom_py = Path(preferred)
+                has_py = custom_py.is_file()
+                cur = current_rocm_version(custom_py) if has_py else None
+                return {"has_py": has_py, "current": cur, "previous": prev, "custom": preferred}
             py = toolchain_python_exe(self.paths.data_dir)
             has_py = py.is_file()
             cur = current_rocm_version(py) if has_py else None
-            state = load_install_state(self.paths.data_dir)
-            prev = str(state.get("previous_rocm_version") or "").strip() or None
-            return {"has_py": has_py, "current": cur, "previous": prev}
+            return {"has_py": has_py, "current": cur, "previous": prev, "custom": ""}
 
         def _done(info: object) -> None:
             if not isinstance(info, dict):
@@ -1309,6 +1322,7 @@ class MainWindow(QMainWindow):
                 current_version=info.get("current"),
                 previous_version=info.get("previous"),
                 has_toolchain_python=bool(info.get("has_py")),
+                custom_rocm_python=str(info.get("custom") or "") or None,
             )
 
         self._run_async(_probe, on_ok=_done)
@@ -1769,13 +1783,17 @@ class MainWindow(QMainWindow):
             self.settings.proxy_url = str(payload["proxy_url"])
         if "proxy_enabled" in payload or "proxy_url" in payload:
             self.view_models.set_proxy_url(self.settings.effective_proxy())
+        rocm_py_changed = False
         if "preferred_rocm_python" in payload:
             if not isinstance(self.settings.last_run_config, dict):
                 self.settings.last_run_config = {}
-            self.settings.last_run_config["preferred_rocm_python"] = str(payload["preferred_rocm_python"])
+            self.settings.last_run_config["preferred_rocm_python"] = str(payload["preferred_rocm_python"]).strip()
+            rocm_py_changed = True
         if "toolchain_sources" in payload and isinstance(payload["toolchain_sources"], dict):
             self.settings.toolchain_sources = dict(payload["toolchain_sources"])
         self._save_settings()
+        if rocm_py_changed:
+            self.refresh_toolchain()
 
     def _count_existing_models_sync(self) -> int:
         if self._cached_models:

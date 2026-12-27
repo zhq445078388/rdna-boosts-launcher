@@ -95,7 +95,8 @@ def _make_disk_report(
         devel = base / "devel"
         core.mkdir(exist_ok=True)
         devel.mkdir(exist_ok=True)
-        py = base / "python.exe"
+        py = ti.toolchain_python_exe(root)
+        py.parent.mkdir(parents=True, exist_ok=True)
         clang = base / "clang.exe"
         clangxx = base / "clang++.exe"
         for f in (py, clang, clangxx):
@@ -1004,7 +1005,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             for p in (clang, clangxx, vcvars64, mt_exe, rc_exe):
                 p.write_bytes(b"ok")
 
+            tc_py = ti.toolchain_python_exe(dd)
+            tc_py.parent.mkdir(parents=True, exist_ok=True)
+            tc_py.write_bytes(b"ok")
             real_report = ToolchainReport(
+                rocm_python=str(tc_py),
                 rocm_sdk_core=str(core),
                 rocm_sdk_devel=str(devel),
                 clang=str(clang),
@@ -1635,6 +1640,249 @@ class TestU1ConfigurableSourcesDigestAndResume(unittest.TestCase):
         low = src.lower()
         self.assertNotIn("authenticode", low)
         self.assertNotIn("powershell", low)
+
+
+class TestRocmIsolationPolicy(unittest.TestCase):
+    @staticmethod
+    def _create_fake_rocm_layout(root: Path, label: str) -> tuple[Path, Path, Path]:
+        core = root / f"{label}_core"
+        devel = root / f"{label}_devel"
+        clang_bin = core / "lib" / "llvm" / "bin"
+        clang_bin.mkdir(parents=True, exist_ok=True)
+        devel.mkdir(parents=True, exist_ok=True)
+        (clang_bin / ("clang.exe" if os.name == "nt" else "clang")).write_bytes(b"c")
+        (clang_bin / ("clang++.exe" if os.name == "nt" else "clang++")).write_bytes(b"cxx")
+        return core, devel, clang_bin
+
+    def test_data_dir_ignores_system_rocm_python_and_plans_toolchain_python_and_rocm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "data_dir"
+            dd.mkdir()
+
+            # Simulate a system Python with full ROCm SDK visible via py -0p, where, LOCALAPPDATA, and sys.executable
+            local_app = root / "LocalAppData"
+            sys_py = local_app / "Programs" / "Python" / "Python311" / ("python.exe" if os.name == "nt" else "python")
+            sys_py.parent.mkdir(parents=True, exist_ok=True)
+            sys_py.write_bytes(b"sys-py")
+            sys_core, sys_devel, _ = self._create_fake_rocm_layout(root, "sys")
+
+            probed: list[str] = []
+            readonly_cmds: list[list[str]] = []
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                probed.append(exe)
+                if Path(exe).resolve() == sys_py.resolve():
+                    return {
+                        "python": str(sys_py.resolve()),
+                        "core": str(sys_core),
+                        "devel": str(sys_devel),
+                        "libraries": [],
+                    }
+                return None
+
+            def _fake_readonly(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+                readonly_cmds.append(list(cmd))
+                if cmd and (cmd[0].lower().endswith("py.exe") or cmd[0] == "py"):
+                    return 0, f" -V:3.11 *        {sys_py}\n", ""
+                if cmd and cmd[0] == "where":
+                    return 0, f"{sys_py}\n", ""
+                return 0, "1.0.0", ""
+
+            with (
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app), "HIP_PATH": ""}, clear=False),
+                mock.patch.object(toolchain_mod.sys, "executable", str(sys_py)),
+                mock.patch.object(
+                    toolchain_mod.shutil,
+                    "which",
+                    side_effect=lambda name: str(sys_py) if name in ("py", "python", "python3") else None,
+                ),
+                mock.patch.object(toolchain_mod, "_run_readonly", side_effect=_fake_readonly),
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report = detect_toolchain(data_dir=dd)
+                self.assertIsNone(report.rocm_python)
+                self.assertNotEqual(report.rocm_python, str(sys_py.resolve()))
+                rocm_item = next(i for i in report.items if i.name == "rocm_sdk")
+                self.assertEqual(rocm_item.status, "missing")
+                self.assertEqual(probed, [])
+                self.assertFalse(any(c and (c[0] == "where" or "-0p" in c) for c in readonly_cmds))
+
+                # Plan MUST include toolchain_python and rocm_sdk
+                plan = ti.plan_toolchain_install(dd, report=report, gpu_archs=["gfx1201"])
+                pending_ids = [c.id for c in plan.pending_components]
+                self.assertIn("toolchain_python", pending_ids)
+                self.assertIn("rocm_sdk", pending_ids)
+
+            # Even if a report referencing system Python is passed directly, rocm_sdk is NOT usable
+            sys_report = ToolchainReport(
+                rocm_python=str(sys_py.resolve()),
+                rocm_sdk_core=str(sys_core),
+                rocm_sdk_devel=str(sys_devel),
+                clang=str(sys_core / "lib" / "llvm" / "bin" / ("clang.exe" if os.name == "nt" else "clang")),
+                clangxx=str(sys_core / "lib" / "llvm" / "bin" / ("clang++.exe" if os.name == "nt" else "clang++")),
+                cmake=str(sys_py),
+                ninja=str(sys_py),
+            )
+            self.assertFalse(ti.is_component_usable("rocm_sdk", dd, sys_report))
+            plan_from_sys = ti.plan_toolchain_install(dd, report=sys_report, gpu_archs=["gfx1201"])
+            pending_sys = [c.id for c in plan_from_sys.pending_components]
+            self.assertIn("toolchain_python", pending_sys)
+            self.assertIn("rocm_sdk", pending_sys)
+
+    def test_data_dir_selects_managed_toolchain_python(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            tc_py = ti.toolchain_python_exe(dd)
+            tc_py.parent.mkdir(parents=True, exist_ok=True)
+            tc_py.write_bytes(b"tc-py")
+            core, devel, _ = self._create_fake_rocm_layout(dd, "tc")
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == tc_py.resolve():
+                    return {
+                        "python": str(tc_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report = detect_toolchain(data_dir=dd)
+            self.assertEqual(Path(report.rocm_python or "").resolve(), tc_py.resolve())
+            self.assertTrue(ti.is_component_usable("rocm_sdk", dd, report))
+
+    def test_preferred_rocm_python_selected_and_skips_rocm_sdk_in_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "data_dir"
+            dd.mkdir()
+            pref_dir = root / "my_rocm_py"
+            pref_py = pref_dir / ("python.exe" if os.name == "nt" else "python")
+            pref_scripts = pref_dir / "Scripts"
+            pref_scripts.mkdir(parents=True, exist_ok=True)
+            pref_py.write_bytes(b"pref-py")
+            cmake_name = "cmake.exe" if os.name == "nt" else "cmake"
+            ninja_name = "ninja.exe" if os.name == "nt" else "ninja"
+            (pref_scripts / cmake_name).write_bytes(b"pref-cmake")
+            (pref_scripts / ninja_name).write_bytes(b"pref-ninja")
+            core, devel, _ = self._create_fake_rocm_layout(root, "pref")
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == pref_py.resolve():
+                    return {
+                        "python": str(pref_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report = detect_toolchain(preferred_rocm_python=str(pref_py), data_dir=dd)
+
+            self.assertEqual(Path(report.rocm_python or "").resolve(), pref_py.resolve())
+            self.assertEqual(Path(report.cmake or "").resolve(), (pref_scripts / cmake_name).resolve())
+            self.assertEqual(Path(report.ninja or "").resolve(), (pref_scripts / ninja_name).resolve())
+            self.assertTrue(ti.is_component_usable("rocm_sdk", dd, report, preferred_rocm_python=str(pref_py)))
+
+            # With cmake/ninja present from preferred Scripts, both rocm_sdk and toolchain_python are skipped
+            plan_with_tools = ti.plan_toolchain_install(
+                dd,
+                report=report,
+                gpu_archs=["gfx1201"],
+                preferred_rocm_python=str(pref_py),
+            )
+            pending_with_tools = [c.id for c in plan_with_tools.pending_components]
+            self.assertNotIn("rocm_sdk", pending_with_tools)
+            self.assertNotIn("toolchain_python", pending_with_tools)
+
+            # Without cmake/ninja, rocm_sdk is still skipped while toolchain_python + cmake_ninja are planned
+            report_no_cmake = ToolchainReport(
+                rocm_python=report.rocm_python,
+                rocm_sdk_core=report.rocm_sdk_core,
+                rocm_sdk_devel=report.rocm_sdk_devel,
+                clang=report.clang,
+                clangxx=report.clangxx,
+            )
+            plan_no_cmake = ti.plan_toolchain_install(
+                dd,
+                report=report_no_cmake,
+                gpu_archs=["gfx1201"],
+                preferred_rocm_python=str(pref_py),
+            )
+            pending_no_cmake = [c.id for c in plan_no_cmake.pending_components]
+            self.assertNotIn("rocm_sdk", pending_no_cmake)
+            self.assertIn("toolchain_python", pending_no_cmake)
+            self.assertIn("cmake_ninja", pending_no_cmake)
+
+    def test_legacy_detect_toolchain_without_data_dir_still_scans_system(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_py = root / ("python.exe" if os.name == "nt" else "python")
+            sys_py.write_bytes(b"sys-py")
+            core, devel, _ = self._create_fake_rocm_layout(root, "legacy")
+
+            def _fake_probe(exe: str) -> dict[str, object] | None:
+                if Path(exe).resolve() == sys_py.resolve():
+                    return {
+                        "python": str(sys_py.resolve()),
+                        "core": str(core),
+                        "devel": str(devel),
+                        "libraries": [],
+                    }
+                return None
+
+            with (
+                mock.patch.object(toolchain_mod.sys, "executable", str(sys_py)),
+                mock.patch.object(toolchain_mod, "_probe_python_rocm_sdk", side_effect=_fake_probe),
+                mock.patch.object(toolchain_mod, "_probe_tool_version", return_value="1.0.0"),
+                mock.patch.object(toolchain_mod, "_find_vs_build_tools", return_value=(None, None)),
+                mock.patch.object(toolchain_mod, "_find_windows_sdk_tools", return_value=(None, None)),
+            ):
+                report = detect_toolchain()
+            self.assertEqual(Path(report.rocm_python or "").resolve(), sys_py.resolve())
+
+    def test_main_cli_passes_data_dir_and_preferred_to_detect_toolchain(self) -> None:
+        import contextlib
+        from rdna_launcher import main as main_mod
+        from rdna_launcher.core.settings import LauncherSettings, save_settings
+        from rdna_launcher.paths import resolve_paths
+
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            paths = resolve_paths(cli_data_dir=str(dd))
+            paths.ensure_dirs()
+            custom_py = str(dd / "custom" / "python.exe")
+            cfg = LauncherSettings(last_run_config={"preferred_rocm_python": custom_py})
+            save_settings(paths.settings_file, cfg)
+
+            with (
+                mock.patch.object(main_mod, "detect_toolchain", return_value=ToolchainReport()) as m_detect,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc_check = main_mod.main(["--check-toolchain", "--data-dir", str(dd)])
+                rc_info = main_mod.main(["--info", "--data-dir", str(dd)])
+
+            self.assertEqual(rc_check, 0)
+            self.assertEqual(rc_info, 0)
+            self.assertEqual(m_detect.call_count, 2)
+            for call in m_detect.call_args_list:
+                self.assertEqual(Path(call.kwargs["data_dir"]).resolve(), paths.data_dir.resolve())
+                self.assertEqual(call.kwargs["preferred_rocm_python"], custom_py)
 
 
 if __name__ == "__main__":

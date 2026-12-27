@@ -152,56 +152,58 @@ def _collect_python_candidates(
     raw: list[str] = []
     if preferred_rocm_python and str(preferred_rocm_python).strip():
         raw.append(str(preferred_rocm_python).strip())
-    if data_dir is not None and str(data_dir).strip():
+    has_data_dir = data_dir is not None and bool(str(data_dir).strip())
+    if has_data_dir:
         py_name = "python.exe" if os.name == "nt" else "python"
         raw.append(str(Path(data_dir) / "toolchain" / "python" / py_name))
-    if sys.executable:
-        raw.append(sys.executable)
-
-    # Query Windows Python launcher (`py -0p`)
-    py_launcher = shutil.which("py")
-    if py_launcher:
-        rc, out, _ = _run_readonly([py_launcher, "-0p"], timeout=4.0)
-        if rc == 0:
-            for line in out.splitlines():
-                m = re.search(r"([A-Za-z]:\\.+?python(?:\d+(?:\.\d+)*)?\.exe)\s*$", line.strip(), re.IGNORECASE)
-                if m:
-                    raw.append(m.group(1).strip())
-                else:
-                    parts = line.strip().split()
-                    if parts and parts[-1].lower().endswith(".exe") and Path(parts[-1]).is_file():
-                        raw.append(parts[-1])
-
-    # Query `where python` / PATH
-    if os.name == "nt":
-        rc, out, _ = _run_readonly(["where", "python"], timeout=4.0)
-        if rc == 0:
-            for line in out.splitlines():
-                cand = line.strip()
-                if cand:
-                    raw.append(cand)
     else:
-        wp = shutil.which("python3") or shutil.which("python")
-        if wp:
-            raw.append(wp)
+        if sys.executable:
+            raw.append(sys.executable)
 
-    # Standard Windows Python install directories
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            la_path = Path(local_app)
-            for pattern in (
-                "Programs/Python/Python*/python.exe",
-                "Python/pythoncore-*/python.exe",
-                "Python/bin/python.exe",
-            ):
-                for match in sorted(la_path.glob(pattern)):
-                    raw.append(str(match))
-        for env_name in ("ProgramFiles", "ProgramW6432"):
-            pf = os.environ.get(env_name, "")
-            if pf:
-                for match in sorted(Path(pf).glob("Python*/python.exe")):
-                    raw.append(str(match))
+        # Query Windows Python launcher (`py -0p`)
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            rc, out, _ = _run_readonly([py_launcher, "-0p"], timeout=4.0)
+            if rc == 0:
+                for line in out.splitlines():
+                    m = re.search(r"([A-Za-z]:\\.+?python(?:\d+(?:\.\d+)*)?\.exe)\s*$", line.strip(), re.IGNORECASE)
+                    if m:
+                        raw.append(m.group(1).strip())
+                    else:
+                        parts = line.strip().split()
+                        if parts and parts[-1].lower().endswith(".exe") and Path(parts[-1]).is_file():
+                            raw.append(parts[-1])
+
+        # Query `where python` / PATH
+        if os.name == "nt":
+            rc, out, _ = _run_readonly(["where", "python"], timeout=4.0)
+            if rc == 0:
+                for line in out.splitlines():
+                    cand = line.strip()
+                    if cand:
+                        raw.append(cand)
+        else:
+            wp = shutil.which("python3") or shutil.which("python")
+            if wp:
+                raw.append(wp)
+
+        # Standard Windows Python install directories
+        if os.name == "nt":
+            local_app = os.environ.get("LOCALAPPDATA", "")
+            if local_app:
+                la_path = Path(local_app)
+                for pattern in (
+                    "Programs/Python/Python*/python.exe",
+                    "Python/pythoncore-*/python.exe",
+                    "Python/bin/python.exe",
+                ):
+                    for match in sorted(la_path.glob(pattern)):
+                        raw.append(str(match))
+            for env_name in ("ProgramFiles", "ProgramW6432"):
+                pf = os.environ.get(env_name, "")
+                if pf:
+                    for match in sorted(Path(pf).glob("Python*/python.exe")):
+                        raw.append(str(match))
 
     # Deduplicate while preserving order; skip missing files and Store stubs if empty
     seen: set[str] = set()
@@ -402,9 +404,10 @@ def detect_toolchain(
             report.clang = report.clang or c
             report.clangxx = report.clangxx or cxx
 
-    # Fallback to HIP_PATH if no Python ROCm SDK was discovered
+    has_data_dir = data_dir is not None and bool(str(data_dir).strip())
+    # Fallback to HIP_PATH only in legacy (data_dir=None) discovery mode
     hip_env = os.environ.get("HIP_PATH", "").strip()
-    if not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
+    if not has_data_dir and not (report.rocm_sdk_core and report.rocm_sdk_devel) and hip_env:
         hip_root = Path(hip_env)
         if hip_root.is_dir():
             report.hip_path_fallback = str(hip_root)
@@ -483,15 +486,17 @@ def detect_toolchain(
 
     # 2. CMake / Ninja / Git discovery
     preferred_tool_dirs: list[Path] = []
-    if data_dir is not None and str(data_dir).strip():
+    if report.rocm_python:
+        preferred_tool_dirs.append(Path(report.rocm_python).parent / "Scripts")
+    if has_data_dir:
         tc_root = Path(data_dir) / "toolchain"
-        preferred_tool_dirs.append(tc_root / "python" / "Scripts")
+        tc_scripts = tc_root / "python" / "Scripts"
+        if tc_scripts not in preferred_tool_dirs:
+            preferred_tool_dirs.append(tc_scripts)
         preferred_tool_dirs.append(tc_root / "git" / "cmd")
         preferred_tool_dirs.append(tc_root / "git" / "mingw64" / "bin")
 
     extra_tool_dirs: list[Path] = []
-    if report.rocm_python:
-        extra_tool_dirs.append(Path(report.rocm_python).parent / "Scripts")
     if os.name == "nt":
         for env_name in ("ProgramFiles", "ProgramW6432"):
             pf = os.environ.get(env_name, "")

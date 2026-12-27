@@ -277,6 +277,7 @@ class BuildCenterView(QWidget):
         self._rocm_has_python = False
         self._rocm_current_version: str | None = None
         self._rocm_previous_version: str | None = None
+        self._rocm_custom_python: str = ""
         self._rocm_channel = "stable"
         self._rocm_versions: list[str] = []
 
@@ -498,6 +499,12 @@ class BuildCenterView(QWidget):
         self.lbl_rocm_need_prepare.setWordWrap(True)
         self.lbl_rocm_need_prepare.setVisible(False)
         l_rocm.addWidget(self.lbl_rocm_need_prepare)
+
+        self.lbl_rocm_custom_override = QLabel()
+        self.lbl_rocm_custom_override.setObjectName("warningLabel")
+        self.lbl_rocm_custom_override.setWordWrap(True)
+        self.lbl_rocm_custom_override.setVisible(False)
+        l_rocm.addWidget(self.lbl_rocm_custom_override)
 
         rocm_ch_row = QHBoxLayout()
         rocm_ch_row.setSpacing(10)
@@ -1156,10 +1163,12 @@ class BuildCenterView(QWidget):
         current_version: str | None,
         previous_version: str | None,
         has_toolchain_python: bool,
+        custom_rocm_python: str | None = None,
     ) -> None:
         self._rocm_current_version = current_version or None
         self._rocm_previous_version = previous_version or None
         self._rocm_has_python = bool(has_toolchain_python)
+        self._rocm_custom_python = str(custom_rocm_python or "").strip()
         self._refresh_rocm_controls()
 
     def set_rocm_versions(self, versions: list[str], channel: str | None = None) -> None:
@@ -1194,11 +1203,21 @@ class BuildCenterView(QWidget):
             self.badge_rocm_current.setProperty("pill", "warn")
         _repolish(self.badge_rocm_current)
 
+        has_custom = bool(self._rocm_custom_python)
+        if has_custom:
+            self.lbl_rocm_custom_override.setText(
+                t("builder.rocm.custom_override", path=self._rocm_custom_python)
+            )
+            self.lbl_rocm_custom_override.setVisible(True)
+            self.lbl_rocm_need_prepare.setVisible(False)
+        else:
+            self.lbl_rocm_custom_override.setVisible(False)
+            self.lbl_rocm_need_prepare.setVisible(not self._rocm_has_python)
+
         self.lbl_rocm_nightly_warn.setVisible(self._rocm_channel == "nightly")
-        self.lbl_rocm_need_prepare.setVisible(not self._rocm_has_python)
 
         busy_any = self._rocm_busy or self._installing_toolchain or self._building
-        can_query = self._rocm_has_python and not busy_any
+        can_query = self._rocm_has_python and not busy_any and not has_custom
         self.combo_rocm_channel.setEnabled(can_query)
         self.btn_rocm_check.setEnabled(can_query)
         self.combo_rocm_versions.setEnabled(can_query and self.combo_rocm_versions.count() > 0)
