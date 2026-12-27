@@ -93,6 +93,9 @@ class FirstRunWizard(QDialog):
         self._existing_model_count = max(0, int(existing_model_count))
         self._models_dir: Path | None = Path(models_dir) if models_dir is not None else None
         self._free_disk_bytes: int | None = None
+        self._disk_probe_state: Literal["pending", "known", "unavailable"] = (
+            "pending" if self._models_dir is not None else "unavailable"
+        )
         self._last_total_bytes: int = 0
 
         # Exported selections
@@ -770,34 +773,62 @@ class FirstRunWizard(QDialog):
         self._update_disk_space_ui()
         self._update_finish_summary()
 
-    def apply_free_disk_bytes(self, free_bytes: int | None) -> None:
+    def apply_free_disk_bytes(
+        self,
+        free_bytes: int | None,
+        *,
+        state: Literal["pending", "known", "unavailable"] | None = None,
+    ) -> None:
         """Update free disk space measurement (from async probe or tests)."""
-        self._free_disk_bytes = int(free_bytes) if free_bytes is not None else None
+        if state is not None:
+            self._disk_probe_state = state
+            self._free_disk_bytes = int(free_bytes) if (state == "known" and free_bytes is not None) else None
+        elif free_bytes is not None:
+            self._free_disk_bytes = int(free_bytes)
+            self._disk_probe_state = "known"
+        else:
+            self._free_disk_bytes = None
+            self._disk_probe_state = "unavailable"
         self._update_disk_space_ui()
 
     def _is_disk_space_insufficient(self) -> bool:
-        if self._free_disk_bytes is None:
+        if self._disk_probe_state != "known" or self._free_disk_bytes is None:
             return False
         needed = required_download_bytes(self._last_total_bytes)
         return needed > 0 and needed > self._free_disk_bytes
 
     def _is_disk_space_blocking(self) -> bool:
-        return self._is_disk_space_insufficient() and self._collect_download_spec() is not None
+        if self._collect_download_spec() is None:
+            return False
+        if self._disk_probe_state == "pending":
+            return True
+        return self._is_disk_space_insufficient()
 
     def _update_disk_space_ui(self) -> None:
         t = self._local_i18n.tr
-        if self._free_disk_bytes is None:
-            self.lbl_disk_free.setVisible(False)
+        dl_visible = self.radio_download.isChecked() and (
+            self._existing_model_count == 0 or self.btn_toggle_step2_more.isChecked()
+        )
+        if self._disk_probe_state == "pending":
+            self.lbl_disk_free.setText(t("wizard.step2.disk_checking"))
+            self.lbl_disk_free.setVisible(dl_visible)
             self.lbl_disk_warn.setVisible(False)
+        elif self._disk_probe_state == "unavailable" or self._free_disk_bytes is None:
+            self.lbl_disk_free.setVisible(False)
+            if dl_visible:
+                self.lbl_disk_warn.setObjectName("warningLabel")
+                self.lbl_disk_warn.setText(t("wizard.step2.disk_unavailable"))
+                self.lbl_disk_warn.setVisible(True)
+                _repolish(self.lbl_disk_warn)
+            else:
+                self.lbl_disk_warn.setVisible(False)
         else:
             self.lbl_disk_free.setText(t("wizard.step2.disk_free", free=_fmt_gib(self._free_disk_bytes)))
             self.lbl_disk_free.setVisible(True)
             needed = required_download_bytes(self._last_total_bytes)
             insufficient = needed > 0 and needed > self._free_disk_bytes
-            dl_visible = self.radio_download.isChecked() and (
-                self._existing_model_count == 0 or self.btn_toggle_step2_more.isChecked()
-            )
             if insufficient and dl_visible:
+                self.lbl_disk_warn.setObjectName("errorLabel")
                 self.lbl_disk_warn.setText(
                     t(
                         "wizard.step2.disk_insufficient",
@@ -806,6 +837,7 @@ class FirstRunWizard(QDialog):
                     )
                 )
                 self.lbl_disk_warn.setVisible(True)
+                _repolish(self.lbl_disk_warn)
             else:
                 self.lbl_disk_warn.setVisible(False)
         self._refresh_next_button_state()
@@ -1071,19 +1103,27 @@ class FirstRunWizard(QDialog):
     def _run_disk_space_probe_async(self) -> None:
         target = self._models_dir
         if target is None:
+            self.apply_free_disk_bytes(None, state="unavailable")
             return
+        self.apply_free_disk_bytes(None, state="pending")
         task = GenericAsyncTask(lambda: query_free_disk_bytes(target), parent=self)
         self._bg_tasks.append(task)
 
         def _done(free_bytes: object) -> None:
             if isinstance(free_bytes, int):
-                self.apply_free_disk_bytes(free_bytes)
+                self.apply_free_disk_bytes(free_bytes, state="known")
+            else:
+                self.apply_free_disk_bytes(None, state="unavailable")
+
+        def _err(_msg: str) -> None:
+            self.apply_free_disk_bytes(None, state="unavailable")
 
         def _cleanup() -> None:
             if task in self._bg_tasks:
                 self._bg_tasks.remove(task)
 
         task.succeeded.connect(_done)
+        task.failed.connect(_err)
         task.finished.connect(_cleanup)
         task.finished.connect(task.deleteLater)
         task.start()

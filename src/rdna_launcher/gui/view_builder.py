@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
+import shiboken6
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
@@ -699,13 +700,30 @@ class BuildCenterView(QWidget):
         if doc_path is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(doc_path.resolve())))
 
+    _COPY_RESET_MS: int = 1500
+
     def _copy_install_command(self, cmd: str, btn: QPushButton) -> None:
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(cmd)
-        orig = self._i18n.tr("builder.guide.copy_cmd")
         btn.setText(self._i18n.tr("common.copied"))
-        QTimer.singleShot(1500, lambda b=btn, txt=orig: b.setText(txt) if b is not None else None)
+        prev_timer = getattr(btn, "_copy_reset_timer", None)
+        if isinstance(prev_timer, QTimer) and shiboken6.isValid(prev_timer):
+            prev_timer.stop()
+            prev_timer.deleteLater()
+        timer = QTimer(btn)
+        timer.setSingleShot(True)
+        timer.setInterval(self._COPY_RESET_MS)
+        btn._copy_reset_timer = timer  # type: ignore[attr-defined]
+
+        def _restore() -> None:
+            if shiboken6.isValid(btn):
+                btn.setText(self._i18n.tr("builder.guide.copy_cmd"))
+            if shiboken6.isValid(timer):
+                timer.deleteLater()
+
+        timer.timeout.connect(_restore)
+        timer.start()
 
     def set_toolchain(self, report: ToolchainReport) -> None:
         self._toolchain = report
