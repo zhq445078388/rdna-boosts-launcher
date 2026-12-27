@@ -569,14 +569,24 @@ class MainWindow(QMainWindow):
         ):
             return
         gen = self._health_probe_gen
-        self._health_probe_in_flight_gen = gen
-        self._health_probe_in_flight_target = target
-        self._health_probe_active = True
-        self._run_async(
-            lambda h=host, p=port: LlamaServerManager.probe_health(h, p),
-            on_ok=lambda res, g=gen, tgt=target: self._on_health_probe_result(res, g, tgt),
-            on_err=lambda err, g=gen, tgt=target: self._on_health_probe_error(err, g, tgt),
-        )
+        try:
+            self._health_probe_in_flight_gen = gen
+            self._health_probe_in_flight_target = target
+            self._health_probe_active = True
+            self._run_async(
+                lambda h=host, p=port: LlamaServerManager.probe_health(h, p),
+                on_ok=lambda res, g=gen, tgt=target: self._on_health_probe_result(res, g, tgt),
+                on_err=lambda err, g=gen, tgt=target: self._on_health_probe_error(err, g, tgt),
+            )
+        except Exception as exc:
+            self._health_probe_active = False
+            if (
+                self._health_probe_in_flight_gen == gen
+                and self._health_probe_in_flight_target == target
+            ):
+                self._health_probe_in_flight_gen = None
+                self._health_probe_in_flight_target = None
+            print(f"[health-probe] failed to start async probe: {exc}", file=sys.stderr)
 
     def _on_health_probe_result(
         self,
