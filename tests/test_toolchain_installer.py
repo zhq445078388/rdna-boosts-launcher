@@ -225,7 +225,7 @@ class TestResumableDownload(unittest.TestCase):
 
 
 class TestMinGitAndPythonInstall(unittest.TestCase):
-    def test_resolve_mingit_release_without_sha_returns_3_tuple(self) -> None:
+    def test_resolve_mingit_release_without_sha_returns_empty_digest(self) -> None:
         release_json = json.dumps({
             "body": "No checksums listed here.",
             "assets": [
@@ -240,7 +240,7 @@ class TestMinGitAndPythonInstall(unittest.TestCase):
             res = ti.resolve_mingit_release()
         self.assertEqual(
             res,
-            ("MinGit-2.47.1-64-bit.zip", ti.MINGIT_RELEASES_API_URL, 12345),
+            ("MinGit-2.47.1-64-bit.zip", ti.MINGIT_RELEASES_API_URL, 12345, ""),
         )
 
     def test_install_flow_skips_powershell_and_hashing(self) -> None:
@@ -1020,6 +1020,621 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             rc_exe.unlink()
             self.assertFalse(ti.is_component_usable("rocm_sdk", dd, real_report))
             self.assertFalse(ti.is_component_usable("vs_buildtools", dd, real_report))
+
+
+class TestU1ConfigurableSourcesDigestAndResume(unittest.TestCase):
+    @staticmethod
+    def _http_variant(https_url: str) -> str:
+        return https_url.replace("https" + "://", "http" + "://", 1)
+
+    def test_installer_config_mapping_roundtrip_and_defaults(self) -> None:
+        base_http = self._http_variant(ti.DEFAULT_PYTHON_EMBED_URL)
+        custom = ti.InstallerConfig(
+            python_embed_url=base_http,
+            get_pip_url=self._http_variant(ti.DEFAULT_GET_PIP_URL),
+            mingit_releases_api_url=ti.MINGIT_RELEASES_API_URL + "?mirror=1",
+            mingit_zip_url=self._http_variant(ti.MINGIT_RELEASES_API_URL) + "/MinGit-2.47.1-64-bit.zip",
+            rocm_stable_index_url=self._http_variant(ti.ROCM_STABLE_INDEX_URL),
+            rocm_nightly_index_url=self._http_variant(ti.ROCM_NIGHTLY_INDEX_URL),
+            rocm_extra_index_url=self._http_variant(ti.PYPI_SIMPLE_URL),
+            rocm_channel="nightly",
+            vs_buildtools_url=self._http_variant(ti.VS_BUILDTOOLS_URL),
+            vs_buildtools_args=("--passive", "--wait"),
+            try_sidecar_digest=True,
+            http_timeout=45.0,
+            pip_timeout=900.0,
+        )
+        mapping = custom.to_mapping()
+        mapping["unknown_future_key"] = "ignored"
+        restored = ti.InstallerConfig.from_mapping(mapping)
+        self.assertEqual(restored, custom)
+        self.assertEqual(
+            restored.rocm_index_for_channel("stable"),
+            self._http_variant(ti.ROCM_STABLE_INDEX_URL),
+        )
+        self.assertEqual(
+            restored.rocm_index_for_channel("nightly"),
+            self._http_variant(ti.ROCM_NIGHTLY_INDEX_URL),
+        )
+
+        # Missing fields fall back to official defaults
+        partial = ti.InstallerConfig.from_mapping({"try_sidecar_digest": True, "extra_ignored": 123})
+        self.assertTrue(partial.try_sidecar_digest)
+        self.assertEqual(partial.python_embed_url, ti.DEFAULT_PYTHON_EMBED_URL)
+        self.assertEqual(partial.get_pip_url, ti.DEFAULT_GET_PIP_URL)
+        self.assertEqual(partial.mingit_releases_api_url, ti.MINGIT_RELEASES_API_URL)
+        self.assertEqual(partial.mingit_zip_url, "")
+        self.assertEqual(partial.rocm_stable_index_url, ti.ROCM_STABLE_INDEX_URL)
+        self.assertEqual(partial.rocm_nightly_index_url, ti.ROCM_NIGHTLY_INDEX_URL)
+        self.assertEqual(partial.rocm_extra_index_url, ti.PYPI_SIMPLE_URL)
+        self.assertEqual(partial.vs_buildtools_url, ti.VS_BUILDTOOLS_URL)
+
+        # list_rocm_versions honors config's stable & nightly index URLs
+        seen_urls: list[str] = []
+
+        def _fake_get(url: str, **_kw: object) -> str:
+            seen_urls.append(url)
+            return '<a href="rocm-10.0.0.tar.gz">rocm-10.0.0.tar.gz</a>'
+
+        with mock.patch.object(ti, "_http_get_text", side_effect=_fake_get):
+            ti.list_rocm_versions("stable", config=custom)
+            ti.list_rocm_versions("nightly", config=custom)
+        self.assertEqual(
+            seen_urls,
+            [
+                custom.rocm_stable_index_url.rstrip("/") + "/rocm/",
+                custom.rocm_nightly_index_url.rstrip("/") + "/rocm/",
+            ],
+        )
+
+    def test_custom_http_download_allowed(self) -> None:
+        http_url = self._http_variant(ti.DEFAULT_PYTHON_EMBED_URL)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "custom.zip"
+
+            class _FakeOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    resp = _FakeHTTPResponse(b"INTRANET_DATA", status=200)
+                    resp.url = req.full_url
+                    return resp
+
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                out = ti.download_file_resumable(http_url, dest)
+            self.assertEqual(out, dest)
+            self.assertEqual(dest.read_bytes(), b"INTRANET_DATA")
+
+    def test_https_to_http_redirect_downgrade_rejected_and_https_to_https_allowed(self) -> None:
+        handler = ti._NoHttpsDowngradeRedirectHandler()
+        https_url = ti.DEFAULT_PYTHON_EMBED_URL
+        http_downgrade_url = self._http_variant(https_url)
+        https_cdn_url = ti.DEFAULT_GET_PIP_URL
+
+        https_req = ti.urllib.request.Request(https_url)
+
+        # https -> http downgrade MUST be rejected
+        with self.assertRaises(ti.ToolchainInstallError) as ctx:
+            handler.redirect_request(https_req, None, 302, "Found", {}, http_downgrade_url)
+        self.assertIn("downgrade", str(ctx.exception).lower())
+
+        # https -> https redirect MUST be allowed
+        redirected = handler.redirect_request(https_req, None, 302, "Found", {}, https_cdn_url)
+        self.assertIsNotNone(redirected)
+        self.assertEqual(redirected.full_url, https_cdn_url)
+
+        # http -> http redirect MUST be allowed (user-configured http mirror)
+        http_req = ti.urllib.request.Request(http_downgrade_url)
+        http_target = self._http_variant(https_cdn_url)
+        http_redir = handler.redirect_request(http_req, None, 302, "Found", {}, http_target)
+        self.assertIsNotNone(http_redir)
+        self.assertEqual(http_redir.full_url, http_target)
+
+        # Also verify download_file_resumable rejects a downgraded final URL
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "file.zip"
+
+            class _DowngradedOpener:
+                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    resp = _FakeHTTPResponse(b"DATA", status=200)
+                    resp.url = http_downgrade_url
+                    return resp
+
+            with mock.patch.object(ti, "_build_opener", return_value=_DowngradedOpener()):
+                with self.assertRaises(ti.ToolchainInstallError):
+                    ti.download_file_resumable(https_url, dest)
+            self.assertFalse(dest.exists())
+
+    def test_mingit_api_digest_verified_and_mismatch_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            src_zip = _make_zip(dd / "src_mingit.zip", {"cmd/git.exe": b"fake-git-bin"})
+            zip_bytes = src_zip.read_bytes()
+            good_sha = hashlib.sha256(zip_bytes).hexdigest()
+            bad_sha = ("0" if good_sha[0] != "0" else "1") + good_sha[1:]
+
+            # 1) API digest matches -> succeeds
+            good_release = json.dumps({
+                "body": "",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": len(zip_bytes),
+                        "digest": f"sha256:{good_sha}",
+                    }
+                ],
+            })
+
+            class _FakeOpener:
+                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    return _FakeHTTPResponse(zip_bytes, status=200)
+
+            with (
+                mock.patch.object(ti, "_http_get_text", return_value=good_release),
+                mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()),
+            ):
+                res = ti._install_mingit(
+                    dd / "ok_run",
+                    config=ti.InstallerConfig(),
+                    proxy_url="",
+                    step_idx=1,
+                    total_steps=1,
+                    progress_cb=None,
+                    log_cb=None,
+                    cancel_event=None,
+                )
+            self.assertEqual(res.status, "installed")
+
+            # 2) API digest mismatches -> raises & removes downloaded file
+            bad_release = json.dumps({
+                "body": "",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": len(zip_bytes),
+                        "digest": f"sha256:{bad_sha}",
+                    }
+                ],
+            })
+            bad_dd = dd / "bad_run"
+            with (
+                mock.patch.object(ti, "_http_get_text", return_value=bad_release),
+                mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()),
+            ):
+                with self.assertRaises(ti.ToolchainInstallError) as ctx:
+                    ti._install_mingit(
+                        bad_dd,
+                        config=ti.InstallerConfig(),
+                        proxy_url="",
+                        step_idx=1,
+                        total_steps=1,
+                        progress_cb=None,
+                        log_cb=None,
+                        cancel_event=None,
+                    )
+            self.assertIn("mismatch", str(ctx.exception).lower())
+            self.assertFalse((ti.toolchain_downloads_dir(bad_dd) / "MinGit-2.47.1-64-bit.zip").exists())
+
+            # 3) Fallback to release body SHA when API digest is absent
+            body_release = json.dumps({
+                "body": f"| MinGit-2.47.1-64-bit.zip | {good_sha} |\n",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": len(zip_bytes),
+                    }
+                ],
+            })
+            with mock.patch.object(ti, "_http_get_text", return_value=body_release):
+                resolved = ti.resolve_mingit_release()
+            self.assertEqual(resolved[3], f"sha256:{good_sha}")
+
+    def test_mingit_no_digest_and_direct_zip_url_skip_and_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            src_zip = _make_zip(dd / "src_mingit.zip", {"cmd/git.exe": b"fake-git-bin"})
+            zip_bytes = src_zip.read_bytes()
+
+            class _FakeOpener:
+                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    return _FakeHTTPResponse(zip_bytes, status=200)
+
+            # A) GitHub API returns no digest and no body SHA
+            no_digest_release = json.dumps({
+                "body": "No hashes here.",
+                "assets": [
+                    {
+                        "name": "MinGit-2.47.1-64-bit.zip",
+                        "browser_download_url": ti.MINGIT_RELEASES_API_URL,
+                        "size": len(zip_bytes),
+                    }
+                ],
+            })
+            logs_api: list[str] = []
+            with (
+                mock.patch.object(ti, "_http_get_text", return_value=no_digest_release),
+                mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()),
+            ):
+                res_api = ti._install_mingit(
+                    dd / "api_no_digest",
+                    config=ti.InstallerConfig(),
+                    proxy_url="",
+                    step_idx=1,
+                    total_steps=1,
+                    progress_cb=None,
+                    log_cb=logs_api.append,
+                    cancel_event=None,
+                )
+            self.assertEqual(res_api.status, "installed")
+            self.assertTrue(any("来源未提供摘要，已跳过完整性校验" in line for line in logs_api))
+
+            # B) Direct mingit_zip_url bypasses API and skips digest verification
+            logs_direct: list[str] = []
+            direct_url = self._http_variant(ti.MINGIT_RELEASES_API_URL) + "/MinGit-custom-64-bit.zip"
+            cfg_direct = ti.InstallerConfig(mingit_zip_url=direct_url)
+            with (
+                mock.patch.object(
+                    ti,
+                    "resolve_mingit_release",
+                    side_effect=AssertionError("API must not be called when mingit_zip_url is set"),
+                ),
+                mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()),
+            ):
+                res_direct = ti._install_mingit(
+                    dd / "direct_zip",
+                    config=cfg_direct,
+                    proxy_url="",
+                    step_idx=1,
+                    total_steps=1,
+                    progress_cb=None,
+                    log_cb=logs_direct.append,
+                    cancel_event=None,
+                )
+            self.assertEqual(res_direct.status, "installed")
+            self.assertTrue(any("来源未提供摘要，已跳过完整性校验" in line for line in logs_direct))
+
+    def test_expected_digest_match_mismatch_and_unknown_algo(self) -> None:
+        payload = b"PAYLOAD_BYTES_12345"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        bad_sha = ("0" if good_sha[0] != "0" else "1") + good_sha[1:]
+
+        class _FakeOpener:
+            def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                return _FakeHTTPResponse(payload, status=200)
+
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+            # Match passes
+            ok_dest = dd / "ok.bin"
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                ti.download_file_resumable(
+                    ti.DEFAULT_PYTHON_EMBED_URL,
+                    ok_dest,
+                    expected_digest=f"sha256:{good_sha}",
+                )
+            self.assertEqual(ok_dest.read_bytes(), payload)
+
+            # Mismatch deletes file + part and raises
+            bad_dest = dd / "bad.bin"
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                with self.assertRaises(ti.ToolchainInstallError):
+                    ti.download_file_resumable(
+                        ti.DEFAULT_PYTHON_EMBED_URL,
+                        bad_dest,
+                        expected_digest=f"sha256:{bad_sha}",
+                    )
+            self.assertFalse(bad_dest.exists())
+            self.assertFalse(bad_dest.with_name(bad_dest.name + ".part").exists())
+
+            # Unknown algorithm skips and logs
+            unk_dest = dd / "unk.bin"
+            logs: list[str] = []
+            with mock.patch.object(ti, "_build_opener", return_value=_FakeOpener()):
+                ti.download_file_resumable(
+                    ti.DEFAULT_PYTHON_EMBED_URL,
+                    unk_dest,
+                    expected_digest="blake999:abcdef",
+                    log_cb=logs.append,
+                )
+            self.assertEqual(unk_dest.read_bytes(), payload)
+            self.assertTrue(any("blake999" in line for line in logs))
+
+    def test_sidecar_digest_enabled_404_and_disabled_default(self) -> None:
+        payload = b"SIDECAR_TEST_DATA"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        bad_sha = ("0" if good_sha[0] != "0" else "1") + good_sha[1:]
+        target_url = ti.DEFAULT_PYTHON_EMBED_URL
+
+        with tempfile.TemporaryDirectory() as td:
+            dd = Path(td)
+
+            # 1) Default (try_sidecar_digest=False) NEVER requests .sha256
+            seen_default: list[str] = []
+
+            class _DefaultOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    seen_default.append(req.full_url)
+                    return _FakeHTTPResponse(payload, status=200)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_DefaultOpener()):
+                ti.download_file_resumable(target_url, dd / "default.zip")
+            self.assertEqual(seen_default, [target_url])
+
+            # 2) Enabled + valid .sha256 passes; mismatched .sha256 fails
+            seen_ok: list[str] = []
+
+            class _SidecarOkOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    seen_ok.append(req.full_url)
+                    if req.full_url.endswith(".sha256"):
+                        return _FakeHTTPResponse(f"{good_sha}  ok.zip\n".encode("utf-8"), status=200)
+                    return _FakeHTTPResponse(payload, status=200)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_SidecarOkOpener()):
+                ti.download_file_resumable(
+                    target_url,
+                    dd / "ok.zip",
+                    try_sidecar_digest=True,
+                )
+            self.assertEqual(seen_ok, [target_url + ".sha256", target_url])
+
+            class _SidecarBadOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    if req.full_url.endswith(".sha256"):
+                        return _FakeHTTPResponse(f"{bad_sha}  bad.zip\n".encode("utf-8"), status=200)
+                    return _FakeHTTPResponse(payload, status=200)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_SidecarBadOpener()):
+                with self.assertRaises(ti.ToolchainInstallError):
+                    ti.download_file_resumable(
+                        target_url,
+                        dd / "bad.zip",
+                        try_sidecar_digest=True,
+                    )
+            self.assertFalse((dd / "bad.zip").exists())
+
+            # 3) Enabled + 404 on .sha256 skips cleanly
+            logs_404: list[str] = []
+
+            class _Sidecar404Opener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    if req.full_url.endswith(".sha256"):
+                        raise ti.urllib.error.HTTPError(
+                            req.full_url, 404, "Not Found", {}, io.BytesIO(b"")
+                        )
+                    return _FakeHTTPResponse(payload, status=200)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_Sidecar404Opener()):
+                ti.download_file_resumable(
+                    target_url,
+                    dd / "no_sidecar.zip",
+                    try_sidecar_digest=True,
+                    log_cb=logs_404.append,
+                )
+            self.assertEqual((dd / "no_sidecar.zip").read_bytes(), payload)
+            self.assertTrue(any("来源未提供摘要，已跳过完整性校验" in line for line in logs_404))
+
+    def test_resume_unexpected_206_without_range_discards_and_retries(self) -> None:
+        target_url = ti.DEFAULT_GET_PIP_URL
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "full.bin"
+            calls: list[dict[str, str]] = []
+
+            class _Flaky206Opener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    hdrs = dict(req.header_items())
+                    calls.append(hdrs)
+                    if len(calls) == 1:
+                        return _FakeHTTPResponse(
+                            b"PARTIAL_JUNK",
+                            status=206,
+                            headers={"Content-Range": "bytes 0-11/24", "Content-Length": "12"},
+                        )
+                    return _FakeHTTPResponse(b"CLEAN_FULL_200_BODY", status=200)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_Flaky206Opener()):
+                ti.download_file_resumable(target_url, dest)
+
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("Range", calls[0])
+            self.assertNotIn("Range", calls[1])
+            self.assertEqual(dest.read_bytes(), b"CLEAN_FULL_200_BODY")
+
+            # Persistent unexpected 206 must fail and not write dest
+            dest2 = Path(td) / "always206.bin"
+
+            class _Always206Opener:
+                def open(self, _req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    return _FakeHTTPResponse(b"PARTIAL", status=206)
+
+            with mock.patch.object(ti, "_build_opener", return_value=_Always206Opener()):
+                with self.assertRaises(ti.ToolchainInstallError):
+                    ti.download_file_resumable(target_url, dest2)
+            self.assertFalse(dest2.exists())
+
+    def test_resume_206_content_range_end_or_body_mismatch_restarts(self) -> None:
+        target_url = ti.DEFAULT_PYTHON_EMBED_URL
+        for cr_header, body_bytes in (
+            # Content-Range end says 5 bytes (6-10/12) even though body has 6 bytes (final len 12)
+            ("bytes 6-10/12", b"WORLD!"),
+            # Content-Range end says 6 bytes (6-11/12) but body actually has 5 bytes
+            ("bytes 6-11/12", b"WORLD"),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                dest = Path(td) / "pkg.zip"
+                part = dest.with_name(dest.name + ".part")
+                meta = dest.with_name(dest.name + ".part.meta.json")
+                part.write_bytes(b"HELLO_")
+                meta.write_text(
+                    json.dumps({
+                        "url": target_url,
+                        "etag": '"v1"',
+                        "last_modified": "",
+                        "total_bytes": 12,
+                    }),
+                    encoding="utf-8",
+                )
+                calls: list[dict[str, str]] = []
+
+                class _BadCrEndOpener:
+                    def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                        hdrs = dict(req.header_items())
+                        calls.append(hdrs)
+                        if "Range" in hdrs:
+                            return _FakeHTTPResponse(
+                                body_bytes,
+                                status=206,
+                                headers={
+                                    "Content-Range": cr_header,
+                                    "Content-Length": "6",
+                                    "ETag": '"v1"',
+                                    "Accept-Ranges": "bytes",
+                                },
+                            )
+                        return _FakeHTTPResponse(
+                            b"FRESH_12BYTE",
+                            status=200,
+                            headers={"Content-Length": "12", "ETag": '"v1"'},
+                        )
+
+                with mock.patch.object(ti, "_build_opener", return_value=_BadCrEndOpener()):
+                    ti.download_file_resumable(target_url, dest, expected_bytes=12)
+
+                self.assertEqual(len(calls), 2)
+                self.assertIn("Range", calls[0])
+                self.assertEqual(calls[0].get("If-range") or calls[0].get("If-Range"), '"v1"')
+                self.assertNotIn("Range", calls[1])
+                self.assertEqual(dest.read_bytes(), b"FRESH_12BYTE")
+
+    def test_resume_local_etag_missing_in_206_response_restarts(self) -> None:
+        target_url = ti.DEFAULT_PYTHON_EMBED_URL
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "pkg.zip"
+            part = dest.with_name(dest.name + ".part")
+            meta = dest.with_name(dest.name + ".part.meta.json")
+            part.write_bytes(b"HELLO_")
+            meta.write_text(
+                json.dumps({
+                    "url": target_url,
+                    "etag": '"v1"',
+                    "last_modified": "",
+                    "total_bytes": 12,
+                }),
+                encoding="utf-8",
+            )
+            calls: list[dict[str, str]] = []
+
+            class _MissingEtagOpener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    hdrs = dict(req.header_items())
+                    calls.append(hdrs)
+                    if "Range" in hdrs:
+                        return _FakeHTTPResponse(
+                            b"WORLD!",
+                            status=206,
+                            headers={
+                                "Content-Range": "bytes 6-11/12",
+                                "Content-Length": "6",
+                                "Accept-Ranges": "bytes",
+                            },
+                        )
+                    return _FakeHTTPResponse(
+                        b"FRESH_RELOAD",
+                        status=200,
+                        headers={"Content-Length": "12", "ETag": '"v2"'},
+                    )
+
+            with mock.patch.object(ti, "_build_opener", return_value=_MissingEtagOpener()):
+                ti.download_file_resumable(target_url, dest, expected_bytes=12)
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("Range", calls[0])
+            self.assertEqual(calls[0].get("If-range") or calls[0].get("If-Range"), '"v1"')
+            self.assertNotIn("Range", calls[1])
+            self.assertEqual(dest.read_bytes(), b"FRESH_RELOAD")
+
+    def test_resume_416_requires_unchanged_proof(self) -> None:
+        target_url = ti.VS_BUILDTOOLS_URL
+        with tempfile.TemporaryDirectory() as td:
+            # A) 416 without ETag proof must NOT trust old .part; must restart fresh
+            dest_unproven = Path(td) / "unproven.bin"
+            part = dest_unproven.with_name(dest_unproven.name + ".part")
+            meta = dest_unproven.with_name(dest_unproven.name + ".part.meta.json")
+            part.write_bytes(b"STALE_12BYTE")
+            meta.write_text(
+                json.dumps({
+                    "url": target_url,
+                    "etag": '"v1"',
+                    "last_modified": "",
+                    "total_bytes": 12,
+                }),
+                encoding="utf-8",
+            )
+            calls_a: list[dict[str, str]] = []
+
+            class _Unproven416Opener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    hdrs = dict(req.header_items())
+                    calls_a.append(hdrs)
+                    if "Range" in hdrs:
+                        raise ti.urllib.error.HTTPError(
+                            req.full_url,
+                            416,
+                            "Range Not Satisfiable",
+                            {"Content-Range": "bytes */12"},
+                            io.BytesIO(b""),
+                        )
+                    return _FakeHTTPResponse(b"FRESH_12BYTE", status=200, headers={"ETag": '"v2"'})
+
+            with mock.patch.object(ti, "_build_opener", return_value=_Unproven416Opener()):
+                ti.download_file_resumable(target_url, dest_unproven, expected_bytes=12)
+            self.assertEqual(len(calls_a), 2)
+            self.assertEqual(dest_unproven.read_bytes(), b"FRESH_12BYTE")
+
+            # B) 416 with matching strong ETag & exact length promotes .part cleanly
+            dest_proven = Path(td) / "proven.bin"
+            part2 = dest_proven.with_name(dest_proven.name + ".part")
+            meta2 = dest_proven.with_name(dest_proven.name + ".part.meta.json")
+            part2.write_bytes(b"VALID_12BYTE")
+            meta2.write_text(
+                json.dumps({
+                    "url": target_url,
+                    "etag": '"v1"',
+                    "last_modified": "",
+                    "total_bytes": 12,
+                }),
+                encoding="utf-8",
+            )
+            calls_b: list[dict[str, str]] = []
+
+            class _Proven416Opener:
+                def open(self, req: ti.urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResponse:
+                    calls_b.append(dict(req.header_items()))
+                    raise ti.urllib.error.HTTPError(
+                        req.full_url,
+                        416,
+                        "Range Not Satisfiable",
+                        {"Content-Range": "bytes */12", "ETag": '"v1"'},
+                        io.BytesIO(b""),
+                    )
+
+            with mock.patch.object(ti, "_build_opener", return_value=_Proven416Opener()):
+                ti.download_file_resumable(target_url, dest_proven, expected_bytes=12)
+            self.assertEqual(len(calls_b), 1)
+            self.assertEqual(dest_proven.read_bytes(), b"VALID_12BYTE")
+
+    def test_no_hardcoded_sha256_constants_or_signature_checks(self) -> None:
+        import re as _re
+
+        src = Path(ti.__file__).read_text(encoding="utf-8")
+        self.assertIsNone(
+            _re.search(r"""['"][0-9a-fA-F]{64}['"]""", src),
+            "toolchain_installer.py must not contain hardcoded 64-hex hash constants",
+        )
+        low = src.lower()
+        self.assertNotIn("authenticode", low)
+        self.assertNotIn("powershell", low)
 
 
 if __name__ == "__main__":

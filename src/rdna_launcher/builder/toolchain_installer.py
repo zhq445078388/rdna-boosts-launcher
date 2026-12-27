@@ -13,10 +13,12 @@ Also provides PEP 503 ROCm version discovery, in-place switching, and rollback.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import hashlib
 from html.parser import HTMLParser
 import itertools
 import json
@@ -37,7 +39,6 @@ import zipfile
 
 from ..core.procman import _CREATE_NO_WINDOW, _tree_kill_pid
 from ..models.downloader import (
-    _build_opener,
     _parse_content_range,
     query_free_disk_bytes,
     required_download_bytes,
@@ -325,13 +326,102 @@ class InstallerConfig:
     python_embed_url: str = DEFAULT_PYTHON_EMBED_URL
     get_pip_url: str = DEFAULT_GET_PIP_URL
     mingit_releases_api_url: str = MINGIT_RELEASES_API_URL
-    rocm_index_url: str = ROCM_STABLE_INDEX_URL
+    mingit_zip_url: str = ""
+    rocm_stable_index_url: str = ROCM_STABLE_INDEX_URL
+    rocm_nightly_index_url: str = ROCM_NIGHTLY_INDEX_URL
     rocm_extra_index_url: str = PYPI_SIMPLE_URL
     rocm_channel: RocmChannel = "stable"
     vs_buildtools_url: str = VS_BUILDTOOLS_URL
     vs_buildtools_args: tuple[str, ...] = VS_BUILDTOOLS_ARGS
+    try_sidecar_digest: bool = False
     http_timeout: float = 60.0
     pip_timeout: float = 1800.0
+
+    def rocm_index_for_channel(self, channel: RocmChannel | None = None) -> str:
+        """Return the configured ROCm PEP 503 index URL for ``channel``."""
+        ch = channel or self.rocm_channel
+        if ch == "nightly":
+            return self.rocm_nightly_index_url or ROCM_NIGHTLY_INDEX_URL
+        return self.rocm_stable_index_url or ROCM_STABLE_INDEX_URL
+
+    def to_mapping(self) -> dict[str, Any]:
+        """Serialize configuration to a JSON-compatible dictionary."""
+        return {
+            "python_embed_url": self.python_embed_url,
+            "get_pip_url": self.get_pip_url,
+            "mingit_releases_api_url": self.mingit_releases_api_url,
+            "mingit_zip_url": self.mingit_zip_url,
+            "rocm_stable_index_url": self.rocm_stable_index_url,
+            "rocm_nightly_index_url": self.rocm_nightly_index_url,
+            "rocm_extra_index_url": self.rocm_extra_index_url,
+            "rocm_channel": self.rocm_channel,
+            "vs_buildtools_url": self.vs_buildtools_url,
+            "vs_buildtools_args": list(self.vs_buildtools_args),
+            "try_sidecar_digest": bool(self.try_sidecar_digest),
+            "http_timeout": float(self.http_timeout),
+            "pip_timeout": float(self.pip_timeout),
+        }
+
+    @classmethod
+    def from_mapping(cls, d: Mapping[str, Any] | None) -> "InstallerConfig":
+        """Build an ``InstallerConfig`` from a mapping, ignoring unknown keys and defaulting missing ones."""
+        defaults = cls()
+        if not isinstance(d, Mapping):
+            return defaults
+
+        def _str_field(key: str, default: str) -> str:
+            val = d.get(key)
+            if val is None:
+                return default
+            return str(val).strip()
+
+        def _float_field(key: str, default: float) -> float:
+            val = d.get(key)
+            if val is None or isinstance(val, bool):
+                return default
+            try:
+                parsed = float(val)
+                return parsed if parsed > 0 else default
+            except (TypeError, ValueError):
+                return default
+
+        raw_channel = d.get("rocm_channel")
+        channel: RocmChannel = (
+            "nightly" if str(raw_channel or "").strip().lower() == "nightly" else "stable"
+        )
+
+        raw_args = d.get("vs_buildtools_args")
+        if isinstance(raw_args, (list, tuple)):
+            vs_args = tuple(str(x) for x in raw_args)
+        else:
+            vs_args = defaults.vs_buildtools_args
+
+        raw_sidecar = d.get("try_sidecar_digest")
+        try_sidecar = defaults.try_sidecar_digest if raw_sidecar is None else bool(raw_sidecar)
+
+        return cls(
+            python_embed_url=_str_field("python_embed_url", defaults.python_embed_url),
+            get_pip_url=_str_field("get_pip_url", defaults.get_pip_url),
+            mingit_releases_api_url=_str_field(
+                "mingit_releases_api_url", defaults.mingit_releases_api_url
+            ),
+            mingit_zip_url=_str_field("mingit_zip_url", defaults.mingit_zip_url),
+            rocm_stable_index_url=_str_field(
+                "rocm_stable_index_url", defaults.rocm_stable_index_url
+            ),
+            rocm_nightly_index_url=_str_field(
+                "rocm_nightly_index_url", defaults.rocm_nightly_index_url
+            ),
+            rocm_extra_index_url=_str_field(
+                "rocm_extra_index_url", defaults.rocm_extra_index_url
+            ),
+            rocm_channel=channel,
+            vs_buildtools_url=_str_field("vs_buildtools_url", defaults.vs_buildtools_url),
+            vs_buildtools_args=vs_args,
+            try_sidecar_digest=try_sidecar,
+            http_timeout=_float_field("http_timeout", defaults.http_timeout),
+            pip_timeout=_float_field("pip_timeout", defaults.pip_timeout),
+        )
 
 
 ProgressCallback = Callable[[InstallProgress], None]
@@ -685,17 +775,193 @@ def _header_get_ci(headers: Any, name: str) -> str:
     return ""
 
 
+class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow user-configured http:// and https->https redirects, but reject https->http downgrades."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        orig_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        next_url = urllib.parse.urljoin(req.full_url, newurl)
+        next_scheme = urllib.parse.urlsplit(next_url).scheme.lower()
+        if orig_scheme == "https" and next_scheme == "http":
+            raise ToolchainInstallError(
+                _redact_credentials(
+                    f"Refused HTTPS-to-HTTP redirect downgrade: {req.full_url} -> {next_url}"
+                )
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _check_https_downgrade(original_url: str, final_url: str | None) -> None:
+    if not final_url:
+        return
+    orig_scheme = urllib.parse.urlsplit(original_url).scheme.lower()
+    final_scheme = urllib.parse.urlsplit(final_url).scheme.lower()
+    if orig_scheme == "https" and final_scheme == "http":
+        raise ToolchainInstallError(
+            _redact_credentials(
+                f"Refused HTTPS-to-HTTP redirect downgrade: {original_url} -> {final_url}"
+            )
+        )
+
+
+def _build_opener(proxy_url: str) -> urllib.request.OpenerDirector:
+    proxy = str(proxy_url or "").strip()
+    proxy_handler = (
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        if proxy
+        else urllib.request.ProxyHandler({})
+    )
+    return urllib.request.build_opener(proxy_handler, _NoHttpsDowngradeRedirectHandler())
+
+
+_SUPPORTED_DIGEST_ALGOS = frozenset({"sha256", "sha384", "sha512", "sha1"})
+_HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+
+
+def _parse_expected_digest(
+    digest: str,
+    *,
+    log_cb: LogCallback | None = None,
+) -> tuple[str, str] | None:
+    raw = str(digest or "").strip()
+    if not raw:
+        return None
+    if ":" not in raw:
+        if log_cb:
+            log_cb(f"[toolchain] Unrecognized digest format '{raw}', skipping integrity check.")
+        return None
+    raw_algo, raw_hex = raw.split(":", 1)
+    algo = raw_algo.strip().lower()
+    hex_val = raw_hex.strip().lower()
+    if algo not in _SUPPORTED_DIGEST_ALGOS or not hex_val:
+        if log_cb:
+            log_cb(f"[toolchain] Unsupported digest algorithm '{algo}', skipping integrity check.")
+        return None
+    return algo, hex_val
+
+
+def _compute_file_digest(path: Path, algo: str) -> str:
+    h = hashlib.new(algo)
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _sidecar_sha256_url(url: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path + ".sha256", parts.query, ""))
+
+
+def _parse_sidecar_sha256(text: str, filename: str = "") -> str:
+    lines = [
+        line.strip()
+        for line in (text or "").lstrip("\ufeff").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if not lines:
+        return ""
+    if filename and len(lines) > 1:
+        fname_low = filename.lower()
+        for line in lines:
+            if fname_low in line.lower():
+                m = _HEX64_RE.search(line)
+                if m:
+                    return f"sha256:{m.group(1).lower()}"
+    first = lines[0]
+    m_prefixed = re.match(r"^sha256:([0-9a-fA-F]{64})\s*$", first, re.IGNORECASE)
+    if m_prefixed:
+        return f"sha256:{m_prefixed.group(1).lower()}"
+    m_bare = re.match(r"^([0-9a-fA-F]{64})(?:\s|$)", first)
+    if m_bare:
+        return f"sha256:{m_bare.group(1).lower()}"
+    return ""
+
+
+def _fetch_sidecar_digest(
+    url: str,
+    *,
+    filename: str,
+    proxy_url: str,
+    timeout: float,
+    headers: dict[str, str] | None,
+) -> str:
+    sidecar_url = _sidecar_sha256_url(url)
+    req_headers = {"User-Agent": _USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    opener = _build_opener(proxy_url)
+    req = urllib.request.Request(sidecar_url, headers=req_headers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else getattr(resp, "url", None)
+            _check_https_downgrade(sidecar_url, final_url)
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                return ""
+            raw = resp.read(64 * 1024)
+            text = raw.decode("utf-8", errors="replace")
+            return _parse_sidecar_sha256(text, filename=filename)
+    except (urllib.error.URLError, OSError, ToolchainInstallError):
+        return ""
+
+
+def _is_strong_etag(etag: str) -> bool:
+    s = etag.strip()
+    return bool(s) and not s.startswith(("W/", "w/"))
+
+
+def _validators_prove_unchanged(
+    meta_etag: str,
+    meta_lm: str,
+    resp_etag: str,
+    resp_lm: str,
+) -> bool:
+    """Return True only when response headers prove the remote resource has not changed."""
+    m_etag = meta_etag.strip()
+    m_lm = meta_lm.strip()
+    r_etag = resp_etag.strip()
+    r_lm = resp_lm.strip()
+
+    if m_etag:
+        if not _is_strong_etag(m_etag) or not r_etag or r_etag != m_etag:
+            return False
+        if m_lm and r_lm and r_lm != m_lm:
+            return False
+        return True
+
+    if m_lm:
+        return bool(r_lm) and r_lm == m_lm
+
+    return False
+
+
 def download_file_resumable(
     url: str,
     dest_path: Path | str,
     *,
     proxy_url: str = "",
     expected_bytes: int = 0,
+    expected_digest: str = "",
+    try_sidecar_digest: bool = False,
     progress_cb: Callable[[int, int], None] | None = None,
+    log_cb: LogCallback | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 60.0,
     headers: dict[str, str] | None = None,
     _retried_416: bool = False,
+    _unexpected_206_retries: int = 0,
 ) -> Path:
     """Download ``url`` to ``dest_path`` with verified HTTP Range resume via ``.part`` + metadata."""
     _check_cancel(cancel_event)
@@ -704,14 +970,35 @@ def download_file_resumable(
     part = dest.with_name(dest.name + ".part")
     meta_path = _part_meta_path(part)
 
-    # If the final file already exists and satisfies expected_bytes, reuse it.
+    effective_digest = str(expected_digest or "").strip()
+    if not effective_digest and try_sidecar_digest and not _retried_416 and _unexpected_206_retries == 0:
+        effective_digest = _fetch_sidecar_digest(
+            url,
+            filename=dest.name,
+            proxy_url=proxy_url,
+            timeout=timeout,
+            headers=headers,
+        )
+        if not effective_digest and log_cb:
+            log_cb("[toolchain] 来源未提供摘要，已跳过完整性校验")
+    parsed_digest = _parse_expected_digest(effective_digest, log_cb=log_cb)
+
+    # If the final file already exists and satisfies expected_bytes (and digest if given), reuse it.
     if dest.is_file():
         actual_size = dest.stat().st_size
         size_ok = actual_size > 0 and (expected_bytes <= 0 or actual_size == expected_bytes)
         if size_ok:
-            if progress_cb:
-                progress_cb(actual_size, actual_size)
-            return dest
+            if parsed_digest is not None:
+                actual_hex = _compute_file_digest(dest, parsed_digest[0])
+                if actual_hex == parsed_digest[1]:
+                    if progress_cb:
+                        progress_cb(actual_size, actual_size)
+                    return dest
+                dest.unlink(missing_ok=True)
+            else:
+                if progress_cb:
+                    progress_cb(actual_size, actual_size)
+                return dest
 
     existing = part.stat().st_size if part.is_file() else 0
     meta: dict[str, Any] | None = None
@@ -719,9 +1006,13 @@ def download_file_resumable(
         meta = _load_part_meta(meta_path)
         meta_url = str(meta.get("url") or "") if meta else ""
         meta_total = int(meta.get("total_bytes") or 0) if meta else 0
+        meta_etag = str(meta.get("etag") or "").strip() if meta else ""
+        meta_lm = str(meta.get("last_modified") or "").strip() if meta else ""
+        has_validator = _is_strong_etag(meta_etag) or bool(meta_lm)
         if (
             meta is None
             or meta_url != url
+            or not has_validator
             or (expected_bytes > 0 and meta_total > 0 and meta_total != expected_bytes)
             or (meta_total > 0 and existing > meta_total)
         ):
@@ -736,8 +1027,16 @@ def download_file_resumable(
     req_headers = {"User-Agent": _USER_AGENT}
     if headers:
         req_headers.update(headers)
+    sent_range = False
     if existing > 0 and not _retried_416 and meta is not None:
+        meta_etag = str(meta.get("etag") or "").strip()
+        meta_lm = str(meta.get("last_modified") or "").strip()
         req_headers["Range"] = f"bytes={existing}-"
+        if _is_strong_etag(meta_etag):
+            req_headers["If-Range"] = meta_etag
+        elif meta_lm:
+            req_headers["If-Range"] = meta_lm
+        sent_range = True
 
     opener = _build_opener(proxy_url)
     req = urllib.request.Request(url, headers=req_headers)
@@ -749,13 +1048,12 @@ def download_file_resumable(
         resp_lm = _header_get_ci(exc.headers, "Last-Modified")
         code = exc.code
         exc.close()
-        if code == 416 and existing > 0 and not _retried_416:
+        if code == 416 and sent_range and not _retried_416:
             _, _, cr_total = _parse_content_range(cr_header)
             meta_etag = str(meta.get("etag") or "").strip() if meta else ""
             meta_lm = str(meta.get("last_modified") or "").strip() if meta else ""
             meta_total = int(meta.get("total_bytes") or 0) if meta else 0
-            etag_ok = not (meta_etag and resp_etag and resp_etag != meta_etag)
-            lm_ok = not (meta_lm and resp_lm and resp_lm != meta_lm)
+            unchanged_ok = _validators_prove_unchanged(meta_etag, meta_lm, resp_etag, resp_lm)
             total_ok = (
                 meta is not None
                 and cr_total > 0
@@ -763,7 +1061,26 @@ def download_file_resumable(
                 and (meta_total <= 0 or meta_total == cr_total)
                 and (expected_bytes <= 0 or existing == expected_bytes)
             )
-            if total_ok and etag_ok and lm_ok:
+            if total_ok and unchanged_ok:
+                if parsed_digest is not None:
+                    actual_hex = _compute_file_digest(part, parsed_digest[0])
+                    if actual_hex != parsed_digest[1]:
+                        _cleanup_part(part, meta_path)
+                        return download_file_resumable(
+                            url,
+                            dest,
+                            proxy_url=proxy_url,
+                            expected_bytes=expected_bytes,
+                            expected_digest=effective_digest,
+                            try_sidecar_digest=False,
+                            progress_cb=progress_cb,
+                            log_cb=log_cb,
+                            cancel_event=cancel_event,
+                            timeout=timeout,
+                            headers=headers,
+                            _retried_416=True,
+                            _unexpected_206_retries=_unexpected_206_retries,
+                        )
                 os.replace(part, dest)
                 meta_path.unlink(missing_ok=True)
                 if progress_cb:
@@ -775,11 +1092,15 @@ def download_file_resumable(
                 dest,
                 proxy_url=proxy_url,
                 expected_bytes=expected_bytes,
+                expected_digest=effective_digest,
+                try_sidecar_digest=False,
                 progress_cb=progress_cb,
+                log_cb=log_cb,
                 cancel_event=cancel_event,
                 timeout=timeout,
                 headers=headers,
                 _retried_416=True,
+                _unexpected_206_retries=_unexpected_206_retries,
             )
         raise ToolchainInstallError(
             _redact_credentials(f"HTTP {code} downloading {dest.name}")
@@ -790,40 +1111,51 @@ def download_file_resumable(
         ) from exc
 
     need_restart = False
+    need_unexpected_206_retry = False
+    expected_range_bytes: int | None = None
+    bytes_read = 0
     with resp:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else getattr(resp, "url", None)
+        _check_https_downgrade(url, final_url)
         status_code = getattr(resp, "status", 200)
         known_total = max(0, int(expected_bytes or 0))
         resp_etag = _header_get_ci(resp.headers, "ETag")
         resp_lm = _header_get_ci(resp.headers, "Last-Modified")
         accept_ranges = _header_get_ci(resp.headers, "Accept-Ranges").lower()
 
-        if existing > 0 and not _retried_416:
+        if sent_range:
             if status_code == 206:
-                cr_start, _cr_end, cr_total = _parse_content_range(
+                cr_start, cr_end, cr_total = _parse_content_range(
                     _header_get_ci(resp.headers, "Content-Range")
                 )
                 meta_etag = str(meta.get("etag") or "").strip() if meta else ""
                 meta_lm = str(meta.get("last_modified") or "").strip() if meta else ""
                 meta_total = int(meta.get("total_bytes") or 0) if meta else 0
+                cl_str = _header_get_ci(resp.headers, "Content-Length")
 
                 range_supported = accept_ranges != "none"
                 cr_consistent = (
                     cr_start == existing
+                    and cr_end is not None
+                    and cr_end >= cr_start
                     and cr_total > 0
+                    and cr_end == cr_total - 1
                     and (expected_bytes <= 0 or cr_total == expected_bytes)
                     and (meta_total <= 0 or cr_total == meta_total)
                 )
-                etag_consistent = not (meta_etag and resp_etag and resp_etag != meta_etag)
-                lm_consistent = not (meta_lm and resp_lm and resp_lm != meta_lm)
+                if cr_consistent and cl_str and cl_str.isdigit():
+                    cr_consistent = int(cl_str) == (cr_end - cr_start + 1)
+                validators_ok = _validators_prove_unchanged(meta_etag, meta_lm, resp_etag, resp_lm)
 
-                if meta is not None and range_supported and cr_consistent and etag_consistent and lm_consistent:
+                if meta is not None and range_supported and cr_consistent and validators_ok:
                     mode = "ab"
                     offset = existing
                     known_total = cr_total
+                    expected_range_bytes = cr_end - cr_start + 1
                 else:
                     need_restart = True
-            else:
-                # Server ignored Range and returned a full response (e.g. HTTP 200);
+            elif status_code == 200:
+                # Server ignored Range or If-Range failed and returned a full 200 response;
                 # discard any partial file and write cleanly from byte 0.
                 _cleanup_part(part, meta_path)
                 mode = "wb"
@@ -838,21 +1170,37 @@ def download_file_resumable(
                     last_modified=resp_lm,
                     total_bytes=known_total,
                 )
+            else:
+                need_restart = True
         else:
-            mode = "wb"
-            offset = 0
-            cl = _header_get_ci(resp.headers, "Content-Length")
-            if cl and cl.isdigit():
-                known_total = int(cl)
-            _save_part_meta(
-                meta_path,
-                url=url,
-                etag=resp_etag,
-                last_modified=resp_lm,
-                total_bytes=known_total,
-            )
+            if status_code == 206:
+                if _unexpected_206_retries < 1:
+                    need_unexpected_206_retry = True
+                else:
+                    _cleanup_part(part, meta_path)
+                    raise ToolchainInstallError(
+                        f"Unexpected HTTP 206 (expected 200) for full download of {dest.name}"
+                    )
+            elif status_code != 200:
+                _cleanup_part(part, meta_path)
+                raise ToolchainInstallError(
+                    f"Unexpected HTTP {status_code} (expected 200) downloading {dest.name}"
+                )
+            else:
+                mode = "wb"
+                offset = 0
+                cl = _header_get_ci(resp.headers, "Content-Length")
+                if cl and cl.isdigit():
+                    known_total = int(cl)
+                _save_part_meta(
+                    meta_path,
+                    url=url,
+                    etag=resp_etag,
+                    last_modified=resp_lm,
+                    total_bytes=known_total,
+                )
 
-        if not need_restart:
+        if not need_restart and not need_unexpected_206_retry:
             if progress_cb:
                 progress_cb(offset, known_total)
 
@@ -865,6 +1213,7 @@ def download_file_resumable(
                     if not chunk:
                         break
                     fh.write(chunk)
+                    bytes_read += len(chunk)
                     offset += len(chunk)
                     now = time.monotonic()
                     if progress_cb and (now - last_notify >= _PROGRESS_INTERVAL_S):
@@ -872,18 +1221,47 @@ def download_file_resumable(
                         last_notify = now
                 fh.flush()
 
-    if need_restart:
+            if expected_range_bytes is not None and bytes_read != expected_range_bytes:
+                need_restart = True
+
+    if need_unexpected_206_retry:
         _cleanup_part(part, meta_path)
         return download_file_resumable(
             url,
             dest,
             proxy_url=proxy_url,
             expected_bytes=expected_bytes,
+            expected_digest=effective_digest,
+            try_sidecar_digest=False,
             progress_cb=progress_cb,
+            log_cb=log_cb,
             cancel_event=cancel_event,
             timeout=timeout,
             headers=headers,
             _retried_416=True,
+            _unexpected_206_retries=_unexpected_206_retries + 1,
+        )
+
+    if need_restart:
+        _cleanup_part(part, meta_path)
+        if _retried_416:
+            raise ToolchainInstallError(
+                f"Download range consistency check failed for {dest.name}"
+            )
+        return download_file_resumable(
+            url,
+            dest,
+            proxy_url=proxy_url,
+            expected_bytes=expected_bytes,
+            expected_digest=effective_digest,
+            try_sidecar_digest=False,
+            progress_cb=progress_cb,
+            log_cb=log_cb,
+            cancel_event=cancel_event,
+            timeout=timeout,
+            headers=headers,
+            _retried_416=True,
+            _unexpected_206_retries=_unexpected_206_retries,
         )
 
     _check_cancel(cancel_event)
@@ -892,6 +1270,15 @@ def download_file_resumable(
         raise ToolchainInstallError(
             f"Incomplete download for {dest.name}: got {offset} / {target_total} bytes"
         )
+    if parsed_digest is not None:
+        actual_hex = _compute_file_digest(part, parsed_digest[0])
+        if actual_hex != parsed_digest[1]:
+            _cleanup_part(part, meta_path)
+            dest.unlink(missing_ok=True)
+            raise ToolchainInstallError(
+                f"Digest mismatch for {dest.name} ({parsed_digest[0]}): "
+                f"expected {parsed_digest[1]}, got {actual_hex}"
+            )
     os.replace(part, dest)
     meta_path.unlink(missing_ok=True)
     if progress_cb:
@@ -913,6 +1300,8 @@ def _http_get_text(
     req = urllib.request.Request(url, headers=req_headers)
     try:
         with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else getattr(resp, "url", None)
+            _check_https_downgrade(url, final_url)
             raw = resp.read()
             charset = "utf-8"
             if resp.headers is not None:
@@ -1195,15 +1584,30 @@ def _run_subprocess(
 # MinGit Resolution
 # ---------------------------------------------------------------------------
 
+def _extract_release_body_sha256(body: str, asset_name: str) -> str:
+    """Fallback parser: extract ``sha256:<hex>`` for ``asset_name`` from release notes text."""
+    if not body or not asset_name:
+        return ""
+    target = asset_name.lower()
+    for line in body.splitlines():
+        if target in line.lower():
+            m = _HEX64_RE.search(line)
+            if m:
+                return f"sha256:{m.group(1).lower()}"
+    return ""
+
+
 def resolve_mingit_release(
     *,
     api_url: str = MINGIT_RELEASES_API_URL,
     proxy_url: str = "",
     timeout: float = 30.0,
-) -> tuple[str, str, int]:
+) -> tuple[str, str, int, str]:
     """Query GitHub latest release API for 64-bit MinGit asset.
 
-    Returns ``(asset_name, download_url, size_bytes)``.
+    Returns ``(asset_name, download_url, size_bytes, digest)``.
+    ``digest`` prefers the asset's API ``digest`` field (e.g. ``sha256:<hex>``),
+    falling back to a SHA-256 parsed from the release body, or ``""`` if absent.
     """
     text = _http_get_text(
         api_url,
@@ -1239,7 +1643,17 @@ def resolve_mingit_release(
         raise ToolchainInstallError(f"Missing browser_download_url for {asset_name}")
     size_bytes = int(chosen.get("size") or 0)
 
-    return asset_name, dl_url, size_bytes
+    digest = ""
+    raw_digest = chosen.get("digest")
+    if isinstance(raw_digest, str) and ":" in raw_digest.strip():
+        raw_algo, raw_hex = raw_digest.strip().split(":", 1)
+        if raw_algo.strip() and raw_hex.strip():
+            digest = f"{raw_algo.strip().lower()}:{raw_hex.strip().lower()}"
+    if not digest:
+        body = str(payload.get("body") or "") if isinstance(payload, dict) else ""
+        digest = _extract_release_body_sha256(body, asset_name)
+
+    return asset_name, dl_url, size_bytes, digest
 
 
 # ---------------------------------------------------------------------------
@@ -1511,12 +1925,18 @@ def list_rocm_versions(
     *,
     proxy_url: str = "",
     index_url: str | None = None,
+    config: InstallerConfig | None = None,
     timeout: float = 30.0,
 ) -> list[str]:
     """Fetch available ROCm versions from the AMD PEP 503 simple index."""
     if channel not in ("stable", "nightly"):
         raise ValueError(f"Unsupported ROCm channel: {channel!r}")
-    base = (index_url or (ROCM_STABLE_INDEX_URL if channel == "stable" else ROCM_NIGHTLY_INDEX_URL)).rstrip("/")
+    resolved_index = index_url or (
+        config.rocm_index_for_channel(channel)
+        if config is not None
+        else (ROCM_STABLE_INDEX_URL if channel == "stable" else ROCM_NIGHTLY_INDEX_URL)
+    )
+    base = resolved_index.rstrip("/")
     page_url = f"{base}/rocm/"
     html_text = _http_get_text(page_url, proxy_url=proxy_url, timeout=timeout)
     return parse_pep503_versions(
@@ -1596,7 +2016,8 @@ def install_rocm_version(
     proxy_url: str = "",
     toolchain_python: str | Path | None = None,
     index_url: str | None = None,
-    extra_index_url: str = PYPI_SIMPLE_URL,
+    extra_index_url: str | None = None,
+    config: InstallerConfig | None = None,
     log_cb: LogCallback | None = None,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -1633,14 +2054,21 @@ def install_rocm_version(
         save_install_state(dd, state)
 
     resolved_index = index_url or (
-        ROCM_STABLE_INDEX_URL if channel == "stable" else ROCM_NIGHTLY_INDEX_URL
+        config.rocm_index_for_channel(channel)
+        if config is not None
+        else (ROCM_STABLE_INDEX_URL if channel == "stable" else ROCM_NIGHTLY_INDEX_URL)
+    )
+    resolved_extra = (
+        extra_index_url
+        if extra_index_url is not None
+        else (config.rocm_extra_index_url if config is not None else PYPI_SIMPLE_URL)
     )
     cmd = build_rocm_pip_command(
         py_path,
         target_ver,
         gpu_archs=gpu_archs,
         index_url=resolved_index,
-        extra_index_url=extra_index_url,
+        extra_index_url=resolved_extra,
         proxy_url=proxy_url,
     )
 
@@ -1730,7 +2158,8 @@ def rollback_rocm_version(
     gpu_archs: Sequence[str] | None = None,
     proxy_url: str = "",
     toolchain_python: str | Path | None = None,
-    extra_index_url: str = PYPI_SIMPLE_URL,
+    extra_index_url: str | None = None,
+    config: InstallerConfig | None = None,
     log_cb: LogCallback | None = None,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -1759,6 +2188,7 @@ def rollback_rocm_version(
         proxy_url=proxy_url,
         toolchain_python=toolchain_python,
         extra_index_url=extra_index_url,
+        config=config,
         log_cb=log_cb,
         progress_cb=progress_cb,
         cancel_event=cancel_event,
@@ -1902,13 +2332,35 @@ def _install_mingit(
     cancel_event: threading.Event | None,
 ) -> ComponentInstallResult:
     _check_cancel(cancel_event)
-    if log_cb:
-        log_cb("[toolchain] Resolving latest MinGit 64-bit release from GitHub...")
-    asset_name, dl_url, expected_size = resolve_mingit_release(
-        api_url=config.mingit_releases_api_url,
-        proxy_url=proxy_url,
-        timeout=config.http_timeout,
-    )
+    direct_zip_url = config.mingit_zip_url.strip()
+    if direct_zip_url:
+        parsed_path = urllib.parse.urlsplit(direct_zip_url).path
+        base_name = urllib.parse.unquote(parsed_path.rsplit("/", 1)[-1]).strip()
+        if (
+            not base_name
+            or not base_name.lower().endswith(".zip")
+            or "/" in base_name
+            or "\\" in base_name
+        ):
+            base_name = "MinGit-custom.zip"
+        asset_name = base_name
+        dl_url = direct_zip_url
+        expected_size = 0
+        expected_digest = ""
+        if log_cb:
+            log_cb(f"[toolchain] Using configured MinGit zip URL: {_redact_credentials(dl_url)}")
+    else:
+        if log_cb:
+            log_cb("[toolchain] Resolving latest MinGit 64-bit release from GitHub...")
+        asset_name, dl_url, expected_size, expected_digest = resolve_mingit_release(
+            api_url=config.mingit_releases_api_url,
+            proxy_url=proxy_url,
+            timeout=config.http_timeout,
+        )
+
+    if not expected_digest and not config.try_sidecar_digest and log_cb:
+        log_cb("[toolchain] 来源未提供摘要，已跳过完整性校验")
+
     zip_dest = toolchain_downloads_dir(data_dir) / asset_name
 
     def _on_dl(done: int, total: int) -> None:
@@ -1931,7 +2383,10 @@ def _install_mingit(
         zip_dest,
         proxy_url=proxy_url,
         expected_bytes=expected_size,
+        expected_digest=expected_digest,
+        try_sidecar_digest=config.try_sidecar_digest,
         progress_cb=_on_dl,
+        log_cb=log_cb,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
@@ -2002,7 +2457,9 @@ def _install_toolchain_python(
         config.python_embed_url,
         zip_dest,
         proxy_url=proxy_url,
+        try_sidecar_digest=config.try_sidecar_digest,
         progress_cb=_on_dl,
+        log_cb=log_cb,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
@@ -2048,6 +2505,8 @@ def _install_toolchain_python(
         config.get_pip_url,
         get_pip_dest,
         proxy_url=proxy_url,
+        try_sidecar_digest=config.try_sidecar_digest,
+        log_cb=log_cb,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
@@ -2072,6 +2531,8 @@ def _install_toolchain_python(
         "setuptools",
         "wheel",
     ]
+    if config.rocm_extra_index_url and config.rocm_extra_index_url != PYPI_SIMPLE_URL:
+        pip_base_cmd.extend(["--index-url", config.rocm_extra_index_url])
     if proxy_url and proxy_url.strip():
         pip_base_cmd.extend(["--proxy", proxy_url.strip()])
     rc2, out2 = _run_subprocess(
@@ -2122,6 +2583,8 @@ def _install_cmake_ninja(
         step_fraction=0.1,
     )
     cmd = [str(py_exe), "-m", "pip", "install", "--no-warn-script-location", "cmake", "ninja"]
+    if config.rocm_extra_index_url and config.rocm_extra_index_url != PYPI_SIMPLE_URL:
+        cmd.extend(["--index-url", config.rocm_extra_index_url])
     if proxy_url and proxy_url.strip():
         cmd.extend(["--proxy", proxy_url.strip()])
     if log_cb:
@@ -2173,7 +2636,7 @@ def _install_rocm_sdk(
         py_exe,
         rocm_version,
         gpu_archs=gpu_archs,
-        index_url=config.rocm_index_url,
+        index_url=config.rocm_index_for_channel(config.rocm_channel),
         extra_index_url=config.rocm_extra_index_url,
         proxy_url=proxy_url,
     )
@@ -2252,7 +2715,9 @@ def _install_vs_buildtools(
         config.vs_buildtools_url,
         installer_dest,
         proxy_url=proxy_url,
+        try_sidecar_digest=config.try_sidecar_digest,
         progress_cb=_on_dl,
+        log_cb=log_cb,
         cancel_event=cancel_event,
         timeout=config.http_timeout,
     )
