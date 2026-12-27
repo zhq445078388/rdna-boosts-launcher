@@ -466,10 +466,17 @@ class MainWindow(QMainWindow):
         self.lbl_brand_sub.setText(t("app.subtitle"))
         for btn, (nav_k, _tk, _sk) in zip(self.nav_buttons, self._PAGE_META):
             btn.setText(t(nav_k))
+            btn.setToolTip(t(f"{nav_k}.tip"))
         self.btn_lang.setText(t("top.lang_toggle"))
+        self.btn_lang.setToolTip(t("top.lang.tip"))
         self.btn_theme.setText(
             t("top.theme_to_light" if self.settings.theme != "light" else "top.theme_to_dark")
         )
+        self.btn_theme.setToolTip(t("top.theme.tip"))
+        vram_tip = t("top.vram_bar.tip")
+        self.lbl_mini_gpu.setToolTip(vram_tip)
+        self.mini_bar_ded.setToolTip(vram_tip)
+        self.mini_bar_shared.setToolTip(vram_tip)
         self.badge_build.setToolTip(t("top.build_tooltip"))
         self.badge_server.setToolTip(t("top.server_tooltip"))
         self._update_page_header()

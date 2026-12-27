@@ -56,6 +56,7 @@ class DiagnosticsView(QWidget):
         self._host_info: HostInfo | None = None
         self._runtime_report: RuntimeValidationReport | None = None
         self._last_items: list[DiagnosisItem] = []
+        self._diagnosis_ran: bool = False
 
         self._build_ui()
         self._i18n.language_changed.connect(lambda _: self.retranslate())
@@ -153,10 +154,11 @@ class DiagnosticsView(QWidget):
         self._render_telemetry()
 
     def _render_telemetry(self) -> None:
+        t = self._i18n.tr
         snap = self._last_snapshot
         if snap is None:
+            self.lbl_ram_val.setText(t("diag.loading"))
             return
-        t = self._i18n.tr
 
         # Clear GPU cards
         while self.gpu_grid.count():
@@ -234,6 +236,7 @@ class DiagnosticsView(QWidget):
     def _render_host_info(self) -> None:
         info = self._host_info
         if info is None:
+            self.lbl_host_info.setText(self._i18n.tr("diag.loading"))
             return
         lines = [
             f"OS: {info.os_name} {info.os_release} ({info.os_version})",
@@ -278,11 +281,15 @@ class DiagnosticsView(QWidget):
         self.txt_runtime.setPlainText("\n".join(lines))
 
     def set_diagnosis_items(self, items: list[DiagnosisItem]) -> None:
+        self._diagnosis_ran = True
         self._last_items = list(items)
         self._render_diagnosis()
 
     def _render_diagnosis(self) -> None:
         is_zh = self._i18n.language == "zh"
+        if not self._diagnosis_ran:
+            self.txt_diag.setPlainText(self._i18n.tr("diag.not_run"))
+            return
         if not self._last_items:
             self.txt_diag.setPlainText(self._i18n.tr("diag.no_issues"))
             return
@@ -304,7 +311,10 @@ class DiagnosticsView(QWidget):
         self.lbl_c_rt.setText(t("diag.card.runtime"))
         self.lbl_c_act.setText(t("diag.card.actions"))
         self.btn_diag.setText(t("diag.run_btn"))
+        self.btn_diag.setToolTip(t("diag.run.tip"))
         self.btn_sweep.setText(t("diag.sweep_btn"))
+        self.btn_sweep.setToolTip(t("diag.sweep.tip"))
         self._render_telemetry()
+        self._render_host_info()
         self._render_runtime_report()
         self._render_diagnosis()
