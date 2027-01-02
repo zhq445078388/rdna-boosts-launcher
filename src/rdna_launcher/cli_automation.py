@@ -573,7 +573,32 @@ def _run_auto_fit_core(args: argparse.Namespace, paths: LauncherPaths, *, requir
         if extra_args:
             launch_argv.extend(extra_args)
 
-    launch_env, _full_env = _compute_launch_env(result.env, explicit_env, unset_keys)
+    derived_env = dict(result.env)
+    active_indices: list[int] = []
+    for raw_idx in (result.preset_config.get("selected_devices") or []):
+        try:
+            active_indices.append(int(raw_idx))
+        except (TypeError, ValueError):
+            continue
+    orig_gpu_indices: set[int] = set()
+    if isinstance(hw_facts, dict):
+        hw_root = hw_facts.get("hardware") if isinstance(hw_facts.get("hardware"), dict) else hw_facts
+        for idx_pos, g in enumerate(hw_root.get("gpus") or []):
+            if isinstance(g, dict):
+                try:
+                    orig_gpu_indices.add(int(g.get("index", idx_pos)))
+                except (TypeError, ValueError):
+                    continue
+    elif devices:
+        orig_gpu_indices = {int(d.index) for d in devices}
+    elif detected:
+        orig_gpu_indices = {int(g.index) for g in detected}
+    is_subset = bool(orig_gpu_indices) and bool(active_indices) and (set(active_indices) < orig_gpu_indices)
+    if result.is_ok and active_indices and (bool(result.excluded_gpus) or is_subset):
+        if not any(k.upper() == "HIP_VISIBLE_DEVICES" for k in derived_env):
+            derived_env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in active_indices)
+
+    launch_env, _full_env = _compute_launch_env(derived_env, explicit_env, unset_keys)
 
     # P3-2 + P3-1: rebuild shell commands from final launch_env, launch_argv, and unset_env.
     commands = dict(result.commands or {"bash": "", "pwsh": "", "cmd": ""})
@@ -639,6 +664,7 @@ def _run_auto_fit_core(args: argparse.Namespace, paths: LauncherPaths, *, requir
         "unset_env": unset_keys,
         "commands": commands,
         "budget": result.budget,
+        "resolved_config": result.resolved_config,
         "decisions": result.decisions,
         "warnings": warnings,
         "error": error_msg,

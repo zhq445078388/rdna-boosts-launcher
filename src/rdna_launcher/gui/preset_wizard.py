@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -397,6 +398,11 @@ def _localize_oracle_decision(flag: str, value: str, reason: str, *, is_zh: bool
     f = (flag or "").strip()
     fl = f.lower()
     rl = (reason or "").lower()
+    if f == "active_gpus":
+        return (
+            f"实际启用 {value} 张显卡：已自动排除驱动枚举但当前交付版未验证为拆分节点的集成核显（仅 gfx1151 已验证），"
+            "该核显不参与显存预算、多卡拆分或 UMA 拒绝判定。"
+        )
     if f == "-sm":
         if "tensor" in value:
             return f"多卡显存充裕，启用张量并行（-sm tensor）以提升吞吐。"
@@ -469,6 +475,13 @@ def _localize_oracle_warning(warning: str, *, is_zh: bool) -> str:
             .replace("(", "（")
             .replace(";", "；")
             .replace(",", "，")
+        )
+    if "excluded from the active" in wl:
+        m = re.search(r"Integrated device\(s\)\s+(.+?)\s+are enumerated", warning)
+        detail = f"（{m.group(1)}）" if m else ""
+        return (
+            f"已自动排除未验证的集成核显{detail}（当前交付版仅验证 gfx1151 作为核显拆分节点）："
+            "已从本次推荐与选卡中移除，不会计入显存或触发 UMA 卸载拒绝。"
         )
     if "host ram overflow risk" in wl:
         return "主机内存溢出风险：估算溢出 + PLE + 视觉权重超过可用系统内存，可能触发系统换页导致显著降速。"
@@ -583,6 +596,7 @@ class PresetWizardDialog(QDialog):
 
         self._selected_goal = "balanced"
         self._oracle_result: OracleResult | None = None
+        self._oracle_excluded_indices: set[int] = set()
         self._oracle_status_state: tuple[str, dict[str, Any]] | None = None
         self._extra_env: dict[str, str] = {}
         self._extra_args: list[str] = []
@@ -1970,6 +1984,18 @@ class PresetWizardDialog(QDialog):
 
         if res.is_ok:
             cfg = normalize_preset_config(res.preset_config)
+            self._oracle_excluded_indices = set(res.excluded_gpu_indices)
+            if res.excluded_gpu_indices and cfg.get("selected_devices"):
+                active_set = {int(i) for i in cfg["selected_devices"]}
+                prev_sup = self._suppress_sync
+                self._suppress_sync = True
+                try:
+                    for dev, chk in self._gpu_checks:
+                        chk.setChecked(dev.index in active_set)
+                finally:
+                    self._suppress_sync = prev_sup
+                self._rebuild_quant_buttons()
+                self._update_save_enabled()
             self._apply_cfg_to_advanced_widgets(cfg)
             self._extra_env = dict(cfg.get("extra_env") or {})
             self._extra_args = list(cfg.get("extra_args") or [])
@@ -1982,6 +2008,7 @@ class PresetWizardDialog(QDialog):
             self._render_oracle_status("ok" if res.verdict == "OK" else ("error" if res.verdict == "OOM_RISK" else "warn"))
         else:
             # Graceful fallback: leave Launcher defaults valid and inform the user cleanly.
+            self._oracle_excluded_indices = set()
             self._extra_env = {}
             self._extra_args = []
             reason = res.error or "; ".join(res.warnings) or "UNKNOWN"
@@ -2182,6 +2209,11 @@ class PresetWizardDialog(QDialog):
             updated_at=time.time(),
         ).normalized()
 
+    def _active_excluded_count(self) -> int:
+        if not self._oracle_excluded_indices:
+            return 0
+        return len(self._oracle_excluded_indices - set(self.selected_device_indices()))
+
     def _render_oracle_status(self, banner_tone: str = "ok") -> None:
         state = self._oracle_status_state
         if state is None:
@@ -2204,9 +2236,11 @@ class PresetWizardDialog(QDialog):
             verdict = str(payload.get("verdict") or "UNKNOWN")
             goal_key = dict(_GOAL_PRESETS).get(str(payload.get("goal") or self._selected_goal), "pwiz.goal.balanced")
             self.lbl_oracle_status.setObjectName(oracle_status_object_name(verdict, banner_tone))
-            self.lbl_oracle_status.setText(
-                t("oracle.status.ok", verdict=format_oracle_verdict(verdict, t), goal=t(goal_key), n=int(payload.get("n") or 0))
-            )
+            msg = t("oracle.status.ok", verdict=format_oracle_verdict(verdict, t), goal=t(goal_key), n=int(payload.get("n") or 0))
+            n_excl = self._active_excluded_count() if (self._oracle_result is not None and self._oracle_result.is_ok) else 0
+            if n_excl > 0:
+                msg = f"{msg} · {t('oracle.status.excluded_part', n=n_excl)}"
+            self.lbl_oracle_status.setText(msg)
         _repolish(self.lbl_oracle_status)
 
     def _refresh_live_plan_and_summary(self) -> None:
@@ -2323,7 +2357,9 @@ class PresetWizardDialog(QDialog):
         gpu_ids = ",".join(str(i) for i in rc.selected_devices)
         sm_txt = f"-sm {rc.split_mode}" if rc.split_mode != "none" else t("preset.parallel.none")
         ts_txt = f" (-ts {','.join(f'{w:g}' for w in rc.tensor_split)})" if (rc.split_mode != "none" and rc.tensor_split) else ""
-        self.lbl_tile_gpu_val.setText(f"GPU {gpu_ids} · {sm_txt}{ts_txt}")
+        n_excl = self._active_excluded_count() if (self._oracle_result is not None and self._oracle_result.is_ok) else 0
+        excl_txt = f" · {t('pwiz.summary.excluded_igpu_part', n=n_excl)}" if n_excl > 0 else ""
+        self.lbl_tile_gpu_val.setText(f"GPU {gpu_ids} · {sm_txt}{ts_txt}{excl_txt}")
 
         if "-ncmoe" in plan.argv and rc.n_cpu_moe:
             moe_parts = [t("pwiz.summary.moe_ncmoe", n=rc.n_cpu_moe)]
@@ -2361,6 +2397,8 @@ class PresetWizardDialog(QDialog):
         d_lines: list[str] = []
         if self._oracle_result is not None and self._oracle_result.decisions:
             for d in self._oracle_result.decisions:
+                if n_excl == 0 and d.get("flag") == "active_gpus":
+                    continue
                 reason_txt = _localize_oracle_decision(d["flag"], d["value"], d["reason"], is_zh=is_zh)
                 d_lines.append(f"• {d['flag']} {d['value']} — {reason_txt}")
         elif plan.notes:
@@ -2368,6 +2406,8 @@ class PresetWizardDialog(QDialog):
                 d_lines.append(f"• {n.flag} {n.value} — {n.reason_zh if is_zh else n.reason_en}")
         seen_w: set[str] = set()
         for w in [*(self._oracle_result.warnings if self._oracle_result else []), *plan.warnings]:
+            if n_excl == 0 and "excluded from the active" in str(w).lower():
+                continue
             if w and w not in seen_w:
                 seen_w.add(w)
                 d_lines.append(f"⚠ {_localize_oracle_warning(w, is_zh=is_zh)}")

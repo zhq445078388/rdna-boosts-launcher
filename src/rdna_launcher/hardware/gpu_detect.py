@@ -14,6 +14,16 @@ from typing import Any, Literal
 
 AMD_VENDOR_ID = 0x1002
 
+# Integrated (APU / iGPU) AMD architectures that share host memory.
+_APU_ARCHS = frozenset({
+    "gfx1150", "gfx1151", "gfx1152", "gfx1153",
+    "gfx1035", "gfx1036", "gfx1037",
+    "gfx1103",
+})
+_DELIVERY_VALIDATED_APU_ARCHS = ("gfx1151",)
+_GENERIC_IGPU_NAME_RE = re.compile(r"\bamd\s+radeon(?:\s*\(tm\))?\s+graphics\b", re.IGNORECASE)
+_GENERIC_IGPU_MAX_VRAM_BYTES = 2 * 1024 ** 3
+
 # (pattern, gfx_arch, family_label) — ordered most-specific first.
 _NAME_ARCH_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\br9700\b", re.IGNORECASE), "gfx1201", "RDNA 4"),
@@ -24,6 +34,9 @@ _NAME_ARCH_PATTERNS: tuple[tuple[re.Pattern[str], str, str], ...] = (
     (re.compile(r"\b7600\s*xt\b|\b7600\b|\bw7600\b|\bw7500\b", re.IGNORECASE), "gfx1102", "RDNA 3"),
     (re.compile(r"\b8060s\b|\b8050s\b|strix\s*halo|ryzen\s*ai\s*max", re.IGNORECASE), "gfx1151", "RDNA 3.5"),
     (re.compile(r"\b890m\b|\b880m\b|strix\s*point", re.IGNORECASE), "gfx1150", "RDNA 3.5"),
+    (re.compile(r"\b860m\b|\b840m\b|krackan", re.IGNORECASE), "gfx1152", "RDNA 3.5"),
+    (re.compile(r"\b780m\b|\b760m\b|\b740m\b", re.IGNORECASE), "gfx1103", "RDNA 3"),
+    (re.compile(r"\b680m\b|\b660m\b|rembrandt", re.IGNORECASE), "gfx1035", "RDNA 2"),
 )
 
 # PCI DeviceId fallback table for AMD (VendorId == 0x1002).
@@ -53,6 +66,17 @@ _DEVICE_ID_ARCH_MAP: dict[int, tuple[str, str]] = {
     0x1586: ("gfx1151", "RDNA 3.5"),
     # Strix Point (RDNA 3.5) — gfx1150
     0x150E: ("gfx1150", "RDNA 3.5"),
+    0x150F: ("gfx1150", "RDNA 3.5"),
+    # Krackan (RDNA 3.5) — gfx1152
+    0x1114: ("gfx1152", "RDNA 3.5"),
+    # Phoenix / Hawk Point (RDNA 3) — gfx1103
+    0x15BF: ("gfx1103", "RDNA 3"),
+    0x15C8: ("gfx1103", "RDNA 3"),
+    # Raphael / Granite Ridge (RDNA 2) — gfx1036
+    0x164E: ("gfx1036", "RDNA 2"),
+    # Rembrandt (RDNA 2) — gfx1035
+    0x1681: ("gfx1035", "RDNA 2"),
+    0x164D: ("gfx1035", "RDNA 2"),
 }
 
 
@@ -67,6 +91,7 @@ class DetectedAmdGpu:
     gfx_arch: str | None = None
     family: str = ""
     luid: str = ""
+    is_uma: bool = False
 
     @property
     def vram_gib(self) -> float:
@@ -110,6 +135,30 @@ def infer_gfx_arch(device_id: int, description: str) -> tuple[str | None, str]:
     if mapped is not None:
         return mapped
     return None, ""
+
+
+def is_uma_gpu(gfx_arch: str | None, description: str = "", vram_bytes: int = 0) -> bool:
+    """Return True for integrated/APU AMD GPUs sharing host memory."""
+    arch = str(gfx_arch or "").strip().lower()
+    if arch:
+        return any(arch.startswith(a) for a in _APU_ARCHS)
+    desc = str(description or "").strip()
+    if desc and _GENERIC_IGPU_NAME_RE.search(desc) and 0 <= int(vram_bytes or 0) <= _GENERIC_IGPU_MAX_VRAM_BYTES:
+        return True
+    return False
+
+
+def _is_gpu_uma(gpu: DetectedAmdGpu) -> bool:
+    return bool(gpu.is_uma or is_uma_gpu(gpu.gfx_arch, gpu.name, gpu.vram_bytes))
+
+
+def _is_unserved_apu(gpu: DetectedAmdGpu) -> bool:
+    if not _is_gpu_uma(gpu):
+        return False
+    arch = str(gpu.gfx_arch or "").strip().lower()
+    if not arch:
+        return True
+    return not any(arch.startswith(a) for a in _DELIVERY_VALIDATED_APU_ARCHS)
 
 
 def _short_gpu_label(name: str) -> str:
@@ -170,6 +219,7 @@ def detect_amd_gpus() -> list[DetectedAmdGpu]:
         vram_bytes = int(ad.get("dedicated_bytes") or 0)
         luid = str(ad.get("luid") or "")
         gfx, family = infer_gfx_arch(device_id, name)
+        uma = is_uma_gpu(gfx, name, vram_bytes)
         out.append(
             DetectedAmdGpu(
                 index=amd_idx,
@@ -181,6 +231,7 @@ def detect_amd_gpus() -> list[DetectedAmdGpu]:
                 gfx_arch=gfx,
                 family=family,
                 luid=luid,
+                is_uma=uma,
             )
         )
         amd_idx += 1
@@ -192,10 +243,12 @@ def recommend_build_targets(
     platform: str = sys.platform,
 ) -> ArchRecommendation:
     """Recommend target ``gfx`` architectures and build shape with plain-language reasons."""
+    has_discrete = any(not _is_gpu_uma(g) for g in gpus)
+    target_gpus = [g for g in gpus if not (has_discrete and _is_unserved_apu(g))]
     arches: list[str] = []
     unmapped: list[DetectedAmdGpu] = []
     seen: set[str] = set()
-    for g in gpus:
+    for g in target_gpus:
         if g.gfx_arch:
             if g.gfx_arch not in seen:
                 seen.add(g.gfx_arch)
@@ -323,5 +376,6 @@ __all__ = [
     "detect_amd_gpus",
     "format_gpu_list_summary",
     "infer_gfx_arch",
+    "is_uma_gpu",
     "recommend_build_targets",
 ]

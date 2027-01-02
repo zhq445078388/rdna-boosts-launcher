@@ -88,11 +88,14 @@ Runs the bundled `config-oracle` recommender and overlays explicit `--env`, `--u
   "unset_env": [],
   "commands": {"bash": "", "pwsh": "", "cmd": ""},
   "budget": {},
+  "resolved_config": {"active_gpu_count": 1, "excluded_gpus": []},
   "decisions": [],
   "warnings": [],
   "error": null
 }
 ```
+
+> Note: on mixed discrete + unvalidated integrated-GPU systems (any UMA arch other than `gfx1151`), `resolved_config.active_gpu_count` and `resolved_config.excluded_gpus` report the active vs excluded devices, `decisions` includes an entry with `"flag": "active_gpus"`, `warnings` explains the exclusion, and `preset_config.selected_devices` omits the excluded indices.
 
 ---
 

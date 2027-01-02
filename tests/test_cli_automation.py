@@ -322,7 +322,7 @@ class TestCliAutomation(unittest.TestCase):
         self.assertIn("temp_to_unset", payload["unset_env"])
         self.assertIn("-ngl", payload["launch_argv"])
         self.assertIn("42", payload["launch_argv"])
-        for key in ("preset_config", "commands", "budget", "decisions", "warnings"):
+        for key in ("preset_config", "commands", "budget", "resolved_config", "decisions", "warnings"):
             self.assertIn(key, payload)
 
         # Subcommand-level --data-dir and --json + missing args returns valid JSON error
@@ -1571,6 +1571,145 @@ V6Server(("::", port), H).serve_forever()
         finally:
             v4_srv.shutdown()
             v4_srv.server_close()
+
+    def test_r741_auto_fit_json_exposes_active_and_excluded_gpus(self) -> None:
+        gguf = self.tmp_dir / "mixed-igpu-Q4_K_M.gguf"
+        hw_json = self.tmp_dir / "hw_mixed_igpu.json"
+        _write_synthetic_gguf_v3(gguf)
+        hw_payload = {
+            "os": "windows",
+            "cpu": {"physical_cores": 16, "logical_threads": 32, "isa": "avx2_fma"},
+            "ram": {"total_mib": 131072, "available_mib": 98304},
+            "gpus": [
+                {"index": 0, "arch": "gfx1036", "vram_mib": 2048, "uma": True, "name": "AMD Radeon(TM) Graphics"},
+                {"index": 2, "arch": "gfx1201", "vram_mib": 32624, "uma": False, "name": "R9700-2"},
+            ],
+        }
+        hw_json.write_text(json.dumps(hw_payload), encoding="utf-8")
+
+        rc, payload = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_json),
+                "--ctx", "32768",
+                "--slots", "1",
+                "--goal", "balanced",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["ok"])
+        rc_obj = payload["resolved_config"]
+        self.assertEqual(rc_obj["active_gpu_count"], 1)
+        self.assertEqual(len(rc_obj["excluded_gpus"]), 1)
+        self.assertEqual(rc_obj["excluded_gpus"][0]["arch"], "gfx1036")
+        self.assertTrue(rc_obj["excluded_gpus"][0]["uma"])
+        self.assertEqual(payload["preset_config"]["selected_devices"], [2])
+        self.assertEqual(payload["launch_env"].get("HIP_VISIBLE_DEVICES"), "2")
+        for sh_key in ("bash", "pwsh", "cmd"):
+            self.assertIn("HIP_VISIBLE_DEVICES", payload["commands"][sh_key])
+            self.assertIn("2", payload["commands"][sh_key])
+        self.assertTrue(any(d.get("flag") == "active_gpus" for d in payload["decisions"]))
+        self.assertTrue(any("excluded from the active" in w for w in payload["warnings"]))
+        self.assertNotIn("-ts", payload["launch_argv"])
+        self.assertNotIn("-sm", payload["launch_argv"])
+
+        # P1-2: --unset-env HIP_VISIBLE_DEVICES explicitly removes the derived mask
+        rc_u, payload_u = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_json),
+                "--unset-env", "HIP_VISIBLE_DEVICES",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_u, 0, payload_u)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", payload_u["launch_env"])
+        self.assertIn("HIP_VISIBLE_DEVICES", payload_u["unset_env"])
+
+        # P2-1: unmapped generic iGPU (idx 0, arch="", uma=True) alongside R9700 idx 2
+        hw_unmapped_json = self.tmp_dir / "hw_unmapped_igpu.json"
+        hw_unmapped_json.write_text(
+            json.dumps({
+                "os": "windows",
+                "cpu": {"physical_cores": 16, "logical_threads": 32, "isa": "avx2_fma"},
+                "ram": {"total_mib": 131072, "available_mib": 98304},
+                "gpus": [
+                    {"index": 0, "arch": "", "vram_mib": 2048, "uma": True, "name": "AMD Radeon(TM) Graphics"},
+                    {"index": 2, "arch": "gfx1201", "vram_mib": 32624, "uma": False, "name": "R9700-2"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_m, payload_m = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_unmapped_json),
+                "--ctx", "32768",
+                "--slots", "1",
+                "--goal", "balanced",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_m, 0, payload_m)
+        self.assertTrue(payload_m["ok"])
+        self.assertEqual(payload_m["resolved_config"]["active_gpu_count"], 1)
+        self.assertEqual(len(payload_m["resolved_config"]["excluded_gpus"]), 1)
+        self.assertEqual(payload_m["resolved_config"]["excluded_gpus"][0]["arch"], "unknown")
+        self.assertEqual(payload_m["preset_config"]["selected_devices"], [2])
+        self.assertEqual(payload_m["launch_env"].get("HIP_VISIBLE_DEVICES"), "2")
+        self.assertTrue(any(d.get("flag") == "active_gpus" for d in payload_m["decisions"]))
+        self.assertTrue(any("excluded from the active" in w for w in payload_m["warnings"]))
+
+        # P1-2: --devices subset on discrete-only box also emits HIP_VISIBLE_DEVICES
+        hw_two_dgpu = self.tmp_dir / "hw_two_dgpu.json"
+        hw_two_dgpu.write_text(
+            json.dumps({
+                "os": "windows",
+                "cpu": {"physical_cores": 16, "logical_threads": 32, "isa": "avx2_fma"},
+                "ram": {"total_mib": 131072, "available_mib": 98304},
+                "gpus": [
+                    {"index": 0, "arch": "gfx1201", "vram_mib": 32624, "uma": False, "name": "R9700-0"},
+                    {"index": 2, "arch": "gfx1201", "vram_mib": 32624, "uma": False, "name": "R9700-2"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        rc_sub, p_sub = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_two_dgpu),
+                "--devices", "2",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_sub, 0, p_sub)
+        self.assertEqual(p_sub["preset_config"]["selected_devices"], [2])
+        self.assertEqual(p_sub["launch_env"].get("HIP_VISIBLE_DEVICES"), "2")
+        self.assertIn("HIP_VISIBLE_DEVICES", p_sub["commands"]["bash"])
+        self.assertIn("HIP_VISIBLE_DEVICES", p_sub["commands"]["pwsh"])
+        self.assertIn("HIP_VISIBLE_DEVICES", p_sub["commands"]["cmd"])
+
+        # All-active (no exclusion, no subset) keeps HIP_VISIBLE_DEVICES unset
+        rc_all, p_all = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_two_dgpu),
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_all, 0, p_all)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", p_all["launch_env"])
 
 
 if __name__ == "__main__":

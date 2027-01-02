@@ -24,6 +24,7 @@ from rdna_launcher.hardware.gpu_detect import (
     DetectedAmdGpu,
     detect_amd_gpus,
     infer_gfx_arch,
+    is_uma_gpu,
     recommend_build_targets,
 )
 from rdna_launcher.models.catalog import list_catalog_families
@@ -185,10 +186,56 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
         self.assertEqual(infer_gfx_arch(0x7480, "AMD Radeon RX 7600")[0], "gfx1102")
         self.assertEqual(infer_gfx_arch(0x1586, "AMD Radeon 8060S")[0], "gfx1151")
         self.assertEqual(infer_gfx_arch(0x150E, "AMD Radeon 890M")[0], "gfx1150")
+        self.assertEqual(infer_gfx_arch(0x150F, "AMD Radeon(TM) Graphics")[0], "gfx1150")
+        self.assertEqual(infer_gfx_arch(0x164E, "AMD Radeon(TM) Graphics")[0], "gfx1036")
+        self.assertEqual(infer_gfx_arch(0x15BF, "AMD Radeon(TM) Graphics")[0], "gfx1103")
+        self.assertEqual(infer_gfx_arch(0x15C8, "AMD Radeon(TM) Graphics")[0], "gfx1103")
+        self.assertEqual(infer_gfx_arch(0x1114, "AMD Radeon(TM) Graphics")[0], "gfx1152")
+        self.assertEqual(infer_gfx_arch(0x1681, "AMD Radeon(TM) Graphics")[0], "gfx1035")
+        self.assertEqual(infer_gfx_arch(0x164D, "AMD Radeon(TM) Graphics")[0], "gfx1035")
+        self.assertEqual(infer_gfx_arch(0x9999, "AMD Radeon(TM) 780M Graphics")[0], "gfx1103")
+        self.assertEqual(infer_gfx_arch(0x9999, "AMD Radeon 860M")[0], "gfx1152")
+        self.assertEqual(infer_gfx_arch(0x9999, "AMD Radeon 680M")[0], "gfx1035")
         self.assertIsNone(infer_gfx_arch(0x9999, "Unknown Experimental GPU")[0])
 
-        # Mixed-arch Windows (R9700 + RX 7800 XT) -> Shape A combined single library
+        # UMA classification and default field backward compatibility
+        self.assertFalse(DetectedAmdGpu(0, "R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4").is_uma)
+        self.assertTrue(is_uma_gpu("gfx1036", "AMD Radeon(TM) Graphics", 512 * 1024 ** 2))
+        self.assertTrue(is_uma_gpu("gfx1150", "AMD Radeon 890M", 16 * 1024 ** 3))
+        self.assertTrue(is_uma_gpu("gfx1151", "AMD Radeon 8060S", 64 * 1024 ** 3))
+        self.assertTrue(is_uma_gpu("gfx1103", "AMD Radeon 780M", 2 * 1024 ** 3))
+        self.assertTrue(is_uma_gpu("gfx1152", "AMD Radeon 860M", 2 * 1024 ** 3))
+        self.assertTrue(is_uma_gpu("gfx1035", "AMD Radeon 680M", 2 * 1024 ** 3))
+        self.assertTrue(is_uma_gpu(None, "AMD Radeon(TM) Graphics", 512 * 1024 ** 2))
+        self.assertFalse(is_uma_gpu(None, "AMD Radeon(TM) Graphics", 8 * 1024 ** 3))
+        self.assertFalse(is_uma_gpu("gfx1201", "AMD Radeon AI PRO R9700", 32 * 1024 ** 3))
+        # P1-1: resolved discrete arch must NEVER be overridden by generic name + <= 2 GiB heuristic
+        self.assertFalse(is_uma_gpu("gfx1102", "AMD Radeon(TM) Graphics", 2048 * 1024 ** 2))
+        self.assertFalse(is_uma_gpu("gfx1201", "AMD Radeon(TM) Graphics", 2048 * 1024 ** 2))
+        dxgi_7480 = DetectedAmdGpu(0, "AMD Radeon(TM) Graphics", AMD_VENDOR_ID, 0x7480, 0, 2048 * 1024 ** 2, "gfx1102", "RDNA 3", is_uma=False)
+        dxgi_r9700 = DetectedAmdGpu(1, "AMD Radeon AI PRO R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4", is_uma=False)
+        rec_7480_mix = recommend_build_targets([dxgi_7480, dxgi_r9700], platform="win32")
+        self.assertEqual(rec_7480_mix.recommended_arches, ["gfx1102", "gfx1201"])
+        self.assertTrue(rec_7480_mix.is_mixed_arch)
+
+        # Mixed discrete + desktop iGPU (0x164E / gfx1036) excludes unvalidated iGPU from build targets
         r9700 = DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4")
+        igpu_1036 = DetectedAmdGpu(1, "AMD Radeon(TM) Graphics", AMD_VENDOR_ID, 0x164E, 0, 512 * 1024 ** 2, "gfx1036", "RDNA 2", is_uma=True)
+        rec_dgpu_igpu = recommend_build_targets([r9700, igpu_1036], platform="win32")
+        self.assertEqual(rec_dgpu_igpu.recommended_arches, ["gfx1201"])
+        self.assertEqual(rec_dgpu_igpu.recommended_shape, "shape_a")
+        self.assertFalse(rec_dgpu_igpu.is_mixed_arch)
+
+        # Validated gfx1151 stays in mixed recommendations, and solo gfx1036 box keeps gfx1036
+        halo_1151 = DetectedAmdGpu(1, "AMD Radeon 8060S", AMD_VENDOR_ID, 0x1586, 0, 64 * 1024 ** 3, "gfx1151", "RDNA 3.5", is_uma=True)
+        rec_with_1151 = recommend_build_targets([r9700, halo_1151], platform="win32")
+        self.assertEqual(rec_with_1151.recommended_arches, ["gfx1201", "gfx1151"])
+        self.assertTrue(rec_with_1151.is_mixed_arch)
+        rec_solo_1036 = recommend_build_targets([igpu_1036], platform="win32")
+        self.assertEqual(rec_solo_1036.recommended_arches, ["gfx1036"])
+        self.assertFalse(rec_solo_1036.is_mixed_arch)
+
+        # Mixed-arch Windows (R9700 + RX 7800 XT) -> Shape A combined single library
         rx7800 = DetectedAmdGpu(1, "AMD Radeon RX 7800 XT", AMD_VENDOR_ID, 0x747E, 0, 16 * 1024 ** 3, "gfx1101", "RDNA 3")
         rec_mix_win = recommend_build_targets([r9700, rx7800], platform="win32")
         self.assertEqual(rec_mix_win.recommended_arches, ["gfx1201", "gfx1101"])
