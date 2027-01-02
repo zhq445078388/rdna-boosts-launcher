@@ -27,6 +27,7 @@ from typing import Any, Callable, Literal
 ServerState = Literal["stopped", "starting", "running", "stopping", "crashed"]
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
 _JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
@@ -158,15 +159,17 @@ def _tree_kill_pid(pid: int) -> None:
 
 def _format_url_host(host: str) -> str:
     addr = (host or "").strip()
-    if addr in ("0.0.0.0", "::", ""):
+    if addr in ("::", "[::]"):
+        return "[::1]"
+    if addr in ("0.0.0.0", ""):
         return "127.0.0.1"
     # Strip existing brackets before validating
     bare = addr[1:-1] if (addr.startswith("[") and addr.endswith("]")) else addr
     try:
         ip = ipaddress.ip_address(bare)
         if isinstance(ip, ipaddress.IPv6Address):
-            return f"[{ip.compressed}]"
-        return str(ip)
+            return "[::1]" if ip.is_unspecified else f"[{ip.compressed}]"
+        return "127.0.0.1" if ip.is_unspecified else str(ip)
     except ValueError:
         return bare
 
@@ -261,6 +264,7 @@ class LlamaServerManager:
         env: dict[str, str] | None = None,
         cwd: str | Path | None = None,
         clear_logs: bool = True,
+        new_process_group: bool = False,
     ) -> ServerStatus:
         """Spawn the server process and attach it to a kill-on-close JobObject."""
         with self._lock:
@@ -294,7 +298,10 @@ class LlamaServerManager:
                 "cwd": str(cwd) if cwd else None,
             }
             if os.name == "nt":
-                kwargs["creationflags"] = _CREATE_NO_WINDOW
+                flags = _CREATE_NO_WINDOW
+                if new_process_group:
+                    flags |= _CREATE_NEW_PROCESS_GROUP
+                kwargs["creationflags"] = flags
 
             if self._job is None or not self._job.active:
                 self._job = _WindowsJobObject()

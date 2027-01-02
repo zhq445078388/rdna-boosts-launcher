@@ -1,6 +1,6 @@
 # RDNA-Boosts Launcher 中文文档
 
-[English README](../README.md) · [架构说明](ARCHITECTURE.md) · [Windows 编译指南](WINDOWS-BUILD.md) · [贡献指南](../CONTRIBUTING.md)
+[English README](../README.md) · [自动化 CLI](CLI-AUTOMATION.md) · [架构说明](ARCHITECTURE.md) · [Windows 编译指南](WINDOWS-BUILD.md) · [贡献指南](../CONTRIBUTING.md)
 
 面向自编译 **RDNA-Boosts**（`stew675/llama-cpp-rdna-boosts`，Windows ROCm/HIP `llama.cpp`）的原生 Windows 桌面启动器（`PySide6-Essentials` Qt 6 + 系统托盘，零 WebUI），底层采用纯 Python 3.11+ 标准库核心后端。
 
@@ -97,7 +97,9 @@ set RDNA_LAUNCHER_DATA_DIR=D:\my-rdna-data
 start.bat
 ```
 
-### 命令行自检与工具（无 GUI、不分配显存）
+### 无弹窗自动化测试 CLI（JSON）
+
+完整参数说明、JSON Schema 与 PowerShell A/B 验收脚本示例详见 [CLI-AUTOMATION.md](CLI-AUTOMATION.md)。
 
 ```bat
 set PYTHONPATH=src
@@ -105,6 +107,21 @@ python -m rdna_launcher --selftest --data-dir .local-data
 python -m rdna_launcher --check-toolchain --data-dir .local-data
 python -m rdna_launcher --info --data-dir .local-data
 python -m rdna_launcher --stop-server
+```
+
+```powershell
+$env:PYTHONPATH = "src"
+# 1. 纯 CPU 配置推导（零显存分配）
+python -m rdna_launcher auto-fit --model D:\Models\model.gguf --engine-dir D:\Engines\bin --devices 0,1 --ctx 32768 --slots 1 --json
+
+# 2. 分离常驻服务管理（CLI 退出后存活，支持实载 DLL SHA-256 取证）
+python -m rdna_launcher server start --data-dir .local-data --engine-dir D:\Engines\bin --model D:\Models\model.gguf --port 8080 --json
+python -m rdna_launcher server status --data-dir .local-data --port 8080 --tail 40 --json
+python -m rdna_launcher server stop --data-dir .local-data --port 8080 --timeout 10 --json
+
+# 3. 一站式托管/附着冒烟测试（并发 SSE TTFT、输出哈希、0 残留优雅停服）
+python -m rdna_launcher smoke --engine-dir D:\Engines\bin --model D:\Models\model.gguf --concurrency 2 --max-tokens 64 --stream --json
+python -m rdna_launcher smoke --attach-port 8080 --concurrency 1 --endpoint completion --no-stream --json
 ```
 
 ## 外部模型目录结构说明（次选）

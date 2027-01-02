@@ -58,6 +58,8 @@ class TestProcmanAndDiagnose(unittest.TestCase):
 
         # P2-3: IPv6 bracketing
         self.assertEqual(_format_url_host("::1"), "[::1]")
+        self.assertEqual(_format_url_host("::"), "[::1]")
+        self.assertEqual(_format_url_host("[::]"), "[::1]")
         self.assertEqual(_format_url_host("127.0.0.1"), "127.0.0.1")
         self.assertEqual(_format_url_host("0.0.0.0"), "127.0.0.1")
 

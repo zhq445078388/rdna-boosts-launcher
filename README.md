@@ -1,6 +1,6 @@
 # RDNA-Boosts Launcher
 
-[中文文档](docs/README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Windows Build Guide](docs/WINDOWS-BUILD.md) · [Contributing](CONTRIBUTING.md)
+[中文文档](docs/README.zh-CN.md) · [Automation CLI](docs/CLI-AUTOMATION.md) · [Architecture](docs/ARCHITECTURE.md) · [Windows Build Guide](docs/WINDOWS-BUILD.md) · [Contributing](CONTRIBUTING.md)
 
 Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero WebUI) and pure-stdlib Python 3.11+ core backend dedicated to self-compiled **RDNA-Boosts** (`stew675/llama-cpp-rdna-boosts`, Windows ROCm/HIP `llama.cpp`).
 
@@ -99,7 +99,9 @@ set RDNA_LAUNCHER_DATA_DIR=D:\my-rdna-data
 start.bat
 ```
 
-### CLI Commands (No GUI / No GPU Allocation)
+### Headless Automation CLI (JSON)
+
+Full reference and PowerShell A/B examples: [docs/CLI-AUTOMATION.md](docs/CLI-AUTOMATION.md).
 
 ```bat
 set PYTHONPATH=src
@@ -107,6 +109,21 @@ python -m rdna_launcher --selftest --data-dir .local-data
 python -m rdna_launcher --check-toolchain --data-dir .local-data
 python -m rdna_launcher --info --data-dir .local-data
 python -m rdna_launcher --stop-server
+```
+
+```powershell
+$env:PYTHONPATH = "src"
+# 1. Pure-CPU config recommendation (zero VRAM allocation)
+python -m rdna_launcher auto-fit --model D:\Models\model.gguf --engine-dir D:\Engines\bin --devices 0,1 --ctx 32768 --slots 1 --json
+
+# 2. Detached server lifecycle (survives CLI exit, probes loaded DLL SHA-256)
+python -m rdna_launcher server start --data-dir .local-data --engine-dir D:\Engines\bin --model D:\Models\model.gguf --port 8080 --json
+python -m rdna_launcher server status --data-dir .local-data --port 8080 --tail 40 --json
+python -m rdna_launcher server stop --data-dir .local-data --port 8080 --timeout 10 --json
+
+# 3. One-shot managed or attached smoke test (concurrent SSE TTFT, hashes, 0-residue shutdown)
+python -m rdna_launcher smoke --engine-dir D:\Engines\bin --model D:\Models\model.gguf --concurrency 2 --max-tokens 64 --stream --json
+python -m rdna_launcher smoke --attach-port 8080 --concurrency 1 --endpoint completion --no-stream --json
 ```
 
 ## External Model Directory Structure (Secondary)
