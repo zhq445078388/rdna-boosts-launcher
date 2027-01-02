@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -32,6 +33,8 @@ VALID_MOE_MODES = frozenset({"auto", "cmoe", "ncmoe", "none"})
 VALID_LME_MODES = frozenset({"auto", "mirror", "manual", "off"})
 VALID_HEATMAP_MODES = frozenset({"off", "on", "load"})
 VALID_SEEDS = frozenset({"auto", "lazy", "eager", ""})
+VALID_LAZY_MODES = frozenset({"", "on", "off"})
+VALID_ORACLE_GOALS = frozenset({"balanced", "throughput", "low-mem", "latency"})
 VALID_KV_QUANTS = frozenset({
     "fp16",
     "k8v8",
@@ -86,6 +89,9 @@ def default_preset_config(
         "moe_cache_mib": None,
         "batch_size": 2048,
         "ubatch_size": 512,
+        "threads": 0,
+        "lazy_mode": "",
+        "oracle_goal": "balanced",
         "use_mtp": False,
         "mtp_adaptive": True,
         "mtp_draft_path": "",
@@ -109,6 +115,7 @@ def default_preset_config(
         "kv_window": "",
         "host": str(host or "127.0.0.1").strip() or "127.0.0.1",
         "port": int(port) if 1 <= int(port) <= 65535 else 8080,
+        "extra_args": [],
         "extra_env": {},
     }
 
@@ -121,9 +128,14 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
         if isinstance(val, bool) or val is None:
             return default
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
         try:
-            n = int(val)
-        except (TypeError, ValueError):
+            f = float(val) if isinstance(val, str) and ("e" in val.lower() or "." in val) else None
+            if f is not None and not math.isfinite(f):
+                return default
+            n = int(f) if f is not None else int(val)
+        except (TypeError, ValueError, OverflowError):
             return default
         return max(lo, min(hi, n))
 
@@ -174,15 +186,26 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw_mcm = raw.get("moe_cache_mib")
     if raw_mcm is None or isinstance(raw_mcm, bool) or (isinstance(raw_mcm, str) and not raw_mcm.strip()):
         base["moe_cache_mib"] = None
+    elif isinstance(raw_mcm, float) and not math.isfinite(raw_mcm):
+        base["moe_cache_mib"] = None
     else:
         try:
-            mcm_val = int(raw_mcm)
-        except (TypeError, ValueError):
+            f_mcm = float(raw_mcm) if isinstance(raw_mcm, str) and ("e" in raw_mcm.lower() or "." in raw_mcm) else None
+            if f_mcm is not None and not math.isfinite(f_mcm):
+                mcm_val = None
+            else:
+                mcm_val = int(f_mcm) if f_mcm is not None else int(raw_mcm)
+        except (TypeError, ValueError, OverflowError):
             mcm_val = None
         base["moe_cache_mib"] = max(1, min(1048576, mcm_val)) if (mcm_val is not None and mcm_val >= 1) else None
 
     base["batch_size"] = _safe_int(raw.get("batch_size"), 2048, 64, 16384)
     base["ubatch_size"] = _safe_int(raw.get("ubatch_size"), 512, 32, 4096)
+    base["threads"] = _safe_int(raw.get("threads"), 0, 0, 256)
+    lazy_val = str(raw.get("lazy_mode") or "").strip().lower()
+    base["lazy_mode"] = lazy_val if lazy_val in VALID_LAZY_MODES else ""
+    goal_val = str(raw.get("oracle_goal") or "balanced").strip().lower()
+    base["oracle_goal"] = goal_val if goal_val in VALID_ORACLE_GOALS else "balanced"
 
     base["use_mtp"] = _safe_bool(raw.get("use_mtp"), False)
     base["mtp_adaptive"] = _safe_bool(raw.get("mtp_adaptive"), True)
@@ -220,6 +243,17 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             base["kv_window"] = ""
     base["host"] = str(raw.get("host") or "127.0.0.1").strip() or "127.0.0.1"
     base["port"] = _safe_int(raw.get("port"), 8080, 1, 65535)
+
+    raw_args = raw.get("extra_args")
+    clean_args: list[str] = []
+    if isinstance(raw_args, list):
+        for item in raw_args:
+            if not isinstance(item, str):
+                continue
+            s = item.strip()
+            if s and "\x00" not in s:
+                clean_args.append(s)
+    base["extra_args"] = clean_args
 
     raw_env = raw.get("extra_env")
     clean_env: dict[str, str] = {}
@@ -478,12 +512,16 @@ def preset_to_launch_config(
         flash_attn=bool(cfg["flash_attn"]),
         batch_size=int(cfg["batch_size"]),
         ubatch_size=int(cfg["ubatch_size"]),
+        threads=int(cfg.get("threads") or 0),
+        lazy_mode=str(cfg.get("lazy_mode") or ""),  # type: ignore[arg-type]
+        oracle_goal=str(cfg.get("oracle_goal") or "balanced"),  # type: ignore[arg-type]
         n_parallel=int(cfg["n_parallel"]),
         kv_unified=bool(cfg.get("kv_unified", False)),
         kv_attendance_pool=bool(cfg.get("kv_attendance_pool", False)),
         kv_window=str(cfg.get("kv_window") or ""),
         host=str(cfg["host"]),
         port=int(cfg["port"]),
+        extra_args=list(cfg.get("extra_args") or []),
         extra_env=dict(cfg.get("extra_env") or {}),
     )
 

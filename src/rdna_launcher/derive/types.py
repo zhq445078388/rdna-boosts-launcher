@@ -10,6 +10,8 @@ MoeOffloadMode = Literal["auto", "cmoe", "ncmoe", "none"]
 LmeMode = Literal["auto", "mirror", "manual", "off"]
 MoeExpertSeed = Literal["auto", "lazy", "eager", ""]
 MoeHeatmapMode = Literal["off", "on", "load"]
+LazyMode = Literal["", "on", "off"]
+OracleGoal = Literal["balanced", "throughput", "low-mem", "latency"]
 KvQuant = Literal[
     "fp16",
     "k8v8",
@@ -77,6 +79,9 @@ class LaunchConfig:
     flash_attn: bool = True
     batch_size: int = 2048
     ubatch_size: int = 512
+    threads: int = 0
+    lazy_mode: LazyMode = ""
+    oracle_goal: OracleGoal = "balanced"
     n_parallel: int = 1
     kv_unified: bool = False
     kv_attendance_pool: bool = False

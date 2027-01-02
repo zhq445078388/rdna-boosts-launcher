@@ -122,8 +122,21 @@ class TestDeriveEngine(unittest.TestCase):
         )
         plan = derive_launch_plan(cfg, [_r9700(0), _r9700(1)], _moe_model(80.0), host_ram_available_mib=128 * 1024)
         self.assertEqual(plan.argv[plan.argv.index("-sm") + 1], "layer")
-        self.assertIn("-ts", plan.argv)
+        # Equal-VRAM multi-GPU omits -ts 0.5,0.5 (avoid r732 common_fit_params abort)
+        self.assertNotIn("-ts", plan.argv)
         self.assertEqual(plan.argv[plan.argv.index("-lme") + 1], "24")
+        # Heterogeneous multi-GPU still emits proportional -ts automatically
+        small_gpu = _r9700(1)
+        small_gpu = type(small_gpu)(
+            id=small_gpu.id, index=small_gpu.index, name=small_gpu.name,
+            arch=small_gpu.arch, vram_total_mib=16384, vram_free_mib=16384,
+        )
+        plan_het = derive_launch_plan(cfg, [_r9700(0), small_gpu], _moe_model(80.0), host_ram_available_mib=128 * 1024)
+        self.assertIn("-ts", plan_het.argv)
+        # Explicit user tensor_split is still emitted verbatim even on equal-VRAM GPUs
+        cfg_ts = LaunchConfig(model_path="moe.gguf", preset="dual_gpu_moe", tensor_split=[0.4, 0.6])
+        plan_ts = derive_launch_plan(cfg_ts, [_r9700(0), _r9700(1)], _moe_model(80.0), host_ram_available_mib=128 * 1024)
+        self.assertEqual(plan_ts.argv[plan_ts.argv.index("-ts") + 1], "0.4,0.6")
         self.assertNotIn("--host-experts", plan.argv)
         self.assertEqual(plan.env.get("MOE_EXPERT_HEATMAP"), "load")
         self.assertEqual(plan.env.get("MOE_EXPERT_SEED"), "auto")

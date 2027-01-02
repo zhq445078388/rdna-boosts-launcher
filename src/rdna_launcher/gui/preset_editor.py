@@ -49,6 +49,7 @@ from ..derive.budget import (
     validate_mmproj_path_if_present,
 )
 from ..derive.calibration import CalibrationConstants, normalize_kv_tier_code
+from ..derive.oracle_bridge import run_config_oracle
 from ..derive.rdna_derive import derive_launch_plan, moe_cache_min_total_mib
 from ..derive.resolve import apply_preset, normalize_devices
 from ..derive.types import DerivedPlan, LaunchConfig, PresetId
@@ -61,6 +62,8 @@ from .preset_wizard import (
     compute_bar_pct_and_tone,
     format_budget_breakdowns,
     format_kv_live_readout,
+    format_oracle_verdict,
+    oracle_status_object_name,
     resolve_fit_badge,
 )
 from .theme import apply_win11_titlebar_theme
@@ -250,6 +253,9 @@ class PresetEditorDialog(QDialog):
         self._env_rows: list[_EnvRow] = []
         self._env_chip_buttons: list[tuple[QPushButton, str, str, str]] = []
         self._env_blocking_errors: list[str] = []
+        self._oracle_goal: str = "balanced"
+        self._extra_args: list[str] = []
+        self._oracle_status_state: tuple[str, dict[str, Any]] | None = None
         self._mmproj_host_vram_mib = CalibrationConstants().mmproj_host_weights_vram_mib
 
         self.result_preset: LauncherPreset | None = None
@@ -299,9 +305,19 @@ class PresetEditorDialog(QDialog):
         self.lbl_name = QLabel()
         self.lbl_name.setObjectName("cardTitle")
         self.edit_name = QLineEdit()
+        self.btn_auto_fit = QPushButton()
+        self.btn_auto_fit.setProperty("variant", "primary")
+        self.btn_auto_fit.clicked.connect(self.apply_auto_fit)
         name_lay.addWidget(self.lbl_name)
         name_lay.addWidget(self.edit_name, 1)
+        name_lay.addWidget(self.btn_auto_fit)
         outer.addWidget(name_card)
+
+        self.lbl_oracle_status = QLabel("")
+        self.lbl_oracle_status.setObjectName("mutedLabel")
+        self.lbl_oracle_status.setWordWrap(True)
+        self.lbl_oracle_status.setVisible(False)
+        outer.addWidget(self.lbl_oracle_status)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -537,6 +553,20 @@ class PresetEditorDialog(QDialog):
         bu_row.addWidget(self.lbl_ubatch)
         bu_row.addWidget(self.spin_ubatch, 1)
         form_moe.addRow(self.lbl_batch, bu_row)
+
+        self.lbl_threads = QLabel()
+        self.spin_threads = QSpinBox()
+        self.spin_threads.setRange(0, 256)
+        self.spin_threads.setValue(0)
+        self.spin_threads.valueChanged.connect(self.recompute_plan)
+        form_moe.addRow(self.lbl_threads, self.spin_threads)
+        self.lbl_lazy_mode = QLabel()
+        self.combo_lazy_mode = QComboBox()
+        self.combo_lazy_mode.addItem("Default", "")
+        self.combo_lazy_mode.addItem("off", "off")
+        self.combo_lazy_mode.addItem("on", "on")
+        self.combo_lazy_mode.currentIndexChanged.connect(self.recompute_plan)
+        form_moe.addRow(self.lbl_lazy_mode, self.combo_lazy_mode)
 
         lay_moe.addLayout(form_moe)
         left_lay.addWidget(card_moe)
@@ -1226,6 +1256,14 @@ class PresetEditorDialog(QDialog):
         if checked and m and m.mtp_draft_path:
             self.edit_mtp_path.setText(str(m.mtp_draft_path))
             self.chk_mtp.setChecked(True)
+        elif not checked:
+            cur_path = self.edit_mtp_path.text().strip()
+            sibling = str(m.mtp_draft_path).strip() if (m and m.mtp_draft_path) else ""
+            if not cur_path or (sibling and cur_path == sibling):
+                self._suppress_update = True
+                self.chk_mtp.setChecked(False)
+                self._suppress_update = False
+                self._sync_mtp_enabled()
         self.recompute_plan()
 
     def _on_auto_dflash2_toggled(self, checked: bool) -> None:
@@ -1686,12 +1724,16 @@ class PresetEditorDialog(QDialog):
             flash_attn=True,
             batch_size=int(self.spin_batch.value()),
             ubatch_size=int(self.spin_ubatch.value()),
+            threads=int(self.spin_threads.value()),
+            lazy_mode=str(self.combo_lazy_mode.currentData() or ""),  # type: ignore[arg-type]
+            oracle_goal=str(self._oracle_goal or "balanced"),  # type: ignore[arg-type]
             n_parallel=int(self.spin_np.value()),
             kv_unified=bool(self.chk_kv_unified.isChecked() and int(self.spin_np.value()) > 1),
             kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
             kv_window=self._kv_window_value(),
             host=self.edit_host.text().strip() or "127.0.0.1",
             port=int(self.spin_port.value()),
+            extra_args=list(self._extra_args),
             extra_env=self._collect_extra_env(),
         )
 
@@ -1719,6 +1761,9 @@ class PresetEditorDialog(QDialog):
             "moe_cache_mib": moe_cache if moe_cache > 0 else None,
             "batch_size": int(self.spin_batch.value()),
             "ubatch_size": int(self.spin_ubatch.value()),
+            "threads": int(self.spin_threads.value()),
+            "lazy_mode": str(self.combo_lazy_mode.currentData() or ""),
+            "oracle_goal": str(self._oracle_goal or "balanced"),
             "use_mtp": bool(self.chk_mtp.isChecked()),
             "mtp_adaptive": bool(self.chk_mtp_adaptive.isChecked()),
             "mtp_draft_path": self.edit_mtp_path.text().strip(),
@@ -1742,6 +1787,7 @@ class PresetEditorDialog(QDialog):
             "kv_window": self._kv_window_value(),
             "host": self.edit_host.text().strip() or "127.0.0.1",
             "port": int(self.spin_port.value()),
+            "extra_args": list(self._extra_args),
             "extra_env": self._collect_extra_env(),
         })
 
@@ -1808,6 +1854,10 @@ class PresetEditorDialog(QDialog):
             _set_spin(self.spin_ncmoe, "n_cpu_moe")
             _set_spin(self.spin_batch, "batch_size")
             _set_spin(self.spin_ubatch, "ubatch_size")
+            _set_spin(self.spin_threads, "threads")
+            _set_combo(self.combo_lazy_mode, "lazy_mode")
+            self._oracle_goal = str(norm.get("oracle_goal") or "balanced")
+            self._extra_args = list(norm.get("extra_args") or [])
             self.chk_mtp.setChecked(norm["use_mtp"])
             self.chk_mtp_adaptive.setChecked(norm["mtp_adaptive"])
             self.edit_mtp_path.setText(norm["mtp_draft_path"])
@@ -1851,6 +1901,132 @@ class PresetEditorDialog(QDialog):
         self._sync_model_specific_sections()
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
+
+    def _render_oracle_status(self) -> None:
+        state = self._oracle_status_state
+        if state is None:
+            self.lbl_oracle_status.setVisible(False)
+            return
+        t = self._i18n.tr
+        kind, payload = state
+        if kind == "error_no_model":
+            self.lbl_oracle_status.setObjectName("warningLabel")
+            self.lbl_oracle_status.setText(t("editor.error.no_model"))
+        elif kind == "unknown":
+            self.lbl_oracle_status.setObjectName("warningLabel")
+            self.lbl_oracle_status.setText(t("oracle.status.unknown", reason=str(payload.get("reason") or "UNKNOWN")))
+        elif kind == "autofit":
+            verdict = str(payload.get("verdict") or "UNKNOWN")
+            n_dec = int(payload.get("n") or 0)
+            banner_tone = str(self.verdict_banner.property("verdictBanner") or "ok")
+            self.lbl_oracle_status.setObjectName(oracle_status_object_name(verdict, banner_tone))
+            self.lbl_oracle_status.setText(
+                t("editor.autofit.done", verdict=format_oracle_verdict(verdict, t), n=n_dec)
+            )
+        else:
+            self.lbl_oracle_status.setVisible(False)
+            return
+        _repolish(self.lbl_oracle_status)
+        self.lbl_oracle_status.setVisible(True)
+
+    def apply_auto_fit(self) -> bool:
+        """Run config-oracle on the current model/GPUs/context/slots and apply its recommendation."""
+        m = self.selected_model()
+        if m is None:
+            self._oracle_status_state = ("error_no_model", {})
+            self._render_oracle_status()
+            return False
+        prev_cfg = self.export_config()
+        chosen = self._selected_device_indices()
+        effective_mm = self._effective_mmproj_path(m)
+        res = run_config_oracle(
+            model=m,
+            devices=self._devices,
+            selected_devices=chosen,
+            host_ram_available_mib=self._host_ram_available_mib,
+            ctx=int(self.spin_ctx.value()),
+            slots=int(self.spin_np.value()),
+            goal=str(self._oracle_goal or "balanced"),
+            kv_quant="auto",
+            kv_unified="on" if (int(self.spin_np.value()) > 1 and self.chk_kv_unified.isChecked()) else "auto",
+            use_mmproj=bool(effective_mm),
+            mmproj_path=effective_mm,
+            use_mtp=bool(self.chk_mtp.isChecked()),
+            mtp_path=self.edit_mtp_path.text().strip(),
+            use_dflash2=bool(self.chk_dflash2.isChecked()),
+            dflash2_path=self.edit_dflash2_path.text().strip(),
+            heatmap_dir=self.edit_heatmap_dir.text().strip() or self._default_heatmap_dir,
+            host=self.edit_host.text().strip() or "127.0.0.1",
+            port=int(self.spin_port.value()),
+            executable=self._executable,
+            kv_attendance_pool=bool(self.chk_kv_pool.isChecked() and self.chk_kv_pool.isEnabled()),
+        )
+        if not res.is_ok:
+            msg = res.error or "; ".join(res.warnings) or "UNKNOWN"
+            self._oracle_status_state = ("unknown", {"reason": msg})
+            self._render_oracle_status()
+            return False
+
+        # Preserve non-Oracle user customizations (kv_window, custom extra_env keys,
+        # extra_args, MTP vocab tuning, dflash2_n_max, host/port, custom heatmap dir).
+        merged_cfg = dict(res.preset_config)
+        merged_cfg["kv_window"] = prev_cfg.get("kv_window", "")
+        merged_cfg["mtp_vocab_limit"] = prev_cfg.get("mtp_vocab_limit", 0)
+        merged_cfg["mtp_vocab_balanced"] = prev_cfg.get("mtp_vocab_balanced", True)
+        merged_cfg["mtp_vocab_fallback"] = prev_cfg.get("mtp_vocab_fallback", True)
+        merged_cfg["dflash2_n_max"] = prev_cfg.get("dflash2_n_max", 0)
+        merged_cfg["host"] = prev_cfg.get("host", "127.0.0.1")
+        merged_cfg["port"] = prev_cfg.get("port", 8080)
+        prev_hdir = str(prev_cfg.get("moe_heatmap_dir") or "").strip()
+        if prev_hdir:
+            merged_cfg["moe_heatmap_dir"] = prev_hdir
+
+        oracle_managed_env_keys = {
+            "MOE_CPU_MISS_POOL",
+            "MOE_HOST_POOL_PIN",
+            "MOE_EXPERT_HEATMAP",
+            "MOE_EXPERT_HEATMAP_DIR",
+            "LLAMA_SERVER_PREFILL_DUTY",
+        }
+        merged_env: dict[str, str] = {}
+        for k, v in dict(prev_cfg.get("extra_env") or {}).items():
+            if str(k).strip().upper() not in oracle_managed_env_keys:
+                merged_env[str(k)] = str(v)
+        for k, v in dict(res.preset_config.get("extra_env") or {}).items():
+            merged_env[str(k)] = str(v)
+        merged_cfg["extra_env"] = merged_env
+
+        prev_args = [str(a) for a in (prev_cfg.get("extra_args") or []) if isinstance(a, str) and a.strip()]
+        oracle_args = [str(a) for a in (res.preset_config.get("extra_args") or []) if isinstance(a, str) and a.strip()]
+        merged_args: list[str] = []
+        idx_p = 0
+        while idx_p < len(prev_args):
+            tok = prev_args[idx_p].strip()
+            idx_p += 1
+            if tok in ("-ctxcp", "--ctx-checkpoints"):
+                if idx_p < len(prev_args) and not prev_args[idx_p].strip().startswith("-"):
+                    idx_p += 1
+                continue
+            if tok.startswith(("-ctxcp=", "--ctx-checkpoints=")):
+                continue
+            merged_args.append(tok)
+        idx_o = 0
+        while idx_o < len(oracle_args):
+            tok = oracle_args[idx_o].strip()
+            idx_o += 1
+            if tok in ("-ctxcp", "--ctx-checkpoints"):
+                merged_args.append(tok)
+                if idx_o < len(oracle_args) and not oracle_args[idx_o].strip().startswith("-"):
+                    merged_args.append(oracle_args[idx_o].strip())
+                    idx_o += 1
+            elif tok.startswith(("-ctxcp=", "--ctx-checkpoints=")):
+                merged_args.append(tok)
+        merged_cfg["extra_args"] = merged_args
+
+        self.apply_config(merged_cfg)
+        self._oracle_status_state = ("autofit", {"verdict": res.verdict, "n": len(res.decisions)})
+        self._render_oracle_status()
+        return True
 
     def apply_quick_template(self, preset: PresetId) -> None:
         self._active_quick_preset = preset
@@ -1922,15 +2098,16 @@ class PresetEditorDialog(QDialog):
             )
 
         ram_avail = max(1, b.host_ram_available_mib) if b.host_ram_available_mib > 0 else 65536
-        locked_mib = b.kv_ram_mib + b.estimated_host_spill_mib + b.mmproj_host_mib
+        spill_for_ram = b.estimated_host_spill_mib if b.moe_spill_active else 0
+        locked_mib = b.kv_ram_mib + spill_for_ram + b.mmproj_host_mib
         spill_gib = locked_mib / 1024.0
-        lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if b.recommended_lme_gib else ""
+        lme_rec = f" · -lme {b.recommended_lme_gib} GiB" if (b.moe_spill_active and b.recommended_lme_gib) else ""
         ram_pct, ram_tone = compute_bar_pct_and_tone(locked_mib, ram_avail, normal_tone="info")
         self.bar_b_ram.setValue(ram_pct)
         self.bar_b_ram.setProperty("tone", ram_tone)
         _repolish(self.bar_b_ram)
         if locked_mib <= 0:
-            self.lbl_b_ram_val.setText(t("pwiz.step4.lme_zero"))
+            self.lbl_b_ram_val.setText(t("pwiz.step4.lme_zero_oom" if b.fit_mode == "oom_risk" else "pwiz.step4.lme_zero"))
         else:
             self.lbl_b_ram_val.setText(f"{spill_gib:.1f} / {ram_avail / 1024.0:.1f} GiB{lme_rec}")
 
@@ -2081,6 +2258,8 @@ class PresetEditorDialog(QDialog):
         self.setWindowTitle(t("editor.title.new" if self._is_new else "editor.title.edit"))
         self.lbl_name.setText(t("editor.name.label"))
         self.edit_name.setPlaceholderText(t("editor.name.ph"))
+        self.btn_auto_fit.setText(t("oracle.autofit_btn"))
+        self.btn_auto_fit.setToolTip(t("editor.autofit.tip"))
         self.lbl_card_model.setText(t("run.card.model"))
         self.lbl_model_select.setText(t("run.model.label"))
         for idx, m in enumerate(self._models):
@@ -2142,6 +2321,14 @@ class PresetEditorDialog(QDialog):
         self.lbl_ncmoe.setText(t("run.moe.ncmoe"))
         self.lbl_batch.setText(t("run.moe.batch"))
         self.lbl_ubatch.setText(t("run.moe.ubatch"))
+        self.lbl_threads.setText(t("editor.threads.label"))
+        self.spin_threads.setSpecialValueText(t("editor.threads.auto"))
+        self.spin_threads.setToolTip(t("editor.threads.tip"))
+        self.lbl_lazy_mode.setText(t("editor.lazy_mode.label"))
+        self.combo_lazy_mode.setItemText(0, t("editor.lazy_mode.default"))
+        self.combo_lazy_mode.setItemText(1, t("editor.lazy_mode.off"))
+        self.combo_lazy_mode.setItemText(2, t("editor.lazy_mode.on"))
+        self.combo_lazy_mode.setToolTip(t("editor.lazy_mode.tip"))
         self.lbl_moe_cache.setText(t("editor.moe.cache"))
         self.spin_moe_cache.setSpecialValueText(t("editor.moe.cache.auto"))
         self.spin_moe_cache.setToolTip(t("editor.moe.cache_tip"))
@@ -2261,3 +2448,4 @@ class PresetEditorDialog(QDialog):
 
         if self._current_plan is not None:
             self._render_plan(self._current_plan)
+        self._render_oracle_status()

@@ -1030,6 +1030,9 @@ class RunConsoleView(QWidget):
             self._rebuild_preset_list()
             self._update_api_badge()
             self.presets_changed.emit(list(self._presets))
+            if getattr(dlg, "open_in_editor", False):
+                edited = self.open_edit_preset_dialog(new_p.id)
+                return edited if edited is not None else self._get_preset(new_p.id)
             return new_p
         return None
 
