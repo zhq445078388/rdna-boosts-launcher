@@ -59,6 +59,8 @@ from .i18n import I18n
 from .icon import create_app_icon
 from .preset_wizard import (
     BudgetVerdictBanner,
+    _localize_oracle_decision,
+    _localize_oracle_warning,
     compute_bar_pct_and_tone,
     format_budget_breakdowns,
     format_kv_live_readout,
@@ -256,6 +258,9 @@ class PresetEditorDialog(QDialog):
         self._oracle_goal: str = "balanced"
         self._extra_args: list[str] = []
         self._oracle_status_state: tuple[str, dict[str, Any]] | None = None
+        self._oracle_warnings: list[str] = []
+        self._oracle_decisions: list[dict[str, str]] = []
+        self._oracle_excluded_indices: set[int] = set()
         self._mmproj_host_vram_mib = CalibrationConstants().mmproj_host_weights_vram_mib
 
         self.result_preset: LauncherPreset | None = None
@@ -1902,6 +1907,11 @@ class PresetEditorDialog(QDialog):
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
 
+    def _active_excluded_count(self) -> int:
+        if not self._oracle_excluded_indices:
+            return 0
+        return len(self._oracle_excluded_indices - set(self._selected_device_indices()))
+
     def _render_oracle_status(self) -> None:
         state = self._oracle_status_state
         if state is None:
@@ -1920,9 +1930,11 @@ class PresetEditorDialog(QDialog):
             n_dec = int(payload.get("n") or 0)
             banner_tone = str(self.verdict_banner.property("verdictBanner") or "ok")
             self.lbl_oracle_status.setObjectName(oracle_status_object_name(verdict, banner_tone))
-            self.lbl_oracle_status.setText(
-                t("editor.autofit.done", verdict=format_oracle_verdict(verdict, t), n=n_dec)
-            )
+            msg = t("editor.autofit.done", verdict=format_oracle_verdict(verdict, t), n=n_dec)
+            n_excl = self._active_excluded_count()
+            if n_excl > 0:
+                msg = f"{msg} ({t('oracle.status.excluded_part', n=n_excl)})"
+            self.lbl_oracle_status.setText(msg)
         else:
             self.lbl_oracle_status.setVisible(False)
             return
@@ -1963,6 +1975,9 @@ class PresetEditorDialog(QDialog):
         )
         if not res.is_ok:
             msg = res.error or "; ".join(res.warnings) or "UNKNOWN"
+            self._oracle_warnings = []
+            self._oracle_decisions = []
+            self._oracle_excluded_indices = set()
             self._oracle_status_state = ("unknown", {"reason": msg})
             self._render_oracle_status()
             return False
@@ -2023,6 +2038,9 @@ class PresetEditorDialog(QDialog):
                 merged_args.append(tok)
         merged_cfg["extra_args"] = merged_args
 
+        self._oracle_warnings = [str(w) for w in (res.warnings or []) if w]
+        self._oracle_decisions = [dict(d) for d in (res.decisions or []) if isinstance(d, dict)]
+        self._oracle_excluded_indices = set(res.excluded_gpu_indices)
         self.apply_config(merged_cfg)
         self._oracle_status_state = ("autofit", {"verdict": res.verdict, "n": len(res.decisions)})
         self._render_oracle_status()
@@ -2161,17 +2179,32 @@ class PresetEditorDialog(QDialog):
         self._render_moe_cache_hint(plan)
 
         is_zh = self._i18n.language == "zh"
+        n_excl = self._active_excluded_count()
         lines: list[str] = []
+        if n_excl > 0:
+            for d in self._oracle_decisions:
+                if d.get("flag") == "active_gpus":
+                    reason_txt = _localize_oracle_decision(
+                        str(d.get("flag") or ""),
+                        str(d.get("value") or ""),
+                        str(d.get("reason") or ""),
+                        is_zh=is_zh,
+                    )
+                    lines.append(f"• {d['flag']} {d['value']} — {reason_txt}")
         for n in plan.notes:
             reason = n.reason_zh if is_zh else n.reason_en
             val = f" {n.value}" if n.value else ""
             lines.append(f"• {n.flag}{val} — {reason}")
         seen_warns: set[str] = set()
-        for w in [*self._attach_warnings, *plan.warnings]:
-            if w not in seen_warns:
+        for w in [*self._attach_warnings, *self._oracle_warnings, *plan.warnings]:
+            if n_excl == 0 and "excluded from the active" in str(w).lower():
+                continue
+            if w and w not in seen_warns:
                 seen_warns.add(w)
-                lines.append(f"⚠ {w}")
+                lines.append(f"⚠ {_localize_oracle_warning(w, is_zh=is_zh)}")
         self.txt_reasons.setPlainText("\n".join(lines) if lines else "-")
+        if self._oracle_status_state is not None and self._oracle_status_state[0] == "autofit":
+            self._render_oracle_status()
 
         env_lines = [f"{k}={v}" for k, v in plan.env.items()]
         if os.name == "nt":

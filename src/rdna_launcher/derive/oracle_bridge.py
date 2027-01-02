@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..hardware.devices import HipDevice
-from ..hardware.gpu_detect import DetectedAmdGpu
+from ..hardware.gpu_detect import DetectedAmdGpu, is_uma_gpu
 from ..hardware.sensors import read_host_memory
 from ..models.gguf import GgufInfo
 from ..models.library import ModelEntry
@@ -152,14 +152,23 @@ def _read_ram_mib(
     return {"total_mib": total, "available_mib": min(avail, total) if total > 0 else avail}
 
 
-def _map_arch(name: str, explicit_arch: str = "") -> tuple[str, bool]:
+def _map_arch(name: str, explicit_arch: str = "", device_id: int = 0) -> tuple[str, bool]:
+    probe = load_probe_module()
+    apu_archs = set(getattr(probe, "_RDNA_APU_ARCHS", ("gfx1151",)))
     arch = str(explicit_arch or "").strip().lower()
     if arch.startswith("gfx"):
-        return arch, (arch == "gfx1151")
-    probe = load_probe_module()
+        return arch, (arch in apu_archs)
     mapped, is_uma = probe._map_rdna_name(name or "")
     if mapped:
-        return mapped, bool(is_uma)
+        return mapped, bool(is_uma or mapped in apu_archs)
+    if device_id:
+        did = int(device_id) & 0xFFFF
+        disc_map = getattr(probe, "_WINDOWS_DISCRETE_DEVICE_IDS", {})
+        if did in disc_map:
+            return str(disc_map[did]), False
+        id_map = getattr(probe, "_WINDOWS_APU_DEVICE_IDS", {})
+        if did in id_map:
+            return str(id_map[did]), True
     return "", False
 
 
@@ -226,6 +235,8 @@ def build_oracle_hardware_facts(
         for dev in sorted(devices, key=lambda d: int(d.index)):
             arch, uma = _map_arch(dev.name, dev.arch)
             vram_mib = max(0, int(dev.vram_total_mib or 0))
+            if not arch:
+                uma = bool(uma or is_uma_gpu("", dev.name, vram_mib * 1024 * 1024))
             gpus.append({
                 "index": int(dev.index),
                 "arch": arch,
@@ -235,8 +246,12 @@ def build_oracle_hardware_facts(
             })
     elif detected_gpus:
         for g in sorted(detected_gpus, key=lambda d: int(d.index)):
-            arch, uma = _map_arch(g.name, g.gfx_arch)
-            vram_mib = max(0, int(int(g.vram_bytes or 0) // (1024 * 1024)))
+            dev_id = int(getattr(g, "device_id", 0) or 0)
+            vram_bytes = max(0, int(g.vram_bytes or 0))
+            arch, uma = _map_arch(g.name, g.gfx_arch or "", device_id=dev_id)
+            if not arch:
+                uma = bool(uma or getattr(g, "is_uma", False) or is_uma_gpu("", g.name, vram_bytes))
+            vram_mib = max(0, int(vram_bytes // (1024 * 1024)))
             gpus.append({
                 "index": int(g.index),
                 "arch": arch,
@@ -480,10 +495,25 @@ class OracleResult:
     decisions: list[dict[str, str]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     error: str = ""
+    excluded_gpu_indices: list[int] = field(default_factory=list)
 
     @property
     def is_ok(self) -> bool:
         return self.verdict != "UNKNOWN" and self.exit_code == 0
+
+    @property
+    def active_gpu_count(self) -> int:
+        val = self.resolved_config.get("active_gpu_count")
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        return len(self.preset_config.get("selected_devices") or [])
+
+    @property
+    def excluded_gpus(self) -> list[dict[str, Any]]:
+        raw = self.resolved_config.get("excluded_gpus")
+        if not isinstance(raw, list):
+            return []
+        return [dict(g) for g in raw if isinstance(g, dict)]
 
 
 def _unknown_result(error: str, exit_code: int = 3) -> OracleResult:
@@ -701,10 +731,12 @@ def run_config_oracle(
         kvu_req = raw_kvu if raw_kvu in ("auto", "on", "off") else "auto"
 
     try:
-        hw_raw = (
-            copy.deepcopy(hardware_facts)
-            if hardware_facts is not None
-            else build_oracle_hardware_facts(
+        if hardware_facts is not None:
+            hw_raw = copy.deepcopy(hardware_facts)
+            if selected_devices and isinstance(hw_raw, dict) and isinstance(hw_raw.get("gpus"), list):
+                hw_raw["gpus"] = _filter_gpu_entries(list(hw_raw["gpus"]), selected_devices)
+        else:
+            hw_raw = build_oracle_hardware_facts(
                 devices=devices,
                 detected_gpus=detected_gpus,
                 selected_devices=selected_devices,
@@ -715,7 +747,6 @@ def run_config_oracle(
                 cpu_threads=cpu_threads,
                 cpu_isa=cpu_isa,
             )
-        )
         mod_raw = (
             copy.deepcopy(model_facts)
             if model_facts is not None
@@ -785,7 +816,14 @@ def run_config_oracle(
             return _unknown_result(str(exc), exit_code=1)
         return _unknown_result(f"config-oracle error: {exc}", exit_code=2)
 
-    chosen_devs = sorted({int(g["index"]) for g in hw_norm.get("gpus", [])})
+    all_hw_gpus = list(hw_norm.get("gpus", []))
+    if hasattr(oracle, "_active_gpus"):
+        active_hw_gpus, oracle_excluded_gpus = oracle._active_gpus(all_hw_gpus)
+    else:
+        active_hw_gpus, oracle_excluded_gpus = all_hw_gpus, []
+    chosen_devs = sorted({int(g["index"]) for g in active_hw_gpus})
+    excluded_indices = sorted({int(g["index"]) for g in oracle_excluded_gpus if "index" in g})
+
     preset_cfg = _map_report_to_preset_config(
         report,
         selected_devices=chosen_devs,
@@ -813,6 +851,7 @@ def run_config_oracle(
         resolved_config=dict(report.get("resolved_config") or {}),
         decisions=list(report.get("decisions") or []),
         warnings=list(report.get("warnings") or []),
+        excluded_gpu_indices=excluded_indices,
     )
 
 

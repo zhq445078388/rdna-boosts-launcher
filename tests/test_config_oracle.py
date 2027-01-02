@@ -814,6 +814,346 @@ class TestSinglePageWizardAndEditorAutoFit(unittest.TestCase):
             finally:
                 wiz.close()
 
+    def test_r741_windows_igpu_uma_exclusion_bridge_and_gui(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+        from rdna_launcher.hardware.gpu_detect import AMD_VENDOR_ID, DetectedAmdGpu
+
+        p_fit = Path("virtual-dense-fit.gguf")
+        info_fit = _synth_dense_info(p_fit, size_gib=12.0, quant="Q4_K_M")
+        p_moe = Path("virtual-moe-spill.gguf")
+        info_moe = _synth_moe_info(p_moe, dense_gib=3.2, expert_gib=75.0, ple_gib=32.8)
+
+        # 1) HipDevice path: 2x R9700 + gfx1036 & gfx1150 iGPUs
+        hip_mix = [
+            *_two_r9700(),
+            HipDevice(id="ROCm2", index=2, name="AMD Radeon(TM) Graphics", arch="gfx1036", vram_total_mib=2048, vram_free_mib=2048),
+            HipDevice(id="ROCm3", index=3, name="AMD Radeon 890M", arch="gfx1150", vram_total_mib=2048, vram_free_mib=2048),
+        ]
+        hw_hip = build_oracle_hardware_facts(
+            devices=hip_mix,
+            host_ram_available_mib=96 * 1024,
+            host_ram_total_mib=128 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+        )
+        self.assertTrue(hw_hip["gpus"][2]["uma"])
+        self.assertTrue(hw_hip["gpus"][3]["uma"])
+        self.assertFalse(hw_hip["gpus"][0]["uma"])
+
+        res_hip = run_config_oracle(
+            model_info=info_moe,
+            devices=hip_mix,
+            host_ram_available_mib=96 * 1024,
+            host_ram_total_mib=128 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=32768,
+            slots=1,
+            use_probe_file=False,
+        )
+        self.assertTrue(res_hip.is_ok)
+        self.assertEqual(res_hip.resolved_config["active_gpu_count"], 2)
+        self.assertEqual(res_hip.active_gpu_count, 2)
+        self.assertEqual([g["arch"] for g in res_hip.resolved_config["excluded_gpus"]], ["gfx1036", "gfx1150"])
+        self.assertEqual([g["arch"] for g in res_hip.excluded_gpus], ["gfx1036", "gfx1150"])
+        self.assertEqual(res_hip.preset_config["selected_devices"], [0, 1])
+        self.assertEqual(res_hip.preset_config["preset"], "dual_gpu_moe")
+        self.assertEqual(res_hip.budget["fit_mode"], "moe_spill")
+        self.assertIn("-cmoe", res_hip.argv)
+        self.assertNotIn("-ts", res_hip.argv)
+        self.assertTrue(any(d.get("flag") == "active_gpus" for d in res_hip.decisions))
+        self.assertTrue(any("excluded from the active" in w for w in res_hip.warnings))
+
+        # 2) DetectedAmdGpu path: 1x R9700 + 0x164E generic name (gfx_arch=None) -> resolves to gfx1036 UMA & excludes
+        det_mix = [
+            DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4", is_uma=False),
+            DetectedAmdGpu(1, "AMD Radeon(TM) Graphics", AMD_VENDOR_ID, 0x164E, 0, 512 * 1024 ** 2, None, "", is_uma=True),
+        ]
+        hw_det = build_oracle_hardware_facts(
+            detected_gpus=det_mix,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+        )
+        self.assertEqual(hw_det["gpus"][1]["arch"], "gfx1036")
+        self.assertTrue(hw_det["gpus"][1]["uma"])
+        res_det = run_config_oracle(
+            model_info=info_fit,
+            detected_gpus=det_mix,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=32768,
+            slots=1,
+            use_probe_file=False,
+        )
+        self.assertTrue(res_det.is_ok)
+        self.assertEqual(res_det.active_gpu_count, 1)
+        self.assertEqual([g["arch"] for g in res_det.excluded_gpus], ["gfx1036"])
+        self.assertEqual(res_det.preset_config["selected_devices"], [0])
+        self.assertNotIn("-ts", res_det.argv)
+        self.assertNotIn("-sm", res_det.argv)
+
+        # 3) P2-1 single-source-of-truth: Unmapped generic iGPU (idx 0, arch=None, device_id=0xFFFF, 2048 MiB)
+        #    + idx 2 R9700 stays in build_oracle_hardware_facts and is excluded natively by config-oracle.
+        det_unmapped = [
+            DetectedAmdGpu(0, "AMD Radeon(TM) Graphics", AMD_VENDOR_ID, 0xFFFF, 0, 2048 * 1024 ** 2, None, "", is_uma=True),
+            DetectedAmdGpu(2, "AMD Radeon AI PRO R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4", is_uma=False),
+        ]
+        hw_unmapped = build_oracle_hardware_facts(
+            detected_gpus=det_unmapped,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+        )
+        self.assertEqual([g["index"] for g in hw_unmapped["gpus"]], [0, 2])
+        self.assertEqual(hw_unmapped["gpus"][0]["arch"], "")
+        self.assertTrue(hw_unmapped["gpus"][0]["uma"])
+        res_unmapped = run_config_oracle(
+            model_info=info_fit,
+            detected_gpus=det_unmapped,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=32768,
+            slots=1,
+            use_probe_file=False,
+        )
+        self.assertTrue(res_unmapped.is_ok)
+        self.assertEqual(res_unmapped.preset_config["selected_devices"], [2])
+        self.assertEqual(res_unmapped.active_gpu_count, 1)
+        self.assertEqual(res_unmapped.excluded_gpu_indices, [0])
+        self.assertEqual(len(res_unmapped.excluded_gpus), 1)
+        self.assertEqual(res_unmapped.excluded_gpus[0]["arch"], "unknown")
+        self.assertTrue(res_unmapped.excluded_gpus[0]["uma"])
+        self.assertEqual([g["index"] for g in res_unmapped.report["hardware"]["gpus"]], [0, 2])
+        self.assertEqual(res_unmapped.report["hardware"]["gpus"][0]["name"], "AMD Radeon(TM) Graphics")
+        self.assertTrue(any(d.get("flag") == "active_gpus" and d.get("value") == "1 of 2" for d in res_unmapped.decisions))
+        self.assertTrue(any("excluded from the active" in w for w in res_unmapped.warnings))
+
+        # 3b) P1-1: Known discrete GPU with generic name "AMD Radeon(TM) Graphics" and <= 2048 MiB
+        #     must stay uma=False and MUST NOT be excluded.
+        hip_disc_gen = [
+            HipDevice(id="ROCm0", index=0, name="AMD Radeon(TM) Graphics", arch="gfx1102", vram_total_mib=2048, vram_free_mib=2048),
+            HipDevice(id="ROCm1", index=1, name="AMD Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32624, vram_free_mib=31000),
+        ]
+        hw_disc_gen = build_oracle_hardware_facts(
+            devices=hip_disc_gen,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+        )
+        self.assertFalse(hw_disc_gen["gpus"][0]["uma"])
+        self.assertFalse(hw_disc_gen["gpus"][1]["uma"])
+        res_disc_gen = run_config_oracle(
+            model_info=info_fit,
+            devices=hip_disc_gen,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=8192,
+            slots=1,
+            use_probe_file=False,
+        )
+        self.assertTrue(res_disc_gen.is_ok)
+        self.assertEqual(res_disc_gen.active_gpu_count, 2)
+        self.assertEqual(res_disc_gen.excluded_gpus, [])
+        self.assertEqual(res_disc_gen.preset_config["selected_devices"], [0, 1])
+
+        det_disc_7551 = [
+            DetectedAmdGpu(0, "AMD Radeon(TM) Graphics", AMD_VENDOR_ID, 0x7551, 0, 2048 * 1024 ** 2, None, "", is_uma=False),
+            DetectedAmdGpu(1, "AMD Radeon AI PRO R9700", AMD_VENDOR_ID, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4", is_uma=False),
+        ]
+        hw_det_7551 = build_oracle_hardware_facts(
+            detected_gpus=det_disc_7551,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+        )
+        self.assertEqual(hw_det_7551["gpus"][0]["arch"], "gfx1201")
+        self.assertFalse(hw_det_7551["gpus"][0]["uma"])
+
+        # 4) Mixed 2x R9700 + validated gfx1151 keeps gfx1151 and UMA refusal
+        hip_1151 = [
+            *_two_r9700(),
+            HipDevice(id="ROCm2", index=2, name="AMD Radeon 8060S", arch="gfx1151", vram_total_mib=2048, vram_free_mib=2048),
+        ]
+        res_1151 = run_config_oracle(
+            model_info=info_moe,
+            devices=hip_1151,
+            host_ram_available_mib=96 * 1024,
+            host_ram_total_mib=128 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=8192,
+            slots=1,
+            use_probe_file=False,
+        )
+        self.assertTrue(res_1151.is_ok)
+        self.assertEqual(res_1151.active_gpu_count, 3)
+        self.assertEqual(res_1151.excluded_gpus, [])
+        self.assertEqual(res_1151.preset_config["selected_devices"], [0, 1, 2])
+        self.assertNotIn("-cmoe", res_1151.argv)
+        self.assertNotIn("-ncmoe", res_1151.argv)
+
+        # 5) All-integrated boxes keep their single device
+        for apu_arch, apu_name in (("gfx1036", "AMD Radeon(TM) Graphics"), ("gfx1151", "AMD Radeon 8060S")):
+            solo = [HipDevice(id="ROCm0", index=0, name=apu_name, arch=apu_arch, vram_total_mib=16384, vram_free_mib=16384)]
+            res_solo = run_config_oracle(
+                model_info=info_fit,
+                devices=solo,
+                host_ram_available_mib=32 * 1024,
+                host_ram_total_mib=64 * 1024,
+                os_name="windows",
+                cpu_cores=8,
+                cpu_isa="avx2_fma",
+                ctx=8192,
+                slots=1,
+                use_probe_file=False,
+            )
+            self.assertTrue(res_solo.is_ok)
+            self.assertEqual(res_solo.active_gpu_count, 1)
+            self.assertEqual(res_solo.excluded_gpus, [])
+            self.assertEqual(res_solo.preset_config["selected_devices"], [0])
+
+        # 6) GUI PresetWizardDialog & PresetEditorDialog uncheck excluded gfx1036 and exclude its VRAM
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p_m = tmp / "Dense-12G-Q4_K_M.gguf"
+            p_m.write_bytes(b"")
+            info_m = _synth_dense_info(p_m, size_gib=12.0, quant="Q4_K_M")
+            entry_m = ModelEntry(
+                model_id="m-igpu",
+                display_name="Dense-12G",
+                family_name="Dense-12G",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=p_m,
+                directory=tmp,
+                shards=[p_m],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=info_m.total_size_bytes,
+                info=info_m,
+                tags=[],
+            )
+            mix_gui = [
+                HipDevice(id="ROCm0", index=0, name="AMD Radeon(TM) Graphics", arch="gfx1036", vram_total_mib=2048, vram_free_mib=2048),
+                HipDevice(id="ROCm2", index=2, name="AMD Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32624, vram_free_mib=31000),
+            ]
+            i18n_w = I18n("zh")
+            wiz = PresetWizardDialog(
+                i18n_w,
+                models=[entry_m],
+                devices=mix_gui,
+                host_ram_available_mib=64 * 1024,
+                allow_dxgi_fallback=False,
+            )
+            try:
+                self.assertEqual(wiz.selected_device_indices(), [2])
+                self.assertEqual(wiz.export_config()["selected_devices"], [2])
+                self.assertEqual(wiz.build_config().selected_devices, [2])
+                assert wiz.current_plan is not None
+                self.assertEqual(wiz.current_plan.budget.total_vram_mib, 32624)
+                self.assertEqual(wiz.current_plan.env.get("HIP_VISIBLE_DEVICES"), "2")
+                self.assertIn("已自动排除", wiz.lbl_oracle_status.text())
+                self.assertIn("已自动排除", wiz.lbl_tile_gpu_val.text())
+                self.assertIn("已自动排除未验证的集成核显", wiz.txt_decisions.toPlainText())
+                i18n_w.set_language("en")
+                self.assertIn("auto-excluded 1 unvalidated iGPU", wiz.lbl_oracle_status.text())
+                self.assertIn("1 iGPU excluded", wiz.lbl_tile_gpu_val.text())
+                # P3-1: Manually re-checking idx 0 clears excluded badge & stale active_gpus/warning
+                wiz._gpu_checks[0][1].setChecked(True)
+                self.assertEqual(wiz.selected_device_indices(), [0, 2])
+                assert wiz.current_plan is not None
+                self.assertEqual(wiz.current_plan.budget.total_vram_mib, 34672)
+                self.assertNotIn("iGPU excluded", wiz.lbl_tile_gpu_val.text())
+                self.assertNotIn("auto-excluded", wiz.lbl_oracle_status.text())
+                self.assertNotIn("active_gpus", wiz.txt_decisions.toPlainText())
+                self.assertNotIn("excluded from the active", wiz.txt_decisions.toPlainText())
+            finally:
+                wiz.close()
+
+            # P2-1: Wizard with unmapped generic iGPU (idx 0, arch="", 2048 MiB) + idx 2 R9700
+            mix_unmapped_gui = [
+                HipDevice(id="ROCm0", index=0, name="AMD Radeon(TM) Graphics", arch="", vram_total_mib=2048, vram_free_mib=2048),
+                HipDevice(id="ROCm2", index=2, name="AMD Radeon AI PRO R9700", arch="gfx1201", vram_total_mib=32624, vram_free_mib=31000),
+            ]
+            wiz_u = PresetWizardDialog(
+                I18n("zh"),
+                models=[entry_m],
+                devices=mix_unmapped_gui,
+                host_ram_available_mib=64 * 1024,
+                allow_dxgi_fallback=False,
+            )
+            try:
+                self.assertEqual(wiz_u.selected_device_indices(), [2])
+                assert wiz_u.current_plan is not None
+                self.assertEqual(wiz_u.current_plan.budget.total_vram_mib, 32624)
+                self.assertEqual(wiz_u.current_plan.env.get("HIP_VISIBLE_DEVICES"), "2")
+                self.assertIn("已自动排除", wiz_u.lbl_oracle_status.text())
+                self.assertIn("active_gpus", wiz_u.txt_decisions.toPlainText())
+            finally:
+                wiz_u.close()
+
+            i18n_e = I18n("zh")
+            preset_both = LauncherPreset(
+                id="p-mix-both",
+                name="Mix Both",
+                config=normalize_preset_config({
+                    "model_path": str(p_m),
+                    "selected_devices": [0, 2],
+                }),
+            )
+            ed = PresetEditorDialog(
+                i18n_e,
+                preset=preset_both,
+                models=[entry_m],
+                devices=mix_gui,
+                host_ram_available_mib=64 * 1024,
+            )
+            try:
+                self.assertEqual(ed._selected_device_indices(), [0, 2])
+                self.assertTrue(ed.apply_auto_fit())
+                self.assertEqual(ed._selected_device_indices(), [2])
+                self.assertEqual(ed.export_config()["selected_devices"], [2])
+                assert ed.current_plan is not None
+                self.assertEqual(ed.current_plan.budget.total_vram_mib, 32624)
+                self.assertEqual(ed.current_plan.env.get("HIP_VISIBLE_DEVICES"), "2")
+                self.assertIn("已自动排除", ed.lbl_oracle_status.text())
+                self.assertIn("active_gpus", ed.txt_reasons.toPlainText())
+                self.assertIn("已自动排除未验证的集成核显", ed.txt_reasons.toPlainText())
+                # P3-1: Manually re-checking idx 0 clears excluded badge & stale active_gpus/warning
+                ed._device_checks[0].setChecked(True)
+                self.assertEqual(ed._selected_device_indices(), [0, 2])
+                assert ed.current_plan is not None
+                self.assertEqual(ed.current_plan.budget.total_vram_mib, 34672)
+                self.assertNotIn("已自动排除", ed.lbl_oracle_status.text())
+                self.assertNotIn("active_gpus", ed.txt_reasons.toPlainText())
+                self.assertNotIn("已自动排除未验证的集成核显", ed.txt_reasons.toPlainText())
+            finally:
+                ed.close()
+
 
 if __name__ == "__main__":
     unittest.main()
