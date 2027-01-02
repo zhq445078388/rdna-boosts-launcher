@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
 import struct
 import sys
@@ -10,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from .builder.toolchain import detect_toolchain
+from .cli_automation import (
+    SCHEMA_VERSION,
+    dispatch_automation_command,
+    register_automation_subparsers,
+)
 from .core.procman import LlamaServerManager
 from .core.settings import LauncherSettings, load_settings, save_settings
 from .derive.rdna_derive import derive_launch_plan
@@ -231,25 +237,72 @@ def _try_launch_gui(paths: LauncherPaths) -> int:
     return int(run_gui(paths) or 0)
 
 
+_JSON_ERROR_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar("rdna_cli_json_error_mode", default=False)
+
+
+class _JsonAwareArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits structured JSON errors to stdout when `--json` is active."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        if _JSON_ERROR_MODE.get():
+            print(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "command": None,
+                        "ok": False,
+                        "error": message,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            )
+            raise SystemExit(2)
+        super().error(message)
+
+
+def _argv_requests_json(argv: list[str] | None) -> bool:
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    for tok in tokens:
+        if tok == "--":
+            break
+        if tok == "--json":
+            return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _JsonAwareArgumentParser(
         prog="rdna-launcher",
         description=f"{APP_NAME} v{APP_VERSION} — RDNA-Boosts ROCm/HIP llama.cpp launcher",
     )
     parser.add_argument("--data-dir", type=str, default=None, help="Override mutable data directory.")
+    parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output for automation subcommands.")
     parser.add_argument("--selftest", action="store_true", help="Run pure-CPU self-checks and exit.")
     parser.add_argument("--info", action="store_true", help="Print resolved paths, settings, and host info as JSON.")
     parser.add_argument("--check-toolchain", action="store_true", help="Probe Windows ROCm/HIP build toolchain and print JSON.")
     parser.add_argument("--stop-server", action="store_true", help="Stop any stray llama-server.exe processes.")
     parser.add_argument("--cli", action="store_true", help="Force CLI mode without launching GUI.")
     parser.add_argument("--console", action="store_true", help="Keep console attached when invoked via start.bat.")
+    subparsers = parser.add_subparsers(dest="command", required=False)
+    register_automation_subparsers(subparsers)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
-    paths = resolve_paths(cli_data_dir=args.data_dir)
+    want_json = _argv_requests_json(argv)
+    token = _JSON_ERROR_MODE.set(want_json)
+    try:
+        args = parser.parse_args(argv)
+    finally:
+        _JSON_ERROR_MODE.reset(token)
+    paths = resolve_paths(cli_data_dir=getattr(args, "data_dir", None))
+    as_json = bool(getattr(args, "json", False))
+
+    if getattr(args, "command", None):
+        return dispatch_automation_command(args, paths, as_json=as_json)
 
     if args.selftest:
         ok, report = run_selftest(paths)
