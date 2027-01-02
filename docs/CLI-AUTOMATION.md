@@ -96,6 +96,8 @@ Runs the bundled `config-oracle` recommender and overlays explicit `--env`, `--u
 ```
 
 > Note: on mixed discrete + unvalidated integrated-GPU systems (any UMA arch other than `gfx1151`), `resolved_config.active_gpu_count` and `resolved_config.excluded_gpus` report the active vs excluded devices, `decisions` includes an entry with `"flag": "active_gpus"`, `warnings` explains the exclusion, and `preset_config.selected_devices` omits the excluded indices.
+>
+> Note: for multi-slot server latency (`--goal latency --slots >= 2`), `config-oracle` (r746+) emits `-ctxcp 0`, `LLAMA_SERVER_PREFILL_DUTY=0`, and `LLAMA_SERVER_PREFILL_SRTF=1` (opt-in completion-first prefill scheduler; never emits `LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL`), reflected in `launch_argv`, `launch_env`, `decisions`, and all three shell `commands`. It is omitted for `--slots 1` and for `balanced`, `throughput`, and `low-mem`.
 
 ---
 

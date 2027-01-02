@@ -85,6 +85,120 @@ _MTP_VOCAB_PRESETS: tuple[int, ...] = (32768, 65536)
 _DFLASH2_N_MAX_PRESETS: tuple[int, ...] = (7, 15)
 _KV_WINDOW_PRESETS: tuple[str, ...] = ("16384", "32768", "65536")
 _CUSTOM = "custom"
+# Always-Oracle-owned MoE/heatmap env keys vs value-gated multi-slot latency keys
+_ORACLE_ALWAYS_MANAGED_ENV: frozenset[str] = frozenset({
+    "MOE_CPU_MISS_POOL",
+    "MOE_HOST_POOL_PIN",
+    "MOE_EXPERT_HEATMAP",
+    "MOE_EXPERT_HEATMAP_DIR",
+})
+_ORACLE_VALUE_MANAGED_ENV: dict[str, str] = {
+    "LLAMA_SERVER_PREFILL_DUTY": "0",
+    "LLAMA_SERVER_PREFILL_SRTF": "1",
+}
+_SINGLE_VALUE_SERVER_FLAGS: frozenset[str] = frozenset({
+    "-a", "--alias",
+    "-m", "--model",
+    "-c", "--ctx-size",
+    "-np", "--parallel",
+    "-ngl", "--gpu-layers", "--n-gpu-layers",
+    "-fa", "--flash-attn",
+    "-sm", "--split-mode",
+    "-ts", "--tensor-split",
+    "-ncmoe", "--n-cpu-moe",
+    "--moe-cache-mib",
+    "-lme", "--limit-moe-experts",
+    "-ctk", "--cache-type-k",
+    "-ctv", "--cache-type-v",
+    "-b", "--batch-size",
+    "-ub", "--ubatch-size",
+    "-t", "--threads",
+    "-tb", "--threads-batch",
+    "--lazy-mode",
+    "-mm", "--mmproj",
+    "-md", "--model-draft", "--spec-draft-model",
+    "--spec-type",
+    "--host", "--port",
+    "--api-key", "--api-key-file",
+    "--chat-template", "--chat-template-file",
+    "--lora", "--lora-scaled",
+    "--path", "--public-path",
+    "--kv-unified-per-slot", "--kv-attendance-pool", "--kv-window",
+    "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints",
+    "-p", "-n", "--n-predict", "--seed", "-s",
+})
+
+
+_CTX_CHECKPOINT_FLAGS: frozenset[str] = frozenset({
+    "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints",
+})
+_INT32_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def _parse_strict_int32(raw: str) -> int | None:
+    if not _INT32_RE.fullmatch(raw):
+        return None
+    sign = "-" if raw.startswith("-") else ""
+    digits = raw.lstrip("+-").lstrip("0")
+    if not digits:
+        return 0
+    if len(digits) > 10:
+        return None
+    val = int(sign + digits)
+    return val if -2147483648 <= val <= 2147483647 else None
+
+
+def _scan_ctx_checkpoints(args: list[str]) -> tuple[int | None, int | None]:
+    """Option-aware last-win scan matching r746 ``common/arg.cpp:1834`` semantics.
+
+    Respects ``_SINGLE_VALUE_SERVER_FLAGS`` so option values such as
+    ``--alias --ctx-checkpoints=0`` or ``--alias -ctxcp`` are never misread.
+    Returns ``(effective_last_int32_or_None, last_standalone_ctxcp_zero_index_or_None)``.
+    """
+    last_val: int | None = None
+    last_zero_idx: int | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = str(args[i]).strip()
+        norm = tok.replace("_", "-") if tok.startswith("--") else tok
+        if norm in _CTX_CHECKPOINT_FLAGS:
+            if i + 1 < n:
+                raw_val = str(args[i + 1]).strip()
+                parsed = _parse_strict_int32(raw_val)
+                if parsed is not None:
+                    last_val = parsed
+                    if norm == "-ctxcp" and raw_val == "0":
+                        last_zero_idx = i
+                i += 2
+                continue
+            i += 1
+            continue
+        if norm in _SINGLE_VALUE_SERVER_FLAGS:
+            i += 2 if (i + 1 < n) else 1
+            continue
+        i += 1
+    return last_val, last_zero_idx
+
+
+def _effective_ctx_checkpoints(args: list[str]) -> int | None:
+    last_val, _ = _scan_ctx_checkpoints(args)
+    return last_val
+
+
+def _args_has_ctxcp_zero(args: list[str]) -> bool:
+    return _effective_ctx_checkpoints(args) == 0
+
+
+def _strip_ctxcp_zero(args: list[str]) -> list[str]:
+    """Remove only the last standalone Oracle ``['-ctxcp', '0']`` option pair."""
+    _, last_zero_idx = _scan_ctx_checkpoints(args)
+    out = [str(a) for a in args]
+    if last_zero_idx is not None:
+        del out[last_zero_idx:last_zero_idx + 2]
+    return out
+
+
 # Merged upstream kill-switches: (key, value)
 _ENV_CHIPS_MERGED: tuple[tuple[str, str], ...] = (
     ("GGML_SCHED_PIPE_WDDM_CAP", "0"),
@@ -261,6 +375,8 @@ class PresetEditorDialog(QDialog):
         self._oracle_warnings: list[str] = []
         self._oracle_decisions: list[dict[str, str]] = []
         self._oracle_excluded_indices: set[int] = set()
+        self._oracle_managed_env_values: dict[str, str] = {}
+        self._oracle_managed_ctxcp_zero: bool = False
         self._mmproj_host_vram_mib = CalibrationConstants().mmproj_host_weights_vram_mib
 
         self.result_preset: LauncherPreset | None = None
@@ -1231,7 +1347,56 @@ class PresetEditorDialog(QDialog):
         self._sync_dflash2_enabled()
         self._sync_mmproj_host_row()
 
+    def _revoke_stale_multislot_latency_overrides(self) -> bool:
+        """Remove Oracle-managed multi-slot latency trio when slots drops to <= 1."""
+        if not self._oracle_managed_ctxcp_zero and not self._oracle_managed_env_values:
+            return False
+        changed = False
+        if self._oracle_managed_ctxcp_zero:
+            new_args = _strip_ctxcp_zero(self._extra_args)
+            if new_args != self._extra_args:
+                self._extra_args = new_args
+                changed = True
+            self._oracle_managed_ctxcp_zero = False
+
+        if self._oracle_managed_env_values:
+            rows_to_remove: list[_EnvRow] = []
+            for row in self._env_rows:
+                k_up = row.key_edit.text().strip().upper()
+                managed_val = self._oracle_managed_env_values.get(k_up)
+                if managed_val is not None and row.val_edit.text().strip() == managed_val:
+                    rows_to_remove.append(row)
+            if rows_to_remove:
+                prev_sup = self._suppress_update
+                self._suppress_update = True
+                try:
+                    for row in rows_to_remove:
+                        if row in self._env_rows:
+                            self._env_rows.remove(row)
+                            self.env_rows_layout.removeWidget(row.widget)
+                            row.widget.setParent(None)
+                            row.widget.deleteLater()
+                finally:
+                    self._suppress_update = prev_sup
+                changed = True
+            self._oracle_managed_env_values.clear()
+
+        filtered_decisions = [
+            d for d in self._oracle_decisions
+            if "LLAMA_SERVER_PREFILL_SRTF" not in str(d.get("flag") or "")
+            and "LLAMA_SERVER_PREFILL_DUTY" not in str(d.get("flag") or "")
+        ]
+        if len(filtered_decisions) != len(self._oracle_decisions):
+            self._oracle_decisions = filtered_decisions
+            changed = True
+
+        if changed:
+            self._refresh_env_status()
+        return changed
+
     def _on_ctx_or_np_changed(self) -> None:
+        if not self._suppress_update and int(self.spin_np.value()) <= 1:
+            self._revoke_stale_multislot_latency_overrides()
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
 
@@ -1750,6 +1915,12 @@ class PresetEditorDialog(QDialog):
         )
         effective_mmproj_path = self._effective_mmproj_path(m)
         moe_cache = int(self.spin_moe_cache.value())
+        managed_keys_export: list[str] = []
+        if self._oracle_managed_ctxcp_zero:
+            managed_keys_export.append("-ctxcp")
+        for key_up in ("LLAMA_SERVER_PREFILL_DUTY", "LLAMA_SERVER_PREFILL_SRTF"):
+            if key_up in self._oracle_managed_env_values:
+                managed_keys_export.append(key_up)
         return normalize_preset_config({
             "model_path": effective_model_path,
             "preset": str(self._active_quick_preset),
@@ -1769,6 +1940,7 @@ class PresetEditorDialog(QDialog):
             "threads": int(self.spin_threads.value()),
             "lazy_mode": str(self.combo_lazy_mode.currentData() or ""),
             "oracle_goal": str(self._oracle_goal or "balanced"),
+            "oracle_managed_multislot_keys": managed_keys_export,
             "use_mtp": bool(self.chk_mtp.isChecked()),
             "mtp_adaptive": bool(self.chk_mtp_adaptive.isChecked()),
             "mtp_draft_path": self.edit_mtp_path.text().strip(),
@@ -1796,7 +1968,13 @@ class PresetEditorDialog(QDialog):
             "extra_env": self._collect_extra_env(),
         })
 
-    def apply_config(self, cfg: dict[str, Any] | None) -> None:
+    def apply_config(
+        self,
+        cfg: dict[str, Any] | None,
+        *,
+        _managed_env_override: dict[str, str] | None = None,
+        _managed_ctxcp_override: bool | None = None,
+    ) -> None:
         if not isinstance(cfg, dict):
             return
         raw_norm = normalize_preset_config(cfg)
@@ -1895,7 +2073,28 @@ class PresetEditorDialog(QDialog):
             _set_spin(self.spin_port, "port")
         finally:
             self._suppress_update = False
-        self._set_env_rows(dict(norm.get("extra_env") or {}))
+        norm_env = dict(norm.get("extra_env") or {})
+        self._set_env_rows(norm_env)
+        managed_keys_set = set(norm.get("oracle_managed_multislot_keys") or [])
+        multi_slot = int(norm.get("n_parallel") or 1) >= 2
+        if _managed_env_override is not None:
+            self._oracle_managed_env_values = dict(_managed_env_override)
+        else:
+            env_up = {str(k).strip().upper(): str(v).strip() for k, v in norm_env.items()}
+            managed_env: dict[str, str] = {}
+            if multi_slot:
+                for key_up, expected_val in _ORACLE_VALUE_MANAGED_ENV.items():
+                    if key_up in managed_keys_set and env_up.get(key_up) == expected_val:
+                        managed_env[key_up] = expected_val
+            self._oracle_managed_env_values = managed_env
+        if _managed_ctxcp_override is not None:
+            self._oracle_managed_ctxcp_zero = bool(_managed_ctxcp_override)
+        else:
+            self._oracle_managed_ctxcp_zero = bool(
+                multi_slot
+                and "-ctxcp" in managed_keys_set
+                and _args_has_ctxcp_zero(self._extra_args)
+            )
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
         self._sync_dflash2_enabled()
@@ -1996,52 +2195,66 @@ class PresetEditorDialog(QDialog):
         if prev_hdir:
             merged_cfg["moe_heatmap_dir"] = prev_hdir
 
-        oracle_managed_env_keys = {
-            "MOE_CPU_MISS_POOL",
-            "MOE_HOST_POOL_PIN",
-            "MOE_EXPERT_HEATMAP",
-            "MOE_EXPERT_HEATMAP_DIR",
-            "LLAMA_SERVER_PREFILL_DUTY",
-        }
+        oracle_env = dict(res.preset_config.get("extra_env") or {})
+        oracle_env_up = {str(k).strip().upper(): str(v).strip() for k, v in oracle_env.items()}
         merged_env: dict[str, str] = {}
         for k, v in dict(prev_cfg.get("extra_env") or {}).items():
-            if str(k).strip().upper() not in oracle_managed_env_keys:
-                merged_env[str(k)] = str(v)
-        for k, v in dict(res.preset_config.get("extra_env") or {}).items():
+            k_str = str(k)
+            k_up = k_str.strip().upper()
+            v_str = str(v)
+            if k_up in oracle_env_up:
+                continue
+            if k_up in _ORACLE_ALWAYS_MANAGED_ENV:
+                continue
+            if k_up in _ORACLE_VALUE_MANAGED_ENV:
+                expected_val = _ORACLE_VALUE_MANAGED_ENV[k_up]
+                if (
+                    v_str.strip() == expected_val
+                    and self._oracle_managed_env_values.get(k_up) == expected_val
+                ):
+                    continue
+            merged_env[k_str] = v_str
+        for k, v in oracle_env.items():
             merged_env[str(k)] = str(v)
         merged_cfg["extra_env"] = merged_env
 
+        prev_env_raw = dict(prev_cfg.get("extra_env") or {})
+        prev_env_up = {str(k).strip().upper(): str(v).strip() for k, v in prev_env_raw.items()}
+        new_managed_env: dict[str, str] = {}
+        for k_up, expected_val in _ORACLE_VALUE_MANAGED_ENV.items():
+            if oracle_env_up.get(k_up) == expected_val:
+                was_managed_env = self._oracle_managed_env_values.get(k_up) == expected_val
+                had_same_user_val = (k_up in prev_env_up and prev_env_up[k_up] == expected_val)
+                if was_managed_env or not had_same_user_val:
+                    new_managed_env[k_up] = expected_val
+
         prev_args = [str(a) for a in (prev_cfg.get("extra_args") or []) if isinstance(a, str) and a.strip()]
         oracle_args = [str(a) for a in (res.preset_config.get("extra_args") or []) if isinstance(a, str) and a.strip()]
-        merged_args: list[str] = []
-        idx_p = 0
-        while idx_p < len(prev_args):
-            tok = prev_args[idx_p].strip()
-            idx_p += 1
-            if tok in ("-ctxcp", "--ctx-checkpoints"):
-                if idx_p < len(prev_args) and not prev_args[idx_p].strip().startswith("-"):
-                    idx_p += 1
-                continue
-            if tok.startswith(("-ctxcp=", "--ctx-checkpoints=")):
-                continue
-            merged_args.append(tok)
-        idx_o = 0
-        while idx_o < len(oracle_args):
-            tok = oracle_args[idx_o].strip()
-            idx_o += 1
-            if tok in ("-ctxcp", "--ctx-checkpoints"):
-                merged_args.append(tok)
-                if idx_o < len(oracle_args) and not oracle_args[idx_o].strip().startswith("-"):
-                    merged_args.append(oracle_args[idx_o].strip())
-                    idx_o += 1
-            elif tok.startswith(("-ctxcp=", "--ctx-checkpoints=")):
-                merged_args.append(tok)
+        was_managed_ctxcp = self._oracle_managed_ctxcp_zero
+        merged_args = _strip_ctxcp_zero(prev_args) if was_managed_ctxcp else list(prev_args)
+        oracle_has_ctxcp_zero = _effective_ctx_checkpoints(oracle_args) == 0
+        appended_ctxcp = False
+        if oracle_has_ctxcp_zero and _effective_ctx_checkpoints(merged_args) != 0:
+            merged_args += ["-ctxcp", "0"]
+            appended_ctxcp = True
+        next_managed_ctxcp = bool(oracle_has_ctxcp_zero and (appended_ctxcp or was_managed_ctxcp))
         merged_cfg["extra_args"] = merged_args
+        next_managed_keys: list[str] = []
+        if next_managed_ctxcp:
+            next_managed_keys.append("-ctxcp")
+        for key_up in ("LLAMA_SERVER_PREFILL_DUTY", "LLAMA_SERVER_PREFILL_SRTF"):
+            if key_up in new_managed_env:
+                next_managed_keys.append(key_up)
+        merged_cfg["oracle_managed_multislot_keys"] = next_managed_keys
 
         self._oracle_warnings = [str(w) for w in (res.warnings or []) if w]
         self._oracle_decisions = [dict(d) for d in (res.decisions or []) if isinstance(d, dict)]
         self._oracle_excluded_indices = set(res.excluded_gpu_indices)
-        self.apply_config(merged_cfg)
+        self.apply_config(
+            merged_cfg,
+            _managed_env_override=new_managed_env,
+            _managed_ctxcp_override=next_managed_ctxcp,
+        )
         self._oracle_status_state = ("autofit", {"verdict": res.verdict, "n": len(res.decisions)})
         self._render_oracle_status()
         return True
@@ -2180,18 +2393,53 @@ class PresetEditorDialog(QDialog):
 
         is_zh = self._i18n.language == "zh"
         n_excl = self._active_excluded_count()
+        env_ci = {str(k).strip().upper(): str(v).strip() for k, v in plan.env.items()}
+        has_ctxcp_zero = _args_has_ctxcp_zero(plan.argv)
+        srtf_env_on = env_ci.get("LLAMA_SERVER_PREFILL_SRTF") == "1"
+        duty_env_on = env_ci.get("LLAMA_SERVER_PREFILL_DUTY") == "0"
+        explained_flags_upper: set[str] = set()
         lines: list[str] = []
-        if n_excl > 0:
-            for d in self._oracle_decisions:
-                if d.get("flag") == "active_gpus":
+        for d in self._oracle_decisions:
+            d_flag = str(d.get("flag") or "")
+            d_val = str(d.get("value") or "")
+            if d_flag == "active_gpus" and n_excl > 0:
+                reason_txt = _localize_oracle_decision(
+                    d_flag,
+                    d_val,
+                    str(d.get("reason") or ""),
+                    is_zh=is_zh,
+                )
+                lines.append(f"• {d_flag} {d_val} — {reason_txt}")
+            elif "LLAMA_SERVER_PREFILL_SRTF" in d_flag:
+                if has_ctxcp_zero and duty_env_on and srtf_env_on:
                     reason_txt = _localize_oracle_decision(
-                        str(d.get("flag") or ""),
-                        str(d.get("value") or ""),
+                        d_flag,
+                        d_val,
                         str(d.get("reason") or ""),
                         is_zh=is_zh,
                     )
-                    lines.append(f"• {d['flag']} {d['value']} — {reason_txt}")
+                    lines.append(f"• {d_flag} {d_val} — {reason_txt}")
+                    explained_flags_upper.update({
+                        "LLAMA_SERVER_PREFILL_SRTF",
+                        "LLAMA_SERVER_PREFILL_DUTY",
+                        "-CTXCP",
+                    })
+            elif "LLAMA_SERVER_PREFILL_DUTY" in d_flag:
+                if has_ctxcp_zero and duty_env_on:
+                    reason_txt = _localize_oracle_decision(
+                        d_flag,
+                        d_val,
+                        str(d.get("reason") or ""),
+                        is_zh=is_zh,
+                    )
+                    lines.append(f"• {d_flag} {d_val} — {reason_txt}")
+                    explained_flags_upper.update({
+                        "LLAMA_SERVER_PREFILL_DUTY",
+                        "-CTXCP",
+                    })
         for n in plan.notes:
+            if str(n.flag).strip().upper() in explained_flags_upper:
+                continue
             reason = n.reason_zh if is_zh else n.reason_en
             val = f" {n.value}" if n.value else ""
             lines.append(f"• {n.flag}{val} — {reason}")

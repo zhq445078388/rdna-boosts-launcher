@@ -35,6 +35,11 @@ VALID_HEATMAP_MODES = frozenset({"off", "on", "load"})
 VALID_SEEDS = frozenset({"auto", "lazy", "eager", ""})
 VALID_LAZY_MODES = frozenset({"", "on", "off"})
 VALID_ORACLE_GOALS = frozenset({"balanced", "throughput", "low-mem", "latency"})
+VALID_ORACLE_MANAGED_MULTISLOT_KEYS: tuple[str, ...] = (
+    "-ctxcp",
+    "LLAMA_SERVER_PREFILL_DUTY",
+    "LLAMA_SERVER_PREFILL_SRTF",
+)
 VALID_KV_QUANTS = frozenset({
     "fp16",
     "k8v8",
@@ -92,6 +97,7 @@ def default_preset_config(
         "threads": 0,
         "lazy_mode": "",
         "oracle_goal": "balanced",
+        "oracle_managed_multislot_keys": [],
         "use_mtp": False,
         "mtp_adaptive": True,
         "mtp_draft_path": "",
@@ -206,6 +212,21 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["lazy_mode"] = lazy_val if lazy_val in VALID_LAZY_MODES else ""
     goal_val = str(raw.get("oracle_goal") or "balanced").strip().lower()
     base["oracle_goal"] = goal_val if goal_val in VALID_ORACLE_GOALS else "balanced"
+    raw_mk = raw.get("oracle_managed_multislot_keys")
+    clean_mk: list[str] = []
+    if isinstance(raw_mk, (list, tuple)):
+        seen_mk: set[str] = set()
+        for item in raw_mk:
+            if not isinstance(item, str):
+                continue
+            tok = item.strip()
+            canon = "-ctxcp" if tok.lower() == "-ctxcp" else tok.upper()
+            if canon in VALID_ORACLE_MANAGED_MULTISLOT_KEYS and canon not in seen_mk:
+                seen_mk.add(canon)
+                clean_mk.append(canon)
+    base["oracle_managed_multislot_keys"] = [
+        k for k in VALID_ORACLE_MANAGED_MULTISLOT_KEYS if k in clean_mk
+    ]
 
     base["use_mtp"] = _safe_bool(raw.get("use_mtp"), False)
     base["mtp_adaptive"] = _safe_bool(raw.get("mtp_adaptive"), True)

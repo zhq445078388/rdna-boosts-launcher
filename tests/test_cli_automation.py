@@ -1711,6 +1711,56 @@ V6Server(("::", port), H).serve_forever()
         self.assertEqual(rc_all, 0, p_all)
         self.assertNotIn("HIP_VISIBLE_DEVICES", p_all["launch_env"])
 
+    def test_r746_auto_fit_json_srtf_gating(self) -> None:
+        gguf = self.tmp_dir / "srtf-Q4_K_M.gguf"
+        hw_json = self.tmp_dir / "hw_srtf.json"
+        _write_synthetic_gguf_v3(gguf)
+        _write_hardware_json(hw_json, vram_mib=32624, ram_mib=65536)
+
+        rc_on, p_on = self._run_cli_json(
+            [
+                "auto-fit",
+                "--data-dir", str(self.data_dir),
+                "--model", str(gguf),
+                "--hardware-json", str(hw_json),
+                "--ctx", "8192",
+                "--slots", "2",
+                "--goal", "latency",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_on, 0, p_on)
+        self.assertTrue(p_on["ok"])
+        self.assertEqual(p_on["launch_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+        self.assertEqual(p_on["launch_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+        self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL", p_on["launch_env"])
+        self.assertIn("-ctxcp", p_on["launch_argv"])
+        self.assertEqual(p_on["launch_argv"][p_on["launch_argv"].index("-ctxcp") + 1], "0")
+        self.assertIn("LLAMA_SERVER_PREFILL_SRTF=1", p_on["commands"]["bash"])
+        self.assertIn("$env:LLAMA_SERVER_PREFILL_SRTF = '1'", p_on["commands"]["pwsh"])
+        self.assertIn('set "LLAMA_SERVER_PREFILL_SRTF=1"', p_on["commands"]["cmd"])
+        self.assertTrue(any("LLAMA_SERVER_PREFILL_SRTF" in d.get("flag", "") for d in p_on["decisions"]))
+
+        for slots, goal in ((1, "latency"), (2, "balanced"), (2, "throughput"), (2, "low-mem")):
+            rc_off, p_off = self._run_cli_json(
+                [
+                    "auto-fit",
+                    "--data-dir", str(self.data_dir),
+                    "--model", str(gguf),
+                    "--hardware-json", str(hw_json),
+                    "--ctx", "8192",
+                    "--slots", str(slots),
+                    "--goal", goal,
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_off, 0, p_off)
+            self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", p_off["launch_env"], msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", p_off["launch_env"], msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("-ctxcp", p_off["launch_argv"], msg=f"slots={slots} goal={goal}")
+            for sh_key in ("bash", "pwsh", "cmd"):
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", p_off["commands"][sh_key], msg=f"{sh_key} {slots}/{goal}")
+
 
 if __name__ == "__main__":
     unittest.main()
