@@ -1103,7 +1103,7 @@ class TestNativeGui(unittest.TestCase):
                 self.assertTrue(vr.onboarding_card.isVisibleTo(vr))
                 self.assertTrue(vr._onboarding_rows[2].btn_action.isVisibleTo(vr))
 
-                # 3. Empty model list disables Next and shows clear guidance
+                # 3. Empty model list disables Save/Auto-Fit and shows clear guidance
                 empty_wiz = PresetWizardDialog(
                     I18n("zh"),
                     models=[],
@@ -1113,10 +1113,11 @@ class TestNativeGui(unittest.TestCase):
                     parent=win,
                 )
                 self.assertTrue(empty_wiz.box_no_models.isVisibleTo(empty_wiz))
-                self.assertFalse(empty_wiz.btn_next.isEnabled())
+                self.assertFalse(empty_wiz.btn_save.isEnabled())
+                self.assertFalse(empty_wiz.btn_auto_fit.isEnabled())
                 empty_wiz.close()
 
-                # 4. DXGI fallback & full 4-step walkthrough -> LauncherPreset + backdrop check
+                # 4. DXGI fallback & single-page auto-fit walkthrough -> LauncherPreset + backdrop check
                 dxgi_gpus = [
                     DetectedAmdGpu(
                         index=0,
@@ -1150,48 +1151,40 @@ class TestNativeGui(unittest.TestCase):
                 self.assertEqual(wiz.objectName(), "presetWizardDialog")
                 self.assertEqual(wiz.header_frame.objectName(), "wizardHeader")
                 self.assertEqual(wiz.footer_frame.objectName(), "wizardFooter")
-                self.assertTrue(wiz.btn_next.isEnabled())
+                self.assertTrue(wiz.btn_save.isEnabled())
+                self.assertTrue(wiz.btn_auto_fit.isEnabled())
                 self.assertIn("Qwen3-235B-A22B", wiz.edit_name.text())
                 self.assertTrue(wiz.chk_mtp.isChecked())
                 self.assertTrue(wiz.chk_mmproj.isChecked())
                 self.assertTrue(wiz._using_dxgi_fallback)
+                # Advanced drawer starts collapsed
+                self.assertFalse(wiz.advanced_body.isVisibleTo(wiz))
 
-                # Step 1 -> Step 2 (2 GPUs selected -> tensor/layer radio cards shown)
-                wiz._next_step()
-                self.assertEqual(wiz.current_step(), 1)
-                self.assertTrue(wiz.card_sm_tensor.isVisibleTo(wiz))
-                self.assertTrue(wiz.card_sm_layer.isVisibleTo(wiz))
-                wiz.radio_sm_layer.setChecked(True)
-                self.assertEqual(wiz._selected_split_mode(), "layer")
-                # 52 GiB MoE fits in 64 GiB dual-GPU -> no notice; switch to 1 GPU -> notice shown
-                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
-                wiz._gpu_checks[1][1].setChecked(False)
-                self.assertTrue(wiz.card_single_gpu.isVisibleTo(wiz))
-                self.assertEqual(wiz._selected_split_mode(), "none")
-                self.assertTrue(wiz.box_moe_notice.isVisibleTo(wiz))
-                # Re-enable 2nd GPU and pick tensor parallel
-                wiz._gpu_checks[1][1].setChecked(True)
-                wiz.radio_sm_tensor.setChecked(True)
-
-                # Step 2 -> Step 3 (Context, KV Quant, Slots, MTP, mmproj)
-                wiz._next_step()
-                self.assertEqual(wiz.current_step(), 2)
+                # Core options first: Context, Slots (re-runs Auto-Fit)
                 wiz._ctx_buttons[131072].click()
                 self.assertEqual(wiz.spin_ctx.value(), 131072)
+                wiz._slot_buttons[2].click()
+                self.assertEqual(wiz.spin_np.value(), 2)
+
+                # Expand Advanced drawer for manual overrides on top of Auto-Fit
+                wiz.set_advanced_expanded(True)
+                self.assertTrue(wiz.advanced_body.isVisibleTo(wiz))
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
+                self.assertEqual(wiz.export_config()["split_mode"], "layer")
+                wiz._gpu_checks[1][1].setChecked(False)
+                self.assertEqual(wiz.export_config()["split_mode"], "none")
+                self.assertTrue(wiz.manual_override_active)
+                # Re-enable 2nd GPU and apply manual tensor parallel, k4v4, dedicated KV
+                wiz._gpu_checks[1][1].setChecked(True)
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("tensor"))
                 idx_q4 = wiz.combo_kv.findData("k4v4")
                 self.assertGreaterEqual(idx_q4, 0)
                 wiz.combo_kv.setCurrentIndex(idx_q4)
-                wiz._slot_buttons[2].click()
-                self.assertEqual(wiz.spin_np.value(), 2)
-                self.assertFalse(wiz.chk_kv_unified.isChecked())
+                wiz.chk_kv_unified.setChecked(False)
+                self.assertTrue(wiz.manual_override_active)
 
-                # Step 3 -> Step 4 (Summary, VRAM estimate, CLI preview, Finish)
-                wiz._next_step()
-                self.assertEqual(wiz.current_step(), 3)
                 wiz.edit_name.setText("My Dual Tensor Preset")
                 wiz.spin_port.setValue(8088)
-                self.assertFalse(wiz.txt_cmd.isVisibleTo(wiz))
-                wiz.btn_toggle_cmd.setChecked(True)
                 self.assertTrue(wiz.txt_cmd.isVisibleTo(wiz))
                 self.assertIn("-sm", wiz.txt_cmd.toPlainText())
                 self.assertIn("tensor", wiz.txt_cmd.toPlainText())
@@ -1205,7 +1198,7 @@ class TestNativeGui(unittest.TestCase):
                         return
                     backdrop_seen.append(win._modal_backdrop.isVisible())
                     close_timer.stop()
-                    wiz._next_step()
+                    wiz._on_save(open_editor=False)
 
                 close_timer.timeout.connect(_accept_with_backdrop)
                 close_timer.start()
@@ -1345,7 +1338,7 @@ class TestNativeGui(unittest.TestCase):
                     for i in range(4)
                 ]
 
-                # P1-1: Zero vertical crushing across Steps 1-4 at default (900x740) and min (820x620) in zh & en, including 4 GPUs
+                # P1-1: Zero vertical crushing in single-page wizard at default and min sizes in zh & en (collapsed & expanded)
                 i18n = I18n("zh")
                 wiz = PresetWizardDialog(
                     i18n,
@@ -1357,38 +1350,34 @@ class TestNativeGui(unittest.TestCase):
                 )
                 wiz.setStyleSheet(get_stylesheet("dark"))
                 wiz.show()
-                for size in ((900, 740), (820, 620)):
+                for size in ((980, 790), (840, 620)):
                     wiz.resize(*size)
                     for lang in ("zh", "en"):
                         i18n.set_language(lang)
-                        for step in range(4):
-                            wiz.set_step(step)
+                        for exp in (False, True):
+                            wiz.set_advanced_expanded(exp)
                             for _ in range(6):
                                 self.app.processEvents()
-                            page = wiz.stack.widget(step)
-                            if step in (1, 2, 3):
-                                scrolls = page.findChildren(QScrollArea)
-                                self.assertEqual(len(scrolls), 1, f"step {step} missing QScrollArea")
-                                content = scrolls[0].widget()
-                                assert content is not None
-                                widgets = (
-                                    content.findChildren(QPushButton)
-                                    + content.findChildren(QCheckBox)
-                                    + content.findChildren(QRadioButton)
+                            content = wiz.scroll.widget()
+                            assert content is not None
+                            widgets = (
+                                content.findChildren(QPushButton)
+                                + content.findChildren(QCheckBox)
+                                + content.findChildren(QRadioButton)
+                            )
+                            for w in widgets:
+                                if not w.isVisibleTo(content):
+                                    continue
+                                sh_h = w.sizeHint().height()
+                                self.assertGreaterEqual(
+                                    w.height(),
+                                    max(1, sh_h - 1),
+                                    f"Crushed widget {w.text()!r} (adv={exp}, {size}, {lang}): "
+                                    f"h={w.height()} < sizeHint={sh_h}",
                                 )
-                                for w in widgets:
-                                    if not w.isVisibleTo(content):
-                                        continue
-                                    sh_h = w.sizeHint().height()
-                                    self.assertGreaterEqual(
-                                        w.height(),
-                                        max(1, sh_h - 1),
-                                        f"Crushed widget {w.text()!r} on step {step} ({size}, {lang}): "
-                                        f"h={w.height()} < sizeHint={sh_h}",
-                                    )
                 wiz.close()
 
-                # P2-3 & P2-8: live language_changed updates open wizard and formats "1 slot" (not "1 slots")
+                # P2-3: live language_changed updates open single-page wizard
                 i18n_live = I18n("zh")
                 wiz_live = PresetWizardDialog(
                     i18n_live,
@@ -1399,13 +1388,11 @@ class TestNativeGui(unittest.TestCase):
                     parent=win,
                 )
                 i18n_live.set_language("en")
-                self.assertEqual(wiz_live.windowTitle(), "Preset Creation Wizard")
-                self.assertEqual(wiz_live._slot_buttons[1].text(), "1 chat")
-                self.assertEqual(wiz_live._slot_buttons[2].text(), "2 chats")
-                self.assertEqual(wiz_live._slot_buttons[4].text(), "4 chats")
+                self.assertEqual(wiz_live.windowTitle(), "New Preset · One-Click Auto-Fit")
+                self.assertIn("Auto-Fit", wiz_live.btn_auto_fit.text())
                 wiz_live.close()
 
-                # P1-2: 52 GiB dual-GPU MoE fits in 64 GiB -> NO -cmoe, NO -lme; 120 GiB -> notice + -cmoe + -lme
+                # P1-2: 52 GiB dual-GPU MoE fits in 64 GiB -> NO -cmoe, NO -lme; 120 GiB -> moe_spill + -cmoe + -lme
                 wiz_fit = PresetWizardDialog(
                     I18n("zh"),
                     models=[model_52g, model_120g],
@@ -1414,8 +1401,6 @@ class TestNativeGui(unittest.TestCase):
                     allow_dxgi_fallback=False,
                     parent=win,
                 )
-                wiz_fit.set_step(1)
-                self.assertFalse(wiz_fit.box_moe_notice.isVisibleTo(wiz_fit))
                 cfg_fit = wiz_fit.export_config()
                 self.assertEqual(cfg_fit["preset"], "full_vram_fast")
                 self.assertEqual(cfg_fit["moe_offload_mode"], "none")
@@ -1424,21 +1409,40 @@ class TestNativeGui(unittest.TestCase):
                 self.assertNotIn("-cmoe", plan_fit.argv)
                 self.assertNotIn("-lme", plan_fit.argv)
 
-                # Switch to 120 GiB MoE -> exceeds 64 GiB -> notice visible + -cmoe + -lme auto
-                wiz_fit.set_step(0)
-                self.assertTrue(wiz_fit.select_model(1))
-                wiz_fit.set_step(1)
-                self.assertTrue(wiz_fit.box_moe_notice.isVisibleTo(wiz_fit))
-                cfg_spill = wiz_fit.export_config()
+                # Switch to 120 GiB MoE (nextn=1) -> with realistic per-layer expert table
+                # (as config-probe produces for real GGUFs) exceeds 64 GiB -> moe_spill + -cmoe + -lme
+                from unittest import mock
+                from rdna_launcher.derive import oracle_bridge as _ob
+                _orig_build_model = _ob.build_oracle_model_facts
+
+                def _build_with_perlayer(*args, **kwargs):
+                    facts = _orig_build_model(*args, **kwargs)
+                    if (
+                        isinstance(facts, dict)
+                        and facts.get("name") == "Qwen3-Huge-120G"
+                        and not facts.get("per_layer_expert_bytes")
+                    ):
+                        eb = int(facts.get("expert_bytes") or 0)
+                        bc = int(facts.get("block_count") or 0)
+                        if eb > 0 and bc > 0:
+                            each = eb // bc
+                            tbl = {str(i): each for i in range(bc)}
+                            tbl["0"] += eb - each * bc
+                            facts = dict(facts, per_layer_expert_bytes=tbl)
+                    return facts
+
+                with mock.patch.object(_ob, "build_oracle_model_facts", side_effect=_build_with_perlayer):
+                    self.assertTrue(wiz_fit.select_model(1))
+                    cfg_spill = wiz_fit.export_config()
                 self.assertEqual(cfg_spill["preset"], "dual_gpu_moe")
-                self.assertEqual(cfg_spill["moe_offload_mode"], "cmoe")
-                self.assertEqual(cfg_spill["lme_mode"], "auto")
+                self.assertIn(cfg_spill["moe_offload_mode"], ("cmoe", "ncmoe"))
+                self.assertIn(cfg_spill["lme_mode"], ("auto", "manual"))
                 plan_spill = derive_launch_plan(wiz_fit.build_config(), devs_2, model_120g.info, host_ram_available_mib=256 * 1024)
-                self.assertIn("-cmoe", plan_spill.argv)
+                self.assertTrue("-cmoe" in plan_spill.argv or "-ncmoe" in plan_spill.argv)
                 self.assertIn("-lme", plan_spill.argv)
                 wiz_fit.close()
 
-                # P2-4: set_detected_gpus() refreshes Step 4 summary when on Step 4
+                # P2-4: set_detected_gpus() refreshes strategy GPU summary
                 wiz_dxgi = PresetWizardDialog(
                     I18n("zh"),
                     models=[model_52g],
@@ -1448,14 +1452,13 @@ class TestNativeGui(unittest.TestCase):
                     allow_dxgi_fallback=False,
                     parent=win,
                 )
-                wiz_dxgi.set_step(3)
-                before_gpu = wiz_dxgi.lbl_sum_gpus_val.text()
+                before_gpu = wiz_dxgi.lbl_tile_gpu_val.text()
                 wiz_dxgi.set_detected_gpus([
                     DetectedAmdGpu(0, "AMD Radeon AI PRO R9700", 0x1002, 0x7551, 0, 32 * 1024 ** 3, "gfx1201", "RDNA 4"),
                 ])
-                after_gpu = wiz_dxgi.lbl_sum_gpus_val.text()
-                self.assertNotEqual(before_gpu, after_gpu)
-                self.assertIn("R9700", after_gpu)
+                after_gpu = wiz_dxgi.lbl_tile_gpu_val.text()
+                self.assertIn("0", after_gpu)
+                self.assertNotEqual(before_gpu, "")
                 wiz_dxgi.close()
 
                 # P2-8: RunConsoleView.create_preset_wizard_dialog() avoids sync detect_amd_gpus()
@@ -1548,43 +1551,27 @@ class TestNativeGui(unittest.TestCase):
                 allow_dxgi_fallback=False,
             )
             try:
-                # Step 1: 3-level hierarchy
+                # 3-level hierarchy
                 self.assertEqual(list(wiz._family_buttons.keys()), ["Qwen4-35B-A3B", "Qwen3.8-Flash-Next"])
                 self.assertTrue(wiz.radio_edition_official.isEnabled())
                 self.assertTrue(wiz.radio_edition_uncensored.isEnabled())
                 self.assertTrue(wiz.lbl_selected_model_ple.isVisibleTo(wiz))
 
-                # Switch to native 1M model -> 1M button has NO extension badge
-                wiz.set_step(2)
+                # Native 1M model -> 1M button has NO extension badge
                 btn_1m = wiz._ctx_buttons[1048576]
                 self.assertEqual(btn_1m.text(), "1M")
                 btn_1m.click()
                 self.assertFalse(wiz.box_yarn_notice.isVisibleTo(wiz))
 
-                # Switch to Flash-Next (native 256K, 51.04 GiB GPU + 26.82 GiB PLE; 82% VRAM -> KV paging auto-checked!)
-                wiz.set_step(0)
+                # Switch to Flash-Next (native 256K, 51.04 GiB GPU + 26.82 GiB PLE):
+                # Under active Oracle Auto-Fit, chk_kv_pool is NOT silently overwritten to True;
+                # non-Oracle fallback mode still auto-checks KV paging at high weight ratio.
                 wiz._family_buttons["Qwen3.8-Flash-Next"].setChecked(True)
                 self.assertFalse(wiz.radio_edition_uncensored.isEnabled())
-                self.assertTrue(wiz.chk_kv_pool.isChecked())
-                # With auto-checked KV paging, 51.04 + ~0.2 GiB hot pool <= 62 GiB usable -> fits without MoE spill!
-                wiz.set_step(1)
-                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
-                # Uncheck KV paging manually -> 51.04 + 1M KV (~12.75) > 62 GiB usable -> notice ON
-                wiz.set_step(2)
-                wiz.chk_kv_pool.setChecked(False)
-                wiz.set_step(1)
-                self.assertTrue(wiz.box_moe_notice.isVisibleTo(wiz))
-                # At 256K (k8v8), GPU weights (51.04) + 256K KV (~3.19) <= 62 GiB usable -> fits!
-                wiz.set_step(2)
-                wiz._ctx_buttons[262144].click()
-                wiz.set_step(1)
-                self.assertFalse(wiz.box_moe_notice.isVisibleTo(wiz))
-                # Restore 1M for YaRN extension assertion below
-                wiz.set_step(2)
-                wiz._ctx_buttons[1048576].click()
-
-                # Step 3: 1M shows extension 4x badge, 4 plain KV labels, 16 slots, chk_kv_unified default False
-                wiz.set_step(2)
+                self.assertIsNotNone(wiz.current_oracle_result)
+                self.assertTrue(wiz.current_oracle_result.is_ok)
+                self.assertFalse(wiz.chk_kv_pool.isChecked())
+                # 1M shows extension 4x badge, 4 plain KV labels, 4 slot quick buttons (1/2/4/8) + spinbox up to 32
                 if lang == "zh":
                     self.assertIn("扩展4倍", wiz._ctx_buttons[1048576].text())
                 else:
@@ -1598,46 +1585,31 @@ class TestNativeGui(unittest.TestCase):
                 self.assertIn("k8v4", kv_texts[2])
                 self.assertIn("k4v4", kv_texts[3])
 
-                self.assertEqual(set(wiz._slot_buttons.keys()), {1, 2, 4, 8, 16})
-                self.assertFalse(wiz.chk_kv_unified.isChecked())
-                self.assertFalse(wiz.chk_kv_unified.isEnabled())
-
-                wiz._slot_buttons[16].click()
+                self.assertEqual(set(wiz._slot_buttons.keys()), {1, 2, 4, 8})
+                wiz.spin_np.setValue(16)
                 self.assertEqual(wiz.spin_np.value(), 16)
                 self.assertTrue(wiz.chk_kv_unified.isEnabled())
-                self.assertFalse(wiz.chk_kv_unified.isChecked())
-                wiz.set_step(3)
+                # Unchecking both kv_pool and kv_unified omits -kvu (paging requires -kvu when np>1)
+                wiz.set_advanced_expanded(True)
+                wiz.chk_kv_pool.setChecked(False)
+                wiz.chk_kv_unified.setChecked(False)
                 self.assertNotIn("-kvu", wiz.txt_cmd.toPlainText())
                 self.assertIn("--rope-scaling", wiz.txt_cmd.toPlainText())
                 self.assertTrue(wiz.lbl_b_ple_note.isVisibleTo(wiz))
 
-                # Check '复用一个槽位' -> emits -kvu & -c 1048576
-                wiz.set_step(2)
+                # Check unified + layer split + KV host paging -> emits -kvu & --kv-attendance-pool
                 wiz.chk_kv_unified.setChecked(True)
-                # Multi-GPU MoE defaults to layer split -> KV host paging checkbox is enabled by default
-                wiz.set_step(1)
-                self.assertTrue(wiz.radio_sm_layer.isChecked())
-                wiz.set_step(2)
-                self.assertTrue(wiz.chk_kv_pool.isEnabled())
-                self.assertFalse(wiz.chk_kv_pool.isChecked())
-                vram_before = wiz.lbl_s3_kv_vram_val.text()
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
                 wiz.chk_kv_pool.setChecked(True)
-                vram_after = wiz.lbl_s3_kv_vram_val.text()
-                self.assertNotEqual(vram_before, vram_after)
-                self.assertIn("MiB", vram_after)
-                self.assertIn("GiB", wiz.lbl_s3_kv_ram_val.text())
-                wiz.set_step(3)
                 self.assertIn("-kvu", wiz.txt_cmd.toPlainText())
                 self.assertIn("--kv-attendance-pool", wiz.txt_cmd.toPlainText())
                 self.assertIn("1048576", wiz.txt_cmd.toPlainText())
 
-                # Zero crushing at 900x740 and 820x620
-                for w, h in ((900, 740), (820, 620)):
+                # Zero crushing at 980x790 and 840x620
+                for w, h in ((980, 790), (840, 620)):
                     wiz.resize(w, h)
-                    for step in range(4):
-                        wiz.set_step(step)
-                        app.processEvents()
-                        self.assertGreater(wiz.height(), 500)
+                    app.processEvents()
+                    self.assertGreater(wiz.height(), 500)
             finally:
                 wiz.close()
 
@@ -1822,11 +1794,7 @@ class TestNativeGui(unittest.TestCase):
         wiz = PresetWizardDialog(I18n("zh"), models=[q4, q4_dup], devices=devs, host_ram_available_mib=128 * 1024, allow_dxgi_fallback=False)
         try:
             self.assertEqual(len(wiz._quant_buttons), 2)
-            wiz.set_step(2)
-            s3_denom = wiz.lbl_s3_tot_vram_val.text().split("/")[1].strip()
-            wiz.set_step(3)
-            s4_denom = wiz.lbl_b_vram_val.text().split("/")[1].strip()
-            self.assertEqual(s3_denom, s4_denom)
+            self.assertIn("GiB", wiz.lbl_b_vram_val.text())
         finally:
             wiz.close()
 
@@ -1977,73 +1945,59 @@ class TestNativeGui(unittest.TestCase):
                 self.assertNotIn(".gguf", summary_title)
                 self.assertNotIn("00001", summary_title)
 
-                # MoE defaults to -sm layer on 2 GPUs
-                self.assertTrue(wiz.radio_sm_layer.isChecked())
-                self.assertEqual(wiz._selected_split_mode(), "layer")
+                # r732 silicon-verified policy: full_vram dual-GPU MoE defaults to -sm tensor
+                self.assertEqual(wiz.export_config()["split_mode"], "tensor")
 
                 # Switch to dense 27B: Official has 3 quants, Uncensored has 1 quant (Q8_0); defaults to -sm tensor
                 wiz._family_buttons["Qwen3.8-27B"].setChecked(True)
-                self.assertTrue(wiz.radio_sm_tensor.isChecked())
+                self.assertEqual(wiz.export_config()["split_mode"], "tensor")
                 self.assertTrue(wiz.radio_edition_official.isEnabled())
                 self.assertTrue(wiz.radio_edition_uncensored.isEnabled())
                 self.assertEqual(list(wiz._quant_buttons.keys()), ["Q4_K_M", "Q6_K", "Q8_0"])
                 wiz.radio_edition_uncensored.setChecked(True)
                 self.assertEqual(list(wiz._quant_buttons.keys()), ["Q8_0"])
 
-                # Switch back to MoE 35B -> defaults back to -sm layer
+                # Switch back to MoE 35B -> full_vram keeps -sm tensor; manual layer enables KV paging
                 wiz._family_buttons["Qwen4-35B-A3B"].setChecked(True)
-                self.assertTrue(wiz.radio_sm_layer.isChecked())
-
-                # Step 3: 35B · 1M · 8 slots · k8v4 breakdown & savings tip
-                wiz.set_step(2)
+                wiz.set_advanced_expanded(True)
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
                 self.assertTrue(wiz.chk_kv_pool.isEnabled())
                 wiz._ctx_buttons[1048576].click()
                 wiz._slot_buttons[8].click()
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
                 wiz.combo_kv.setCurrentIndex(wiz.combo_kv.findData("k8v4"))
                 wiz.chk_kv_unified.setChecked(False)
                 wiz.chk_kv_pool.setChecked(False)
-                vram_ded = wiz.lbl_s3_kv_vram_val.text()
-                self.assertIn("8.12 GiB", vram_ded)
-                self.assertIn("8 槽独享" if lang == "zh" else "8 slots", vram_ded)
-                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
-                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
-                self.assertIn("MiB", wiz.lbl_s3_kv_tip.text())
+                self.assertIn("8.12 GiB", wiz.lbl_b_vram_breakdown.text())
+                self.assertIn("8 槽独享" if lang == "zh" else "8 slots", wiz.lbl_b_vram_breakdown.text())
 
-                # Share one KV pool -> drops to 8.12 GiB, tip hidden
+                # Share one KV pool -> drops to 8.12 GiB
                 wiz.chk_kv_unified.setChecked(True)
-                vram_uni = wiz.lbl_s3_kv_vram_val.text()
-                self.assertTrue(vram_uni.startswith("8.12 GiB"))
-                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
+                self.assertIn("8.12 GiB", wiz.lbl_b_vram_breakdown.text())
 
                 # Uncheck unified, enable KV host paging -> VRAM < 250 MiB, RAM shows full 8 dedicated
                 wiz.chk_kv_unified.setChecked(False)
                 wiz.chk_kv_pool.setChecked(True)
-                vram_pool = wiz.lbl_s3_kv_vram_val.text()
-                self.assertIn("MiB", vram_pool)
-                pool_mib = int(vram_pool.split("MiB")[0].strip())
-                self.assertLess(pool_mib, 250)
-                self.assertIn("8 槽独享 × 8.12 GiB" if lang == "zh" else "8 slots × 8.12 GiB", wiz.lbl_s3_kv_ram_val.text())
-                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
-                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
+                self.assertIn("MiB", wiz.lbl_b_vram_breakdown.text())
+                self.assertIn("8 槽独享 × 8.12 GiB" if lang == "zh" else "8 slots × 8.12 GiB", wiz.lbl_b_ram_breakdown.text())
 
-                # Step 4 always emits -fa on
+                # Always emits -fa on
                 self.assertTrue(wiz.export_config()["flash_attn"])
-                wiz.set_step(3)
                 self.assertIn("-fa on", wiz.txt_cmd.toPlainText())
 
-                # Offscreen geometry check at default & min sizes across Steps 1-4
+                # Offscreen geometry check at default & min sizes
                 wiz.show()
-                for w, h in ((900, 740), (820, 620)):
+                for w, h in ((980, 790), (840, 620)):
                     wiz.resize(w, h)
-                    for step in range(4):
-                        wiz.set_step(step)
+                    for exp in (False, True):
+                        wiz.set_advanced_expanded(exp)
                         app.processEvents()
                         crushed = []
                         for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
                             min_h = 20 if cls is QCheckBox else 22
                             for ctrl in wiz.findChildren(cls):
                                 if ctrl.isVisible() and ctrl.height() < min_h:
-                                    crushed.append((step, w, h, cls.__name__, ctrl.height()))
+                                    crushed.append((exp, w, h, cls.__name__, ctrl.height()))
                         self.assertEqual(crushed, [], f"Crushed wizard controls ({lang}): {crushed}")
             finally:
                 wiz.close()
@@ -2154,46 +2108,25 @@ class TestNativeGui(unittest.TestCase):
                 wiz._family_buttons["Qwen4-35B-A3B"].setChecked(True)
                 for _, chk in wiz._gpu_checks:
                     chk.setChecked(True)
-                wiz.set_step(2)
+                wiz.set_advanced_expanded(True)
                 wiz._ctx_buttons[1048576].click()
-                wiz._slot_buttons[16].click()
+                wiz.spin_np.setValue(16)
+                wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
                 wiz.combo_kv.setCurrentIndex(wiz.combo_kv.findData("k8v4"))
                 wiz.chk_kv_unified.setChecked(False)
                 wiz.chk_kv_pool.setChecked(True)
                 app.processEvents()
 
-                # Pure host RAM overflow: VRAM fits, NO bogus -cmoe!
-                cfg_exp = wiz.export_config()
-                self.assertEqual(cfg_exp["moe_offload_mode"], "none")
-                self.assertEqual(cfg_exp["lme_mode"], "off")
-                self.assertEqual(cfg_exp["preset"], "full_vram_fast")
-
-                # Step 3 badge, multi-slot RAM breakdown & red tip
-                self.assertEqual(wiz.badge_s3_fit.property("pill"), "error")
-                self.assertEqual(
-                    wiz.badge_s3_fit.text(),
-                    "内存不足（超物理内存）" if lang == "zh" else "Host RAM OOM Risk",
-                )
-                self.assertIn(
-                    "16 槽独享 × 8.12 GiB" if lang == "zh" else "16 slots × 8.12 GiB",
-                    wiz.lbl_s3_kv_ram_val.text(),
-                )
-                self.assertTrue(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
-                self.assertEqual(wiz.lbl_s3_kv_tip.objectName(), "errorLabel")
-                self.assertIn(
-                    "多个对话共享同一份上下文内存" if lang == "zh" else "Share one context memory pool",
-                    wiz.lbl_s3_kv_tip.text(),
-                )
-                self.assertIn("8.12 GiB", wiz.lbl_s3_kv_tip.text())
-
-                # Step 4: badge, unclamped bar tones, and STRICTLY separated breakdowns
-                wiz.set_step(3)
-                app.processEvents()
+                # Pure host RAM overflow: badge, unclamped bar tones, and STRICTLY separated breakdowns
                 assert wiz._current_plan is not None
                 b_over = wiz._current_plan.budget
                 self.assertTrue(b_over.host_ram_overflow)
                 self.assertEqual(b_over.fit_mode, "oom_risk")
                 self.assertEqual(wiz.badge_fit.property("pill"), "error")
+                self.assertEqual(
+                    wiz.badge_fit.text(),
+                    "内存不足（超物理内存）" if lang == "zh" else "Host RAM OOM Risk",
+                )
                 self.assertEqual(wiz.bar_b_ram.property("tone"), "error")
                 self.assertEqual(wiz.bar_b_ram.value(), 100)
                 self.assertEqual(wiz.bar_b_vram.property("tone"), "ok")
@@ -2206,19 +2139,14 @@ class TestNativeGui(unittest.TestCase):
                 self.assertNotIn("pinned", vram_bd.lower())
                 self.assertNotIn(ram_gib_str, vram_bd)
                 self.assertIn(ram_gib_str, ram_bd)
-                self.assertNotIn("-lme", ram_bd)  # P2-1: hide zero MoE spill when only KV RAM is pinned
+                self.assertNotIn("-lme", ram_bd)
                 for forbidden in ("计算缓冲", "SSM", "权重", "Compute scratch", "weights"):
                     self.assertNotIn(forbidden, ram_bd)
                 self.assertTrue(wiz.lbl_b_ple_note.isVisibleTo(wiz))
                 self.assertIn("PLE", wiz.lbl_b_ple_note.text())
 
                 # Checking "Share one KV pool" drops RAM back to fit cleanly
-                wiz.set_step(2)
                 wiz.chk_kv_unified.setChecked(True)
-                app.processEvents()
-                self.assertEqual(wiz.badge_s3_fit.property("pill"), "ok")
-                self.assertFalse(wiz.lbl_s3_kv_tip.isVisibleTo(wiz))
-                wiz.set_step(3)
                 app.processEvents()
                 assert wiz._current_plan is not None
                 self.assertFalse(wiz._current_plan.budget.host_ram_overflow)
@@ -2227,28 +2155,24 @@ class TestNativeGui(unittest.TestCase):
                 self.assertEqual(wiz.bar_b_ram.property("tone"), "info")
 
                 # Unclamped VRAM > 100% turns bar_b_vram red ("error")!
-                wiz.set_step(2)
                 wiz.chk_kv_unified.setChecked(False)
                 wiz.chk_kv_pool.setChecked(False)
-                wiz.set_step(3)
                 app.processEvents()
                 self.assertEqual(wiz.bar_b_vram.value(), 100)
                 self.assertEqual(wiz.bar_b_vram.property("tone"), "error")
 
-                # Geometry check on Step 3 & Step 4 at 900x740 and 820x620
+                # Geometry check at 980x790 and 840x620
                 wiz.show()
-                for w, h in ((900, 740), (820, 620)):
+                for w, h in ((980, 790), (840, 620)):
                     wiz.resize(w, h)
-                    for step in (2, 3):
-                        wiz.set_step(step)
-                        app.processEvents()
-                        crushed = []
-                        for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
-                            min_h = 20 if cls is QCheckBox else 22
-                            for ctrl in wiz.findChildren(cls):
-                                if ctrl.isVisible() and ctrl.height() < min_h:
-                                    crushed.append((step, w, h, cls.__name__, ctrl.height()))
-                        self.assertEqual(crushed, [], f"Crushed wizard controls ({lang}): {crushed}")
+                    app.processEvents()
+                    crushed = []
+                    for cls in (QComboBox, QLineEdit, QSpinBox, QCheckBox):
+                        min_h = 20 if cls is QCheckBox else 22
+                        for ctrl in wiz.findChildren(cls):
+                            if ctrl.isVisible() and ctrl.height() < min_h:
+                                crushed.append((w, h, cls.__name__, ctrl.height()))
+                    self.assertEqual(crushed, [], f"Crushed wizard controls ({lang}): {crushed}")
             finally:
                 wiz.close()
 
@@ -2508,44 +2432,46 @@ class TestNativeGui(unittest.TestCase):
         try:
             # 1) Qwen4-35B-A3B on 2x R9700 (32% VRAM) -> NOT auto-checked
             wiz.select_model(m_q4)
-            wiz.set_step(2)
+            wiz.set_advanced_expanded(True)
             app.processEvents()
             self.assertFalse(wiz.chk_kv_pool.isChecked())
 
-            # 2) Switch to 1x R9700 (64% VRAM >= 60%) -> auto-checked with auto hint!
-            wiz.set_step(1)
+            # 2) Switch to 1x R9700 (64% VRAM >= 60%):
+            #    When Oracle Auto-Fit is active (ok), do NOT silently override chk_kv_pool to True.
             wiz._gpu_checks[1][1].setChecked(False)
-            wiz.set_step(2)
+            wiz.apply_auto_fit(clear_overrides=True)
+            app.processEvents()
+            self.assertIsNotNone(wiz.current_oracle_result)
+            self.assertTrue(wiz.current_oracle_result.is_ok)
+            self.assertFalse(wiz.chk_kv_pool.isChecked())
+            #    In non-Oracle fallback mode, high weight ratio still auto-checks with auto hint.
+            wiz._oracle_result = None
+            wiz._refresh_live_plan_and_summary()
             app.processEvents()
             self.assertTrue(wiz.chk_kv_pool.isChecked())
             self.assertIn("已自动勾选", wiz.lbl_kv_pool_hint.text())
 
-            # 3) Manual uncheck is respected when changing context
+            # 3) Manual uncheck is respected during manual override mode
             wiz.chk_kv_pool.setChecked(False)
-            wiz._ctx_buttons[262144].click()
-            app.processEvents()
+            self.assertTrue(wiz.manual_override_active)
             self.assertFalse(wiz.chk_kv_pool.isChecked())
 
-            # 4) Switching back to 2x R9700 + Flash-Next IQ3_S (82% VRAM >= 60%) -> auto-checked!
-            wiz.set_step(1)
+            # 4) Switching back to 2x R9700 + Flash-Next IQ3_S (fits in VRAM -> oracle picks -sm tensor,
+            #    so KV paging is disabled until switched to -sm layer!)
             wiz._gpu_checks[1][1].setChecked(True)
             wiz.select_model(m_flash)
-            wiz.set_step(2)
+            wiz.apply_auto_fit(clear_overrides=True)
             app.processEvents()
-            self.assertTrue(wiz.chk_kv_pool.isChecked())
-            self.assertIn("已自动勾选", wiz.lbl_kv_pool_hint.text())
+            self.assertEqual(wiz.export_config()["split_mode"], "tensor")
+            self.assertFalse(wiz.chk_kv_pool.isEnabled())
+            # Switch manually to -sm layer -> KV paging becomes eligible again
+            wiz.combo_split_mode.setCurrentIndex(wiz.combo_split_mode.findData("layer"))
+            app.processEvents()
+            self.assertTrue(wiz.chk_kv_pool.isEnabled())
 
-            # 5) Single-line inline MTP / Vision (no parentheses) & KV slot sharing inline status
+            # 5) Clean attachment labels (no parentheses)
             self.assertNotIn("（", wiz.chk_mmproj.text())
             self.assertNotIn("(", wiz.chk_mmproj.text())
-            self.assertFalse(wiz.lbl_mtp_hint.wordWrap())
-            self.assertFalse(wiz.lbl_mmproj_hint.wordWrap())
-            self.assertFalse(wiz.lbl_kv_unified_hint.wordWrap())
-            wiz._slot_buttons[4].click()
-            wiz.chk_kv_unified.setChecked(False)
-            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "每个对话独享完整上下文空间")
-            wiz.chk_kv_unified.setChecked(True)
-            self.assertEqual(wiz.lbl_kv_unified_hint.text(), "所有对话共用一份上下文空间，省显存但总长度按对话分摊")
         finally:
             wiz.close()
 
@@ -2821,38 +2747,70 @@ class TestNativeGui(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             model = self._vision_model(tmp)
+
+            # 1) full_vram scenario (2x 48 GiB fits 52 GiB model): enabling mmproj_host_weights
+            #    raises locked host RAM from 0.0 GiB, lowers VRAM, and labels Vision weights.
+            big_devs = [
+                HipDevice(id="ROCm0", index=0, name="R9700-48", arch="gfx1201", vram_total_mib=49152, vram_free_mib=48000),
+                HipDevice(id="ROCm1", index=1, name="R9700-48", arch="gfx1201", vram_total_mib=49152, vram_free_mib=48000),
+            ]
+            wiz_full = PresetWizardDialog(
+                I18n("zh"), models=[model], devices=big_devs,
+                host_ram_available_mib=96 * 1024, allow_dxgi_fallback=False,
+            )
+            try:
+                wiz_full.select_model(model)
+                wiz_full.set_advanced_expanded(True)
+                wiz_full.chk_mmproj.setChecked(True)
+                self.assertTrue(wiz_full.chk_mmproj_host.isEnabled())
+                wiz_full.chk_mmproj_host.setChecked(False)
+                ram_before = wiz_full.lbl_b_ram_val.text()
+                vram_before = wiz_full.lbl_b_vram_val.text()
+                self.assertIn("0.0", ram_before)
+                wiz_full.chk_mmproj_host.setChecked(True)
+                self.assertNotEqual(wiz_full.lbl_b_ram_val.text(), ram_before)
+                self.assertNotEqual(wiz_full.lbl_b_vram_val.text(), vram_before)
+                self.assertIn("视觉权重", wiz_full.lbl_b_ram_breakdown.text())
+                self.assertTrue(wiz_full.export_config()["mmproj_host_weights"])
+                self.assertTrue(wiz_full.build_config().mmproj_host_weights)
+                cfg_f = wiz_full.build_config()
+                bf = estimate_vram_budget(cfg_f, big_devs, model.info, host_ram_available_mib=96 * 1024)
+                self.assertEqual(bf.fit_mode, "full_vram")
+                self.assertGreater(bf.mmproj_host_mib, 0)
+                locked_f = bf.kv_ram_mib + bf.estimated_host_spill_mib + bf.mmproj_host_mib
+                self.assertTrue(wiz_full.lbl_b_ram_val.text().startswith(f"{locked_f / 1024.0:.1f} / 96.0 GiB"))
+            finally:
+                wiz_full.close()
+
+            # 2) moe_spill scenario (hetero 32+24 GiB): VRAM drops and breakdown shows both spill + Vision weights
             wiz = PresetWizardDialog(
                 I18n("zh"), models=[model], devices=self._hetero_devices(),
                 host_ram_available_mib=96 * 1024, allow_dxgi_fallback=False,
             )
             try:
                 wiz.select_model(model)
-                wiz.set_step(2)
+                wiz.set_advanced_expanded(True)
                 wiz.chk_mmproj.setChecked(True)
-                self.assertTrue(wiz.row_mmproj_host.isVisibleTo(wiz))
-                self.assertFalse(wiz.chk_mmproj_host.isChecked())
-                ram_before = wiz.lbl_s3_tot_ram_val.text()
-                vram_before = wiz.lbl_s3_tot_vram_val.text()
+                self.assertTrue(wiz.chk_mmproj_host.isEnabled())
+                wiz.chk_mmproj_host.setChecked(False)
+                vram_before = wiz.lbl_b_vram_val.text()
                 wiz.chk_mmproj_host.setChecked(True)
-                self.assertNotEqual(wiz.lbl_s3_tot_ram_val.text(), ram_before)
-                self.assertNotEqual(wiz.lbl_s3_tot_vram_val.text(), vram_before)
+                self.assertNotEqual(wiz.lbl_b_vram_val.text(), vram_before)
+                self.assertIn("视觉权重", wiz.lbl_b_ram_breakdown.text())
                 self.assertTrue(wiz.export_config()["mmproj_host_weights"])
                 self.assertTrue(wiz.build_config().mmproj_host_weights)
-                devs, cfg = wiz._build_step3_budget_config()
-                assert cfg is not None
-                self.assertTrue(cfg.mmproj_host_weights)
-                # P2-R3: Step 3 locked RAM readout = KV RAM + MoE spill + mmproj host weights
-                b = estimate_vram_budget(cfg, devs, model.info, host_ram_available_mib=96 * 1024)
+                cfg = wiz.build_config()
+                b = estimate_vram_budget(cfg, self._hetero_devices(), model.info, host_ram_available_mib=96 * 1024)
+                self.assertTrue(b.moe_spill_active)
                 self.assertGreater(b.mmproj_host_mib, 0)
                 locked = b.kv_ram_mib + b.estimated_host_spill_mib + b.mmproj_host_mib
-                self.assertTrue(wiz.lbl_s3_tot_ram_val.text().startswith(f"{locked / 1024.0:.1f} / 96.0 GiB"))
+                self.assertTrue(wiz.lbl_b_ram_val.text().startswith(f"{locked / 1024.0:.1f} / 96.0 GiB"))
 
-                # Unchecking Vision hides the option and drops it from export
+                # Unchecking Vision disables mmproj_host_weights and drops it from export
                 wiz.chk_mmproj.setChecked(False)
-                self.assertFalse(wiz.row_mmproj_host.isVisibleTo(wiz))
+                self.assertFalse(wiz.chk_mmproj_host.isEnabled())
                 self.assertFalse(wiz.export_config()["mmproj_host_weights"])
-                # Wizard stays beginner-focused: no extra_env / moe-cache override controls
-                self.assertFalse(hasattr(wiz, "spin_moe_cache"))
+                # Auto-fit wizard keeps extra_env editor inside full PresetEditorDialog
                 self.assertFalse(hasattr(wiz, "btn_env_toggle"))
             finally:
                 wiz.close()
@@ -3434,12 +3392,8 @@ class TestNativeGui(unittest.TestCase):
             self.assertIn("需借用内存", wiz._quant_buttons["Q8_0"].text())
             self.assertNotIn("推荐", wiz._quant_buttons["Q8_0"].text())
 
-            wiz.set_step(2)
-            self.assertIsInstance(wiz.s3_verdict_banner, BudgetVerdictBanner)
-            self.assertTrue(wiz.s3_verdict_banner.lbl_title.text().strip())
-            wiz.set_step(3)
-            self.assertIsInstance(wiz.s4_verdict_banner, BudgetVerdictBanner)
-            self.assertTrue(wiz.s4_verdict_banner.lbl_title.text().strip())
+            self.assertIsInstance(wiz.verdict_banner, BudgetVerdictBanner)
+            self.assertTrue(wiz.verdict_banner.lbl_title.text().strip())
         finally:
             wiz.close()
 

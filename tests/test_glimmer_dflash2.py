@@ -535,7 +535,7 @@ class TestGlimmerGui(unittest.TestCase):
             self.assertEqual(pw._family_order, ["Muse-Glimmer-1.5-30B"])
             self.assertTrue(pw.chk_dflash2.isChecked())
             self.assertFalse(pw.chk_mtp.isChecked())
-            self.assertFalse(pw.row_mtp.isVisibleTo(pw))
+            self.assertFalse(pw.chk_mtp.isVisibleTo(pw))
             cfg = pw.export_config()
             self.assertTrue(cfg["use_dflash2"])
             self.assertFalse(cfg["use_mtp"])

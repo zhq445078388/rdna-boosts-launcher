@@ -14,7 +14,13 @@ from .budget import (
     validate_mtp_draft_path,
 )
 from .calibration import CalibrationConstants, resolve_kv_pair
-from .resolve import apply_preset, compute_tensor_split_weights, normalize_devices, recommended_split_mode
+from .resolve import (
+    apply_preset,
+    compute_tensor_split_weights,
+    is_heterogeneous_vram,
+    normalize_devices,
+    recommended_split_mode,
+)
 from .types import DerivedPlan, FlagExplanation, LaunchConfig
 
 _MAX_KV_WINDOW = 2147483647
@@ -141,6 +147,34 @@ def derive_launch_plan(
         "Logical batch size, physical ubatch size, and parallel slots.",
     )
 
+    n_threads = int(getattr(resolved, "threads", 0) or 0)
+    if n_threads > 0:
+        argv += ["-t", str(n_threads)]
+        _note(
+            "-t",
+            str(n_threads),
+            f"限制 CPU 推理线程数为 {n_threads}（为 GPU 中断预留物理核心）。",
+            f"Set CPU inference thread count to {n_threads} (reserves cores for GPU IRQs).",
+        )
+
+    lazy_mode_val = str(getattr(resolved, "lazy_mode", "") or "").strip().lower()
+    if lazy_mode_val in ("on", "off"):
+        argv += ["--lazy-mode", lazy_mode_val]
+        _note(
+            "--lazy-mode",
+            lazy_mode_val,
+            (
+                "关闭 mmap 懒加载以避免 PLE/专家冷缺页抖动。"
+                if lazy_mode_val == "off"
+                else "启用 mmap 懒加载以降低初始内存提交压力。"
+            ),
+            (
+                "Disable mmap lazy loading to avoid cold page faults on PLE/experts."
+                if lazy_mode_val == "off"
+                else "Enable mmap lazy loading to reduce initial memory commit."
+            ),
+        )
+
     if use_kvu or (n_slots > 1 and budget.kv_pool_active):
         argv.append("-kvu")
         if budget.kv_pool_active and not use_kvu:
@@ -241,8 +275,12 @@ def derive_launch_plan(
                 f"active GPU count ({len(active_devices)}); falling back to proportional weights."
             )
             ts = compute_tensor_split_weights(active_devices)
+        elif resolved.tensor_split is not None:
+            ts = resolved.tensor_split
         else:
-            ts = resolved.tensor_split or compute_tensor_split_weights(active_devices)
+            # Equal-VRAM homogeneous multi-GPU: omit -ts (avoid r732 common_fit_params abort
+            # "tensor_split already set by user"), matching config-oracle policy.
+            ts = compute_tensor_split_weights(active_devices) if is_heterogeneous_vram(active_devices) else None
         if ts and len(ts) == len(active_devices):
             ts_str = ",".join(f"{w:g}" for w in ts)
             argv += ["-ts", ts_str]
@@ -610,9 +648,49 @@ def derive_launch_plan(
                         "Keep vision projector weights in host RAM to reduce VRAM usage (PR #647 / upstream r641+).",
                     )
 
-    # Extra raw arguments
+    # Extra raw arguments (filter invalid items & conflicting flags already set structurally)
     if resolved.extra_args:
-        argv.extend(str(a) for a in resolved.extra_args if str(a).strip())
+        has_threads = n_threads > 0
+        has_lazy = lazy_mode_val in ("on", "off")
+        raw_list = list(resolved.extra_args)
+        i = 0
+        while i < len(raw_list):
+            raw_arg = raw_list[i]
+            i += 1
+            if not isinstance(raw_arg, str):
+                continue
+            tok = raw_arg.strip()
+            if not tok or "\x00" in tok:
+                continue
+            if has_threads and tok in ("-t", "--threads"):
+                warnings.append(
+                    f"Skipped conflicting extra_args flag {tok!r} because structured threads={n_threads} is set."
+                )
+                if i < len(raw_list) and isinstance(raw_list[i], str):
+                    nxt = raw_list[i].strip()
+                    if nxt and not nxt.startswith("-"):
+                        i += 1
+                continue
+            if has_threads and (tok.startswith("--threads=") or (tok.startswith("-t=") and len(tok) > 3)):
+                warnings.append(
+                    f"Skipped conflicting extra_args flag {tok!r} because structured threads={n_threads} is set."
+                )
+                continue
+            if has_lazy and tok == "--lazy-mode":
+                warnings.append(
+                    f"Skipped conflicting extra_args flag {tok!r} because structured lazy_mode={lazy_mode_val!r} is set."
+                )
+                if i < len(raw_list) and isinstance(raw_list[i], str):
+                    nxt = raw_list[i].strip()
+                    if nxt and not nxt.startswith("-"):
+                        i += 1
+                continue
+            if has_lazy and tok.startswith("--lazy-mode="):
+                warnings.append(
+                    f"Skipped conflicting extra_args flag {tok!r} because structured lazy_mode={lazy_mode_val!r} is set."
+                )
+                continue
+            argv.append(tok)
 
     # Generic extra environment variable passthrough (applied after derived env vars so user overrides win)
     if resolved.extra_env:

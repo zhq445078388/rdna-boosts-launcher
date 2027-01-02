@@ -40,6 +40,16 @@ def normalize_devices(
     return chosen, ",".join(str(i) for i in chosen_order)
 
 
+def is_heterogeneous_vram(active_devices: list[HipDevice]) -> bool:
+    """Return True when multi-GPU VRAM capacities differ meaningfully (> max(256 MiB, 2%))."""
+    if len(active_devices) < 2:
+        return False
+    vrams = [max(0, int(d.vram_total_mib or 0)) for d in active_devices]
+    max_v = max(vrams)
+    min_v = min(vrams)
+    return max_v > 0 and (max_v - min_v) > max(256, 0.02 * max_v)
+
+
 def compute_tensor_split_weights(active_devices: list[HipDevice]) -> list[float] | None:
     """Compute normalized proportional `-ts` weights based on total VRAM."""
     if len(active_devices) < 2:
@@ -101,7 +111,12 @@ def apply_preset(
     elif cfg.preset == "dual_gpu_moe":
         if num_gpus >= 2 and cfg.split_mode == "none":
             cfg.split_mode = "layer"
-        if cfg.tensor_split is None and num_gpus >= 2 and cfg.split_mode in ("layer", "tensor"):
+        if (
+            cfg.tensor_split is None
+            and num_gpus >= 2
+            and cfg.split_mode in ("layer", "tensor")
+            and is_heterogeneous_vram(active_devices)
+        ):
             cfg.tensor_split = compute_tensor_split_weights(active_devices)
         if cfg.moe_offload_mode == "auto":
             cfg.moe_offload_mode = "cmoe"
@@ -112,7 +127,12 @@ def apply_preset(
             cfg.split_mode = mode
         elif num_gpus <= 1:
             cfg.split_mode = "none"
-        if cfg.tensor_split is None and num_gpus >= 2 and cfg.split_mode in ("layer", "tensor"):
+        if (
+            cfg.tensor_split is None
+            and num_gpus >= 2
+            and cfg.split_mode in ("layer", "tensor")
+            and is_heterogeneous_vram(active_devices)
+        ):
             cfg.tensor_split = compute_tensor_split_weights(active_devices)
         if has_mtp and cfg.mtp_draft_path and not cfg.use_mtp:
             cfg.use_mtp = True
