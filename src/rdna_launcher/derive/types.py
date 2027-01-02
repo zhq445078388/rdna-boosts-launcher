@@ -54,15 +54,21 @@ class LaunchConfig:
     # Explicit TOTAL MoE expert cache budget in MiB across host-expert devices (--moe-cache-mib, min 64 MiB/device on r634+).
     moe_cache_mib: int | None = None
 
-    # MTP / Speculative decoding & multimodal
+    # MTP / DFlash2 Speculative decoding & multimodal
     use_mtp: bool = False
     mtp_adaptive: bool = True
     mtp_draft_path: str = ""
     mtp_vocab_limit: int = 0
     mtp_vocab_balanced: bool = True
     mtp_vocab_fallback: bool = True
+    use_dflash2: bool = False
+    dflash2_draft_path: str = ""
+    # 0 = unset (upstream default); 1..15 emits --spec-draft-n-max N (never --draft-max).
+    dflash2_n_max: int = 0
+    dflash2_size_bytes: int = 0
     use_mmproj: bool = False
     mmproj_path: str = ""
+    mmproj_size_bytes: int = 0
     mmproj_host_weights: bool = False
 
     # KV cache & attention
@@ -113,6 +119,7 @@ class VramBudget:
     host_ram_available_mib: int
     estimated_host_spill_mib: int
     fit_mode: Literal["full_vram", "moe_spill", "oom_risk"]
+    dflash2_overhead_mib: int = 0
     # Recommended integer GiB for `-lme <N>` (non-swappable pinned host RAM).
     recommended_lme_gib: int | None = None
     wddm_shared_risk: bool = False

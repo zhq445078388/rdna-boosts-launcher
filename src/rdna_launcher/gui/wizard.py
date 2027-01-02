@@ -474,7 +474,7 @@ class FirstRunWizard(QDialog):
         r_q.addWidget(self.combo_mirror)
         dpl.addLayout(r_q)
 
-        # Row 4: Mandatory attachments (MTP / mmproj)
+        # Row 4: Mandatory attachments (MTP / DFlash2 / mmproj)
         r_att = QHBoxLayout()
         r_att.setSpacing(10)
         self.lbl_mtp_bundle = QLabel()
@@ -482,6 +482,13 @@ class FirstRunWizard(QDialog):
         self.combo_mtp = QComboBox()
         self.combo_mtp.setMinimumWidth(155)
         self.combo_mtp.currentIndexChanged.connect(self._update_total_size_preview)
+        self.lbl_dflash2_bundle = QLabel()
+        self.lbl_dflash2_bundle.setObjectName("accentLabel")
+        self.lbl_dflash2_bundle.setVisible(False)
+        self.combo_dflash2 = QComboBox()
+        self.combo_dflash2.setVisible(False)
+        self.combo_dflash2.setMinimumWidth(165)
+        self.combo_dflash2.currentIndexChanged.connect(self._update_total_size_preview)
         self.lbl_mmproj_bundle = QLabel()
         self.lbl_mmproj_bundle.setObjectName("accentLabel")
         self.combo_mmproj = QComboBox()
@@ -489,6 +496,8 @@ class FirstRunWizard(QDialog):
         self.combo_mmproj.currentIndexChanged.connect(self._update_total_size_preview)
         r_att.addWidget(self.lbl_mtp_bundle)
         r_att.addWidget(self.combo_mtp)
+        r_att.addWidget(self.lbl_dflash2_bundle)
+        r_att.addWidget(self.combo_dflash2)
         r_att.addWidget(self.lbl_mmproj_bundle)
         r_att.addWidget(self.combo_mmproj)
         r_att.addStretch(1)
@@ -704,6 +713,7 @@ class FirstRunWizard(QDialog):
         self.combo_quant.blockSignals(False)
 
         mtps = ed.mtp_attachments()
+        dfs = ed.dflash2_attachments()
         mms = ed.mmproj_attachments()
 
         self.combo_mtp.blockSignals(True)
@@ -720,6 +730,25 @@ class FirstRunWizard(QDialog):
 
         self.lbl_mtp_bundle.setVisible(bool(mtps))
         self.combo_mtp.setVisible(len(mtps) > 1)
+
+        self.combo_dflash2.blockSignals(True)
+        self.combo_dflash2.clear()
+        default_df = ed.default_dflash2()
+        df_def_idx = 0
+        for idx, a in enumerate(dfs):
+            self.combo_dflash2.addItem(a.label, a)
+            self.combo_dflash2.setItemData(idx, a.file.filename, Qt.ItemDataRole.ToolTipRole)
+            if default_df is not None and a.file.filename == default_df.file.filename:
+                df_def_idx = idx
+        if dfs:
+            self.combo_dflash2.setCurrentIndex(df_def_idx)
+            self.combo_dflash2.setToolTip(dfs[df_def_idx].file.filename)
+        else:
+            self.combo_dflash2.setToolTip("")
+        self.combo_dflash2.blockSignals(False)
+
+        self.lbl_dflash2_bundle.setVisible(bool(dfs))
+        self.combo_dflash2.setVisible(len(dfs) > 1)
 
         self.combo_mmproj.blockSignals(True)
         self.combo_mmproj.clear()
@@ -739,16 +768,23 @@ class FirstRunWizard(QDialog):
         ed = self._current_edition
         if ed is None:
             self.lbl_mtp_bundle.setVisible(False)
+            self.lbl_dflash2_bundle.setVisible(False)
             self.lbl_mmproj_bundle.setVisible(False)
             return
         t = self._local_i18n.tr
         mtps = ed.mtp_attachments()
+        dfs = ed.dflash2_attachments()
         mms = ed.mmproj_attachments()
         self.lbl_mtp_bundle.setVisible(bool(mtps))
         if len(mtps) == 1:
             self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_required", label=mtps[0].label))
         elif len(mtps) > 1:
             self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
+        self.lbl_dflash2_bundle.setVisible(bool(dfs))
+        if len(dfs) == 1:
+            self.lbl_dflash2_bundle.setText(t("models.dl.attach.dflash2_required", label=dfs[0].label))
+        elif len(dfs) > 1:
+            self.lbl_dflash2_bundle.setText(t("models.dl.attach.dflash2_pick"))
         self.lbl_mmproj_bundle.setVisible(bool(mms))
         if len(mms) == 1:
             self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
@@ -760,13 +796,19 @@ class FirstRunWizard(QDialog):
         if ed is None:
             return []
         mtp_data = self.combo_mtp.currentData() if self.combo_mtp.count() > 0 else None
+        df_data = self.combo_dflash2.currentData() if self.combo_dflash2.count() > 0 else None
         mm_data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
         return ed.bundled_attachments(
             mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            dflash2_filename=df_data.file.filename if isinstance(df_data, AttachmentItem) else None,
             mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
         )
 
     def _update_total_size_preview(self) -> None:
+        df_it = self.combo_dflash2.currentData() if self.combo_dflash2.count() > 0 else None
+        self.combo_dflash2.setToolTip(df_it.file.filename if isinstance(df_it, AttachmentItem) else "")
+        mm_it = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
+        self.combo_mmproj.setToolTip(mm_it.file.filename if isinstance(mm_it, AttachmentItem) else "")
         q = self.combo_quant.currentData()
         if not isinstance(q, QuantVariant):
             self._last_total_bytes = 0

@@ -37,8 +37,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.presets import LauncherPreset, default_preset_config, normalize_preset_config
-from ..derive.budget import evaluate_kv_attendance_pool
+from ..core.presets import (
+    LauncherPreset,
+    default_preset_config,
+    normalize_preset_config,
+    resolve_preset_attachments,
+)
+from ..derive.budget import (
+    evaluate_kv_attendance_pool,
+    validate_dflash2_draft_path,
+    validate_mmproj_path_if_present,
+)
 from ..derive.calibration import CalibrationConstants, normalize_kv_tier_code
 from ..derive.rdna_derive import derive_launch_plan, moe_cache_min_total_mib
 from ..derive.resolve import apply_preset, normalize_devices
@@ -68,6 +77,7 @@ _MAX_KV_WINDOW = 2147483647
 _MAX_MTP_VOCAB = 1000000
 _MAX_MOE_CACHE_MIB = 1048576
 _MTP_VOCAB_PRESETS: tuple[int, ...] = (32768, 65536)
+_DFLASH2_N_MAX_PRESETS: tuple[int, ...] = (7, 15)
 _KV_WINDOW_PRESETS: tuple[str, ...] = ("16384", "32768", "65536")
 _CUSTOM = "custom"
 # Merged upstream kill-switches: (key, value)
@@ -183,6 +193,17 @@ def _make_card(title_text: str = "") -> tuple[QFrame, QVBoxLayout, QLabel | None
     return frame, lay, lbl
 
 
+def _is_dflash2_model(model: ModelEntry | None) -> bool:
+    if model is None:
+        return False
+    arch = str(model.info.architecture if model.info else "").strip().lower()
+    if arch.startswith("muse-glimmer"):
+        return True
+    fam = str(getattr(model, "family_name", "") or "").lower()
+    name = str(model.display_name or "").lower()
+    return ("muse-glimmer" in fam) or ("muse_glimmer" in fam) or ("muse-glimmer" in name)
+
+
 def _repolish(widget: QWidget) -> None:
     widget.style().unpolish(widget)
     widget.style().polish(widget)
@@ -222,7 +243,9 @@ class PresetEditorDialog(QDialog):
         self._current_plan: DerivedPlan | None = None
         self._suppress_update = False
         self._pending_model_path = ""
+        self._current_model_path = ""
         self._saved_mmproj_path = ""
+        self._attach_warnings: list[str] = []
         self._pending_selected_devices: list[int] | None = None
         self._env_rows: list[_EnvRow] = []
         self._env_chip_buttons: list[tuple[QPushButton, str, str, str]] = []
@@ -319,8 +342,12 @@ class PresetEditorDialog(QDialog):
         self.chk_mmproj.toggled.connect(self._on_mmproj_toggled)
         self.chk_auto_mtp = QCheckBox()
         self.chk_auto_mtp.toggled.connect(self._on_auto_mtp_toggled)
+        self.chk_auto_dflash2 = QCheckBox()
+        self.chk_auto_dflash2.toggled.connect(self._on_auto_dflash2_toggled)
+        self.chk_auto_dflash2.setVisible(False)
         attach_row.addWidget(self.chk_mmproj)
         attach_row.addWidget(self.chk_auto_mtp)
+        attach_row.addWidget(self.chk_auto_dflash2)
         attach_row.addStretch(1)
         lay_model.addLayout(attach_row)
 
@@ -395,11 +422,12 @@ class PresetEditorDialog(QDialog):
         lay_gpu.addWidget(self.lbl_sm_help)
         left_lay.addWidget(card_gpu)
 
-        # Card 3: MoE Expert Cache
+        # Card 3: MoE Expert Cache (or Batching only for dense models)
         card_moe, lay_moe, self.lbl_card_moe = _make_card("MoE")
         form_moe = QFormLayout()
         form_moe.setHorizontalSpacing(12)
         form_moe.setVerticalSpacing(7)
+        self._form_moe = form_moe
 
         self.lbl_moe_mode = QLabel()
         self.combo_moe_mode = QComboBox()
@@ -409,6 +437,7 @@ class PresetEditorDialog(QDialog):
         self.combo_moe_mode.addItem("Off", "none")
         self.combo_moe_mode.currentIndexChanged.connect(self._on_moe_mode_changed)
         form_moe.addRow(self.lbl_moe_mode, self.combo_moe_mode)
+        self._moe_only_fields: list[QWidget] = [self.combo_moe_mode]
 
         self.lbl_lme_mode = QLabel()
         lme_row = QHBoxLayout()
@@ -479,6 +508,16 @@ class PresetEditorDialog(QDialog):
         self.lbl_moe_cache_hint.setObjectName("mutedLabel")
         self.lbl_moe_cache_hint.setWordWrap(True)
         form_moe.addRow("", self.lbl_moe_cache_hint)
+        self._moe_only_fields.extend([
+            self.lbl_lme_mode,
+            self.lbl_lme_hint,
+            self.combo_heatmap,
+            self.lbl_heatmap_dir,
+            self.combo_seed,
+            self.spin_ncmoe,
+            self.spin_moe_cache,
+            self.lbl_moe_cache_hint,
+        ])
 
         bu_row = QHBoxLayout()
         self.lbl_batch = QLabel()
@@ -502,9 +541,11 @@ class PresetEditorDialog(QDialog):
         lay_moe.addLayout(form_moe)
         left_lay.addWidget(card_moe)
 
-        # Card 4: MTP, KV Cache & Server Endpoint
+        # Card 4: Speculative (MTP / DFlash2), KV Cache & Server Endpoint
         card_mtp, lay_mtp, self.lbl_card_mtp = _make_card("MTP")
-        mtp_top = QHBoxLayout()
+        self.row_mtp_top = QWidget()
+        mtp_top = QHBoxLayout(self.row_mtp_top)
+        mtp_top.setContentsMargins(0, 0, 0, 0)
         self.chk_mtp = QCheckBox()
         self.chk_mtp.toggled.connect(self._on_mtp_toggled)
         self.chk_mtp_adaptive = QCheckBox()
@@ -513,21 +554,68 @@ class PresetEditorDialog(QDialog):
         mtp_top.addWidget(self.chk_mtp)
         mtp_top.addWidget(self.chk_mtp_adaptive)
         mtp_top.addStretch(1)
-        lay_mtp.addLayout(mtp_top)
+        lay_mtp.addWidget(self.row_mtp_top)
+
+        self.row_dflash2_top = QWidget()
+        df_top = QHBoxLayout(self.row_dflash2_top)
+        df_top.setContentsMargins(0, 0, 0, 0)
+        self.chk_dflash2 = QCheckBox()
+        self.chk_dflash2.toggled.connect(self._on_dflash2_toggled)
+        df_top.addWidget(self.chk_dflash2)
+        df_top.addStretch(1)
+        self.row_dflash2_top.setVisible(False)
+        lay_mtp.addWidget(self.row_dflash2_top)
 
         form_mtp = QFormLayout()
         form_mtp.setHorizontalSpacing(12)
         form_mtp.setVerticalSpacing(7)
 
+        self.lbl_dflash2_path = QLabel()
+        df_row = QHBoxLayout()
+        self.edit_dflash2_path = QLineEdit()
+        self.edit_dflash2_path.textChanged.connect(self.recompute_plan)
+        self.btn_browse_dflash2 = QPushButton()
+        self.btn_browse_dflash2.clicked.connect(self._browse_dflash2)
+        df_row.addWidget(self.edit_dflash2_path, 1)
+        df_row.addWidget(self.btn_browse_dflash2)
+        self._row_dflash2_path_w = QWidget()
+        self._row_dflash2_path_w.setLayout(df_row)
+        df_row.setContentsMargins(0, 0, 0, 0)
+        form_mtp.addRow(self.lbl_dflash2_path, self._row_dflash2_path_w)
+
+        self.lbl_dflash2_n_max = QLabel()
+        dfn_row = QHBoxLayout()
+        dfn_row.setContentsMargins(0, 0, 0, 0)
+        dfn_row.setSpacing(8)
+        self.combo_dflash2_n_max = QComboBox()
+        self.combo_dflash2_n_max.addItem("Default", 0)
+        for v in _DFLASH2_N_MAX_PRESETS:
+            self.combo_dflash2_n_max.addItem(str(v), v)
+        self.combo_dflash2_n_max.addItem("Custom", -1)
+        self.combo_dflash2_n_max.currentIndexChanged.connect(self._on_dflash2_n_max_changed)
+        self.spin_dflash2_n_max = QSpinBox()
+        self.spin_dflash2_n_max.setRange(1, 15)
+        self.spin_dflash2_n_max.setValue(15)
+        self.spin_dflash2_n_max.setVisible(False)
+        self.spin_dflash2_n_max.valueChanged.connect(self.recompute_plan)
+        dfn_row.addWidget(self.combo_dflash2_n_max, 1)
+        dfn_row.addWidget(self.spin_dflash2_n_max, 1)
+        self._row_dflash2_n_max_w = QWidget()
+        self._row_dflash2_n_max_w.setLayout(dfn_row)
+        form_mtp.addRow(self.lbl_dflash2_n_max, self._row_dflash2_n_max_w)
+
         self.lbl_mtp_path = QLabel()
         mtp_row = QHBoxLayout()
+        mtp_row.setContentsMargins(0, 0, 0, 0)
         self.edit_mtp_path = QLineEdit()
         self.edit_mtp_path.textChanged.connect(self.recompute_plan)
         self.btn_browse_mtp = QPushButton()
         self.btn_browse_mtp.clicked.connect(self._browse_mtp)
         mtp_row.addWidget(self.edit_mtp_path, 1)
         mtp_row.addWidget(self.btn_browse_mtp)
-        form_mtp.addRow(self.lbl_mtp_path, mtp_row)
+        self._row_mtp_path_w = QWidget()
+        self._row_mtp_path_w.setLayout(mtp_row)
+        form_mtp.addRow(self.lbl_mtp_path, self._row_mtp_path_w)
         self._form_mtp = form_mtp
 
         self.lbl_mtp_vocab = QLabel()
@@ -894,9 +982,12 @@ class PresetEditorDialog(QDialog):
 
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
+        self._sync_dflash2_enabled()
         self._sync_mmproj_host_row()
         self._sync_mtp_vocab_ui()
+        self._sync_dflash2_n_max_ui()
         self._sync_kv_window_ui()
+        self._sync_model_specific_sections()
 
     def set_devices(self, devices: list[HipDevice]) -> None:
         prev_checked: set[int] | None = None
@@ -984,16 +1075,30 @@ class PresetEditorDialog(QDialog):
     def _on_model_changed(self) -> None:
         cur_data = str(self.combo_model.currentData() or "")
         m = self.selected_model()
+        model_switched = (
+            not self._suppress_update
+            and bool(self._current_model_path)
+            and cur_data != self._current_model_path
+        )
+        self._current_model_path = cur_data
+
         if m is None:
             if cur_data:
                 self._pending_model_path = cur_data
             self.model_meta_lbl.setText(cur_data)
+            if model_switched:
+                self._reset_model_attachments(None)
             self.chk_mmproj.setEnabled(bool(self._saved_mmproj_path))
             self.chk_auto_mtp.setEnabled(False)
+            self.chk_auto_dflash2.setEnabled(False)
             self._sync_mmproj_host_row()
+            self._sync_model_specific_sections()
             self.recompute_plan()
             return
+
         self._pending_model_path = ""
+        if model_switched:
+            self._reset_model_attachments(m)
         info = m.info
         parts = [f"{m.total_size_bytes / (1024.0 ** 3):.2f} GiB"]
         if info:
@@ -1010,12 +1115,86 @@ class PresetEditorDialog(QDialog):
         self.chk_mmproj.setEnabled(has_mm)
         if not has_mm:
             self.chk_mmproj.setChecked(False)
+            self.chk_mmproj_host.setChecked(False)
         self._sync_mmproj_host_row()
         self.chk_auto_mtp.setEnabled(bool(m.mtp_draft_path))
         if m.mtp_draft_path and self.chk_auto_mtp.isChecked() and not self._suppress_update:
             self.edit_mtp_path.setText(str(m.mtp_draft_path))
+        has_df = bool(getattr(m, "dflash2_draft_path", None))
+        self.chk_auto_dflash2.setEnabled(has_df)
+        if has_df and self.chk_auto_dflash2.isChecked() and not self._suppress_update:
+            self.edit_dflash2_path.setText(str(m.dflash2_draft_path))
+        self._sync_model_specific_sections()
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
+
+    def _reset_model_attachments(self, new_model: ModelEntry | None) -> None:
+        """Clear previous model's attachments & incompatible MoE settings on real model switch."""
+        prev_sup = self._suppress_update
+        self._suppress_update = True
+        try:
+            self._saved_mmproj_path = ""
+            self._attach_warnings = []
+
+            self.chk_mmproj.setChecked(False)
+            self.chk_mmproj_host.setChecked(False)
+
+            self.chk_dflash2.setChecked(False)
+            self.edit_dflash2_path.setText("")
+            self._set_dflash2_n_max_value(0)
+            self.chk_auto_dflash2.setChecked(False)
+
+            self.chk_mtp.setChecked(False)
+            self.edit_mtp_path.setText("")
+            self._set_mtp_vocab_value(0)
+            self.chk_auto_mtp.setChecked(False)
+
+            if new_model is not None:
+                if new_model.mmproj_path:
+                    mm_ok, _ = validate_mmproj_path_if_present(str(new_model.mmproj_path))
+                    if mm_ok:
+                        self.chk_mmproj.setChecked(True)
+                df_p = getattr(new_model, "dflash2_draft_path", None)
+                if df_p:
+                    df_ok, _ = validate_dflash2_draft_path(str(df_p))
+                    if df_ok:
+                        self.chk_auto_dflash2.setChecked(True)
+                        self.edit_dflash2_path.setText(str(df_p))
+                        self.chk_dflash2.setChecked(True)
+                elif new_model.mtp_draft_path:
+                    self.chk_auto_mtp.setChecked(True)
+                    self.edit_mtp_path.setText(str(new_model.mtp_draft_path))
+                    self.chk_mtp.setChecked(True)
+
+                if new_model.info is not None:
+                    if not new_model.info.is_moe:
+                        idx_none = self.combo_moe_mode.findData("none")
+                        if idx_none >= 0:
+                            self.combo_moe_mode.setCurrentIndex(idx_none)
+                        idx_lme_off = self.combo_lme_mode.findData("off")
+                        if idx_lme_off >= 0:
+                            self.combo_lme_mode.setCurrentIndex(idx_lme_off)
+                        idx_hm_off = self.combo_heatmap.findData("off")
+                        if idx_hm_off >= 0:
+                            self.combo_heatmap.setCurrentIndex(idx_hm_off)
+                        self.edit_heatmap_dir.setText("")
+                        self.spin_moe_cache.setValue(0)
+                    elif str(self.combo_moe_mode.currentData() or "") == "none":
+                        idx_auto = self.combo_moe_mode.findData("auto")
+                        if idx_auto >= 0:
+                            self.combo_moe_mode.setCurrentIndex(idx_auto)
+                        idx_lme_auto = self.combo_lme_mode.findData("auto")
+                        if idx_lme_auto >= 0:
+                            self.combo_lme_mode.setCurrentIndex(idx_lme_auto)
+                        idx_hm_on = self.combo_heatmap.findData("on")
+                        if idx_hm_on >= 0:
+                            self.combo_heatmap.setCurrentIndex(idx_hm_on)
+        finally:
+            self._suppress_update = prev_sup
+        self._sync_moe_enabled()
+        self._sync_mtp_enabled()
+        self._sync_dflash2_enabled()
+        self._sync_mmproj_host_row()
 
     def _on_ctx_or_np_changed(self) -> None:
         self._sync_ctx_and_kvu_hints()
@@ -1049,6 +1228,15 @@ class PresetEditorDialog(QDialog):
             self.chk_mtp.setChecked(True)
         self.recompute_plan()
 
+    def _on_auto_dflash2_toggled(self, checked: bool) -> None:
+        if self._suppress_update:
+            return
+        m = self.selected_model()
+        if checked and m and getattr(m, "dflash2_draft_path", None):
+            self.edit_dflash2_path.setText(str(m.dflash2_draft_path))
+            self.chk_dflash2.setChecked(True)
+        self.recompute_plan()
+
     def _on_moe_mode_changed(self) -> None:
         self._sync_moe_enabled()
         self.recompute_plan()
@@ -1058,7 +1246,22 @@ class PresetEditorDialog(QDialog):
         self.recompute_plan()
 
     def _on_mtp_toggled(self) -> None:
+        if not self._suppress_update and self.chk_mtp.isChecked() and self.chk_dflash2.isChecked():
+            self._suppress_update = True
+            self.chk_dflash2.setChecked(False)
+            self._suppress_update = False
+            self._sync_dflash2_enabled()
         self._sync_mtp_enabled()
+        self.recompute_plan()
+
+    def _on_dflash2_toggled(self) -> None:
+        if not self._suppress_update and self.chk_dflash2.isChecked() and self.chk_mtp.isChecked():
+            self._suppress_update = True
+            self.chk_mtp.setChecked(False)
+            self._suppress_update = False
+            self._sync_mtp_enabled()
+        self._sync_dflash2_enabled()
+        self._sync_model_specific_sections()
         self.recompute_plan()
 
     def _sync_moe_enabled(self) -> None:
@@ -1076,6 +1279,79 @@ class PresetEditorDialog(QDialog):
         self.spin_mtp_vocab.setEnabled(on)
         self.chk_mtp_vocab_balanced.setEnabled(on)
         self.chk_mtp_vocab_fallback.setEnabled(on)
+
+    def _sync_dflash2_enabled(self) -> None:
+        on = self.chk_dflash2.isChecked()
+        self.edit_dflash2_path.setEnabled(on)
+        self.btn_browse_dflash2.setEnabled(on)
+        self.combo_dflash2_n_max.setEnabled(on)
+        self.spin_dflash2_n_max.setEnabled(on)
+
+    def _dflash2_n_max_value(self) -> int:
+        data = self.combo_dflash2_n_max.currentData()
+        if data == -1:
+            return int(self.spin_dflash2_n_max.value())
+        try:
+            return max(0, min(15, int(data or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    def _set_dflash2_n_max_value(self, value: int) -> None:
+        value = max(0, min(15, int(value or 0)))
+        idx = self.combo_dflash2_n_max.findData(value) if (value == 0 or value in _DFLASH2_N_MAX_PRESETS) else -1
+        if idx < 0:
+            idx = self.combo_dflash2_n_max.findData(-1)
+            self.spin_dflash2_n_max.setValue(max(1, value))
+        self.combo_dflash2_n_max.setCurrentIndex(idx)
+        self._sync_dflash2_n_max_ui()
+
+    def _sync_dflash2_n_max_ui(self) -> None:
+        self.spin_dflash2_n_max.setVisible(self.combo_dflash2_n_max.currentData() == -1)
+
+    def _on_dflash2_n_max_changed(self) -> None:
+        self._sync_dflash2_n_max_ui()
+        self.recompute_plan()
+
+    def _sync_model_specific_sections(self) -> None:
+        t = self._i18n.tr
+        m = self.selected_model()
+        is_dense = bool(m is not None and m.info is not None and not m.info.is_moe)
+        show_moe = not is_dense
+        for w in self._moe_only_fields:
+            self._form_moe.setRowVisible(w, show_moe)
+        self.lbl_card_moe.setText(t("run.card.moe" if show_moe else "editor.card.batch"))
+        for pid in ("dual_gpu_moe", "single_gpu_spill"):
+            if pid in self.preset_buttons:
+                self.preset_buttons[pid].setVisible(show_moe)
+
+        is_df_arch = _is_dflash2_model(m)
+        has_df_model = bool(m is not None and getattr(m, "dflash2_draft_path", None))
+        has_mtp_model = bool(
+            m is not None and (m.mtp_draft_path or (m.info is not None and m.info.nextn_predict_layers > 0))
+        )
+        show_df = (
+            is_df_arch
+            or has_df_model
+            or self.chk_dflash2.isChecked()
+            or bool(self.edit_dflash2_path.text().strip())
+        )
+        show_mtp = (not show_df) or has_mtp_model or self.chk_mtp.isChecked()
+
+        self.chk_auto_dflash2.setVisible(has_df_model)
+        self.chk_auto_mtp.setVisible(show_mtp)
+        self.row_dflash2_top.setVisible(show_df)
+        self._form_mtp.setRowVisible(self._row_dflash2_path_w, show_df)
+        self._form_mtp.setRowVisible(self._row_dflash2_n_max_w, show_df)
+        self.row_mtp_top.setVisible(show_mtp)
+        self._form_mtp.setRowVisible(self._row_mtp_path_w, show_mtp)
+        self._form_mtp.setRowVisible(self.lbl_mtp_vocab, show_mtp)
+        self._form_mtp.setRowVisible(self.row_mtp_vocab_opts, show_mtp and self._mtp_vocab_value() > 0)
+        if show_df and not show_mtp:
+            self.lbl_card_mtp.setText(t("run.card.dflash2_kv"))
+        elif show_df and show_mtp:
+            self.lbl_card_mtp.setText(t("run.card.spec_kv"))
+        else:
+            self.lbl_card_mtp.setText(t("run.card.mtp"))
 
     def _on_mmproj_toggled(self) -> None:
         self._sync_mmproj_host_row()
@@ -1109,7 +1385,8 @@ class PresetEditorDialog(QDialog):
     def _sync_mtp_vocab_ui(self) -> None:
         custom = self.combo_mtp_vocab.currentData() == -1
         self.spin_mtp_vocab.setVisible(custom)
-        self._form_mtp.setRowVisible(self.row_mtp_vocab_opts, self._mtp_vocab_value() > 0)
+        show_mtp = not self.row_mtp_top.isHidden()
+        self._form_mtp.setRowVisible(self.row_mtp_vocab_opts, show_mtp and self._mtp_vocab_value() > 0)
 
     def _on_mtp_vocab_changed(self) -> None:
         self._sync_mtp_vocab_ui()
@@ -1334,6 +1611,11 @@ class PresetEditorDialog(QDialog):
         if f:
             self.edit_mtp_path.setText(f)
 
+    def _browse_dflash2(self) -> None:
+        f, _ = QFileDialog.getOpenFileName(self, self._i18n.tr("run.dflash2.path"), "", "GGUF (*.gguf);;All (*.*)")
+        if f:
+            self.edit_dflash2_path.setText(f)
+
     def _selected_device_indices(self) -> list[int]:
         if not self._devices:
             return list(self._pending_selected_devices or [0])
@@ -1350,6 +1632,15 @@ class PresetEditorDialog(QDialog):
         except ValueError:
             return None
 
+    def _effective_mmproj_path(self, m: ModelEntry | None) -> str:
+        if not self.chk_mmproj.isChecked():
+            return ""
+        if self._saved_mmproj_path:
+            return self._saved_mmproj_path
+        if m is not None and m.mmproj_path:
+            return str(m.mmproj_path)
+        return ""
+
     def build_config(self) -> LaunchConfig:
         m = self.selected_model()
         model_path = str(m.primary_path) if m else (self._pending_model_path or "model.gguf")
@@ -1361,6 +1652,7 @@ class PresetEditorDialog(QDialog):
         if heatmap_mode != "off" and not hdir and self._default_heatmap_dir:
             hdir = self._default_heatmap_dir
         moe_cache = int(self.spin_moe_cache.value())
+        effective_mmproj_path = self._effective_mmproj_path(m)
 
         return LaunchConfig(
             model_path=model_path,
@@ -1383,12 +1675,11 @@ class PresetEditorDialog(QDialog):
             mtp_vocab_limit=self._mtp_vocab_value(),
             mtp_vocab_balanced=self.chk_mtp_vocab_balanced.isChecked(),
             mtp_vocab_fallback=self.chk_mtp_vocab_fallback.isChecked(),
-            use_mmproj=self.chk_mmproj.isChecked() and bool((m and m.mmproj_path) or self._saved_mmproj_path),
-            mmproj_path=(
-                (str(m.mmproj_path) if (m and m.mmproj_path) else self._saved_mmproj_path)
-                if self.chk_mmproj.isChecked()
-                else ""
-            ),
+            use_dflash2=self.chk_dflash2.isChecked(),
+            dflash2_draft_path=self.edit_dflash2_path.text().strip(),
+            dflash2_n_max=self._dflash2_n_max_value(),
+            use_mmproj=bool(effective_mmproj_path),
+            mmproj_path=effective_mmproj_path,
             mmproj_host_weights=self.chk_mmproj_host.isChecked(),
             context_size=int(self.spin_ctx.value()),
             kv_quant=str(self.combo_kv.currentData() or "k8v4"),  # type: ignore[arg-type]
@@ -1410,12 +1701,7 @@ class PresetEditorDialog(QDialog):
         effective_model_path = (
             str(m.primary_path) if m is not None else (cur_data or self._pending_model_path)
         )
-        effective_mmproj_path = ""
-        if self.chk_mmproj.isChecked():
-            if m is not None and m.mmproj_path:
-                effective_mmproj_path = str(m.mmproj_path)
-            else:
-                effective_mmproj_path = self._saved_mmproj_path
+        effective_mmproj_path = self._effective_mmproj_path(m)
         moe_cache = int(self.spin_moe_cache.value())
         return normalize_preset_config({
             "model_path": effective_model_path,
@@ -1439,7 +1725,11 @@ class PresetEditorDialog(QDialog):
             "mtp_vocab_limit": self._mtp_vocab_value(),
             "mtp_vocab_balanced": bool(self.chk_mtp_vocab_balanced.isChecked()),
             "mtp_vocab_fallback": bool(self.chk_mtp_vocab_fallback.isChecked()),
-            "use_mmproj": bool(self.chk_mmproj.isChecked()),
+            "use_dflash2": bool(self.chk_dflash2.isChecked()),
+            "dflash2_draft_path": self.edit_dflash2_path.text().strip(),
+            "dflash2_n_max": self._dflash2_n_max_value(),
+            "auto_dflash2": bool(self.chk_auto_dflash2.isChecked()),
+            "use_mmproj": bool(effective_mmproj_path),
             "mmproj_path": effective_mmproj_path,
             "mmproj_host_weights": bool(self.chk_mmproj_host.isChecked()),
             "auto_mtp": bool(self.chk_auto_mtp.isChecked()),
@@ -1458,11 +1748,10 @@ class PresetEditorDialog(QDialog):
     def apply_config(self, cfg: dict[str, Any] | None) -> None:
         if not isinstance(cfg, dict):
             return
-        norm = normalize_preset_config(cfg)
+        raw_norm = normalize_preset_config(cfg)
         self._suppress_update = True
         try:
-            self._saved_mmproj_path = str(norm.get("mmproj_path") or "").strip()
-            mp = norm["model_path"]
+            mp = raw_norm["model_path"]
             if mp:
                 idx_m = self.combo_model.findData(mp)
                 if idx_m >= 0:
@@ -1473,6 +1762,16 @@ class PresetEditorDialog(QDialog):
                     label = f"[Missing] {Path(mp).name}"
                     self.combo_model.addItem(label, mp)
                     self.combo_model.setCurrentIndex(self.combo_model.count() - 1)
+                self._current_model_path = mp
+            else:
+                self._current_model_path = str(self.combo_model.currentData() or "")
+
+            matched_model = self.selected_model()
+            norm, attach_warnings = resolve_preset_attachments(raw_norm, matched_model)
+            self._attach_warnings = list(attach_warnings)
+            self._saved_mmproj_path = str(norm.get("mmproj_path") or "").strip()
+            has_mm = bool(self._saved_mmproj_path or (matched_model and matched_model.mmproj_path))
+            self.chk_mmproj.setEnabled(has_mm)
             self._active_quick_preset = norm["preset"]  # type: ignore[assignment]
             self._update_preset_buttons()
 
@@ -1512,6 +1811,10 @@ class PresetEditorDialog(QDialog):
             self.chk_mtp.setChecked(norm["use_mtp"])
             self.chk_mtp_adaptive.setChecked(norm["mtp_adaptive"])
             self.edit_mtp_path.setText(norm["mtp_draft_path"])
+            self.chk_dflash2.setChecked(bool(norm.get("use_dflash2", False)))
+            self.edit_dflash2_path.setText(str(norm.get("dflash2_draft_path") or ""))
+            self._set_dflash2_n_max_value(int(norm.get("dflash2_n_max") or 0))
+            self.chk_auto_dflash2.setChecked(bool(norm.get("auto_dflash2", False)))
             self.chk_mmproj.setChecked(norm["use_mmproj"])
             self.chk_mmproj_host.setChecked(bool(norm.get("mmproj_host_weights", False)))
             self._set_mtp_vocab_value(int(norm.get("mtp_vocab_limit") or 0))
@@ -1540,9 +1843,12 @@ class PresetEditorDialog(QDialog):
         self._set_env_rows(dict(norm.get("extra_env") or {}))
         self._sync_moe_enabled()
         self._sync_mtp_enabled()
+        self._sync_dflash2_enabled()
         self._sync_mmproj_host_row()
         self._sync_mtp_vocab_ui()
+        self._sync_dflash2_n_max_ui()
         self._sync_kv_window_ui()
+        self._sync_model_specific_sections()
         self._sync_ctx_and_kvu_hints()
         self.recompute_plan()
 
@@ -1683,8 +1989,11 @@ class PresetEditorDialog(QDialog):
             reason = n.reason_zh if is_zh else n.reason_en
             val = f" {n.value}" if n.value else ""
             lines.append(f"• {n.flag}{val} — {reason}")
-        for w in plan.warnings:
-            lines.append(f"⚠ {w}")
+        seen_warns: set[str] = set()
+        for w in [*self._attach_warnings, *plan.warnings]:
+            if w not in seen_warns:
+                seen_warns.add(w)
+                lines.append(f"⚠ {w}")
         self.txt_reasons.setPlainText("\n".join(lines) if lines else "-")
 
         env_lines = [f"{k}={v}" for k, v in plan.env.items()]
@@ -1793,6 +2102,7 @@ class PresetEditorDialog(QDialog):
         self.chk_mmproj_host.setToolTip(t("opt.mmproj_host.tip", mib=self._mmproj_host_vram_mib))
         self.lbl_mmproj_host_hint.setText(t("opt.mmproj_host.hint", mib=self._mmproj_host_vram_mib))
         self.chk_auto_mtp.setText(t("run.attach.mtp"))
+        self.chk_auto_dflash2.setText(t("run.attach.dflash2"))
         self.lbl_quick.setText(t("editor.quick.label"))
         for pid, key in _QUICK_PRESETS:
             self.preset_buttons[pid].setText(t(key))
@@ -1843,6 +2153,16 @@ class PresetEditorDialog(QDialog):
         self.lbl_mtp_path.setText(t("run.mtp.path"))
         self.edit_mtp_path.setPlaceholderText(t("run.mtp.path_ph"))
         self.btn_browse_mtp.setText(t("common.browse"))
+        self.chk_dflash2.setText(t("run.dflash2.enable"))
+        self.lbl_dflash2_path.setText(t("run.dflash2.path"))
+        self.edit_dflash2_path.setPlaceholderText(t("run.dflash2.path_ph"))
+        self.btn_browse_dflash2.setText(t("common.browse"))
+        self.lbl_dflash2_n_max.setText(t("run.dflash2.n_max"))
+        self.lbl_dflash2_n_max.setToolTip(t("run.dflash2.n_max_tip"))
+        self.combo_dflash2_n_max.setToolTip(t("run.dflash2.n_max_tip"))
+        self.combo_dflash2_n_max.setItemText(0, t("run.dflash2.n_max.default"))
+        self.combo_dflash2_n_max.setItemText(self.combo_dflash2_n_max.count() - 1, t("opt.custom"))
+        self._sync_model_specific_sections()
         self.lbl_mtp_vocab.setText(t("editor.mtp.vocab"))
         self.lbl_mtp_vocab.setToolTip(t("editor.mtp.vocab_tip"))
         self.combo_mtp_vocab.setToolTip(t("editor.mtp.vocab_tip"))

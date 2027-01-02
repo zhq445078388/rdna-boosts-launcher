@@ -2,11 +2,88 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from ..hardware.devices import HipDevice
-from ..models.gguf import GgufInfo
+from ..models.gguf import GgufError, GgufInfo, read_gguf_info
 from .calibration import CalibrationConstants, kv_bytes_per_element, resolve_kv_pair
 from .types import LaunchConfig, VramBudget
+
+DFLASH2_RUNTIME_RESERVE_MIB = 512
+_DFLASH_PREFIXES = ("dflash-", "dflash_", "dflash2-", "dflash2_")
+_DFLASH_ARCHES = frozenset({"dflash", "dflash2"})
+
+
+def validate_mtp_draft_path(path_str: str) -> tuple[bool, str]:
+    """Reject DFlash2 draft GGUFs (by prefix or header, including renamed files) as MTP drafts.
+
+    Allows valid Qwen MTP GGUFs and non-existent non-DFlash placeholder paths used in
+    offline planning/tests.
+    """
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False, "MTP draft path is empty."
+    p = Path(raw)
+    low_name = p.name.lower()
+    if low_name.startswith(_DFLASH_PREFIXES):
+        return False, f"DFlash2 draft cannot be used as MTP: {p.name}"
+    if p.is_file():
+        try:
+            info = read_gguf_info(p, keep_kv_preview=True)
+        except (OSError, GgufError):
+            return True, ""
+        arch_low = str(info.architecture or "").strip().lower()
+        has_dflash_kv = any(k.startswith("dflash.") for k in info.kv_preview)
+        if info.is_dflash2_draft or arch_low in _DFLASH_ARCHES or has_dflash_kv:
+            return False, f"DFlash2 draft cannot be used as MTP (GGUF header indicates DFlash2): {p.name}"
+    return True, ""
+
+
+def validate_dflash2_draft_path(path_str: str) -> tuple[bool, str]:
+    """Validate that ``path_str`` points to a real, readable DFlash2 draft GGUF."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False, "DFlash2 draft path is empty."
+    p = Path(raw)
+    if not p.is_file():
+        return False, f"DFlash2 draft file not found: {raw}"
+    try:
+        info = read_gguf_info(p)
+    except (OSError, GgufError) as exc:
+        return False, f"DFlash2 draft GGUF unreadable ({p.name}): {exc}"
+    if info.is_mmproj or info.is_lora_adapter or not info.is_dflash2_draft:
+        return False, f"File is not a valid DFlash2 draft GGUF: {p.name}"
+    return True, ""
+
+
+def validate_mmproj_path_if_present(path_str: str) -> tuple[bool, str]:
+    """Validate that ``path_str`` points to a real, readable mmproj GGUF (rejects missing/corrupt/non-clip)."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return False, "mmproj path is empty."
+    p = Path(raw)
+    if not p.is_file():
+        return False, f"mmproj file not found: {raw}"
+    try:
+        info = read_gguf_info(p)
+    except (OSError, GgufError) as exc:
+        return False, f"mmproj GGUF unreadable ({p.name}): {exc}"
+    if not info.is_mmproj:
+        return False, f"File is not a valid mmproj GGUF: {p.name}"
+    return True, ""
+
+
+def _resolve_attachment_mib(path_str: str, size_bytes_hint: int, fallback_mib: int) -> int:
+    if size_bytes_hint and size_bytes_hint > 0:
+        return max(1, int(math.ceil(size_bytes_hint / (1024 * 1024))))
+    if path_str:
+        try:
+            st = Path(path_str).stat()
+            if st.st_size >= 1024 * 1024:
+                return max(1, int(math.ceil(st.st_size / (1024 * 1024))))
+        except OSError:
+            pass
+    return fallback_mib
 
 
 def _effective_kv_layer_count(model: GgufInfo) -> int:
@@ -35,13 +112,30 @@ def _estimate_kv_cache_mib(config: LaunchConfig, model: GgufInfo | None) -> int:
     bpe_v = kv_bytes_per_element(ctv)
     n_slots = max(1, int(config.n_parallel))
     slot_mult = 1 if (n_slots <= 1 or bool(config.kv_unified)) else n_slots
-    total_bytes = (
-        float(kv_layers)
-        * max(256, int(config.context_size))
-        * float(slot_mult)
-        * float(n_head_kv)
-        * (float(key_dim) * bpe_k + float(val_dim) * bpe_v)
-    )
+    ctx_per_slot = max(256, int(config.context_size))
+    per_tok_per_layer = float(n_head_kv) * (float(key_dim) * bpe_k + float(val_dim) * bpe_v)
+
+    # SWA-aware estimate (e.g. muse-glimmer 52L with 39 local SWA-2048 + 13 global layers).
+    swa_win = int(getattr(model, "sliding_window", 0) or 0)
+    swa_pat = list(getattr(model, "sliding_window_pattern", None) or [])
+    arch_low = str(model.architecture or "").strip().lower()
+    if swa_win > 0 and ctx_per_slot > swa_win:
+        if swa_pat and len(swa_pat) >= kv_layers:
+            pat = swa_pat[:kv_layers]
+            n_swa = sum(1 for v in pat if v)
+            n_full = kv_layers - n_swa
+        elif arch_low.startswith("muse-glimmer") and kv_layers >= 4:
+            # Matches muse-glimmer.cpp load_swa_pattern(ml, 4): [Local, Local, Local, Global] repeating.
+            n_swa = sum(1 for il in range(kv_layers) if (il % 4) < 3)
+            n_full = kv_layers - n_swa
+        else:
+            n_swa = 0
+            n_full = kv_layers
+        if n_swa > 0:
+            total_tokens = float(n_full) * float(ctx_per_slot) + float(n_swa) * float(min(ctx_per_slot, swa_win))
+            return int(math.ceil(total_tokens * float(slot_mult) * per_tok_per_layer / (1024 * 1024)))
+
+    total_bytes = float(kv_layers) * float(ctx_per_slot) * float(slot_mult) * per_tok_per_layer
     return int(math.ceil(total_bytes / (1024 * 1024)))
 
 
@@ -180,22 +274,49 @@ def estimate_vram_budget(
 
     recurrent_state_mib = _estimate_recurrent_state_mib(config, model)
     scratch_mib = _estimate_compute_scratch_mib(config, c)
-    mtp_mib = c.mtp_draft_default_mib if (config.use_mtp and config.mtp_draft_path) else 0
-    mmproj_host_mib = 0
-    if config.use_mmproj and config.mmproj_path:
-        if config.mmproj_host_weights:
-            mmproj_mib = min(c.mmproj_default_mib, c.mmproj_host_weights_vram_mib) if c.mmproj_default_mib > 0 else 0
-            mmproj_host_mib = max(0, c.mmproj_default_mib - mmproj_mib)
-        else:
-            mmproj_mib = c.mmproj_default_mib
-    else:
-        mmproj_mib = 0
 
-    estimated_total = model_weights_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + mmproj_mib
+    dflash2_active = False
+    dflash2_mib = 0
+    if config.use_dflash2 and config.dflash2_draft_path:
+        df_ok, _ = validate_dflash2_draft_path(config.dflash2_draft_path)
+        if df_ok:
+            dflash2_active = True
+            weight_mib = _resolve_attachment_mib(
+                config.dflash2_draft_path,
+                int(config.dflash2_size_bytes or 0),
+                c.mtp_draft_default_mib,
+            )
+            dflash2_mib = weight_mib + DFLASH2_RUNTIME_RESERVE_MIB
+
+    mtp_mib = 0
+    if not dflash2_active and config.use_mtp and config.mtp_draft_path:
+        mtp_ok, _ = validate_mtp_draft_path(config.mtp_draft_path)
+        if mtp_ok:
+            mtp_mib = c.mtp_draft_default_mib
+
+    mmproj_host_mib = 0
+    mmproj_mib = 0
+    if config.use_mmproj and config.mmproj_path:
+        mm_ok, _ = validate_mmproj_path_if_present(config.mmproj_path)
+        if mm_ok:
+            mmproj_full_mib = _resolve_attachment_mib(
+                config.mmproj_path,
+                int(config.mmproj_size_bytes or 0),
+                c.mmproj_default_mib,
+            )
+            if config.mmproj_host_weights:
+                mmproj_mib = min(mmproj_full_mib, c.mmproj_host_weights_vram_mib) if mmproj_full_mib > 0 else 0
+                mmproj_host_mib = max(0, mmproj_full_mib - mmproj_mib)
+            else:
+                mmproj_mib = mmproj_full_mib
+
+    estimated_total = (
+        model_weights_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + dflash2_mib + mmproj_mib
+    )
     headroom = usable_vram_mib - estimated_total
 
     fixed_non_expert = (
-        dense_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + mmproj_mib
+        dense_mib + kv_vram_mib + recurrent_state_mib + scratch_mib + mtp_mib + dflash2_mib + mmproj_mib
     ) if is_moe else estimated_total
 
     wddm_shared_risk = False
@@ -237,6 +358,7 @@ def estimate_vram_budget(
         kv_cache_mib=kv_cache_mib,
         compute_scratch_mib=scratch_mib,
         mtp_overhead_mib=mtp_mib,
+        dflash2_overhead_mib=dflash2_mib,
         mmproj_overhead_mib=mmproj_mib,
         estimated_total_mib=estimated_total,
         headroom_mib=headroom,

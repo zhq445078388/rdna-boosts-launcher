@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -11,12 +12,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..derive.budget import (
+    validate_dflash2_draft_path,
+    validate_mmproj_path_if_present,
+    validate_mtp_draft_path,
+)
 from ..derive.calibration import normalize_kv_tier_code
 from ..derive.resolve import apply_preset, normalize_devices
 from ..derive.types import LaunchConfig
 from ..hardware.devices import HipDevice
 from ..hardware.gpu_detect import DetectedAmdGpu
 from ..models.library import ModelEntry
+
+logger = logging.getLogger(__name__)
 
 VALID_PRESET_IDS = frozenset({"rdna_auto", "dual_gpu_moe", "single_gpu_spill", "full_vram_fast"})
 VALID_SPLIT_MODES = frozenset({"none", "layer", "tensor"})
@@ -84,6 +92,10 @@ def default_preset_config(
         "mtp_vocab_limit": 0,
         "mtp_vocab_balanced": True,
         "mtp_vocab_fallback": True,
+        "use_dflash2": False,
+        "dflash2_draft_path": "",
+        "dflash2_n_max": 0,
+        "auto_dflash2": False,
         "use_mmproj": False,
         "mmproj_path": "",
         "mmproj_host_weights": False,
@@ -178,6 +190,10 @@ def normalize_preset_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     base["mtp_vocab_limit"] = _safe_int(raw.get("mtp_vocab_limit"), 0, 0, 1000000)
     base["mtp_vocab_balanced"] = _safe_bool(raw.get("mtp_vocab_balanced"), True)
     base["mtp_vocab_fallback"] = _safe_bool(raw.get("mtp_vocab_fallback"), True)
+    base["use_dflash2"] = _safe_bool(raw.get("use_dflash2"), False)
+    base["dflash2_draft_path"] = str(raw.get("dflash2_draft_path") or "").strip()
+    base["dflash2_n_max"] = _safe_int(raw.get("dflash2_n_max"), 0, 0, 15)
+    base["auto_dflash2"] = _safe_bool(raw.get("auto_dflash2"), False)
     base["use_mmproj"] = _safe_bool(raw.get("use_mmproj"), False)
     base["mmproj_path"] = str(raw.get("mmproj_path") or "").strip()
     base["mmproj_host_weights"] = _safe_bool(raw.get("mmproj_host_weights"), False)
@@ -273,6 +289,99 @@ class LauncherPreset:
         )
 
 
+def resolve_preset_attachments(
+    raw_cfg: dict[str, Any],
+    model: ModelEntry | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Validate & resolve mmproj / DFlash2 / MTP attachments for a preset safely.
+
+    - Never returns dead/missing/corrupt paths or stale enabled flags.
+    - In ``auto_dflash2`` mode, refreshes a missing/deleted draft to the model's matched draft.
+    - For explicit manual DFlash2 selection, preserves valid choices and never cross-pairs on delete.
+    """
+    cfg = normalize_preset_config(raw_cfg)
+    warnings: list[str] = []
+
+    # ---- mmproj ----
+    saved_mm = str(cfg.get("mmproj_path") or "").strip()
+    want_mm = bool(cfg.get("use_mmproj", False))
+    resolved_mm = ""
+    if saved_mm:
+        mm_ok, mm_err = validate_mmproj_path_if_present(saved_mm)
+        if mm_ok:
+            resolved_mm = saved_mm
+        else:
+            if model is not None and model.mmproj_path:
+                cand_mm = str(model.mmproj_path)
+                cand_ok, _ = validate_mmproj_path_if_present(cand_mm)
+                if cand_ok:
+                    resolved_mm = cand_mm
+                    warnings.append(
+                        f"Saved mmproj was unavailable ({mm_err}); refreshed to matched file {Path(cand_mm).name}."
+                    )
+                else:
+                    warnings.append(f"mmproj disabled (falling back to text-only): {mm_err}")
+            else:
+                warnings.append(f"mmproj disabled (falling back to text-only): {mm_err}")
+    elif want_mm and model is not None and model.mmproj_path:
+        cand_mm = str(model.mmproj_path)
+        cand_ok, cand_err = validate_mmproj_path_if_present(cand_mm)
+        if cand_ok:
+            resolved_mm = cand_mm
+        else:
+            warnings.append(f"mmproj disabled (falling back to text-only): {cand_err}")
+
+    cfg["mmproj_path"] = resolved_mm if want_mm else ""
+    cfg["use_mmproj"] = bool(want_mm and resolved_mm)
+    if not cfg["use_mmproj"]:
+        cfg["mmproj_host_weights"] = False
+
+    # ---- DFlash2 ----
+    saved_df = str(cfg.get("dflash2_draft_path") or "").strip()
+    want_df = bool(cfg.get("use_dflash2", False))
+    auto_df = bool(cfg.get("auto_dflash2", False))
+    resolved_df = ""
+    if saved_df:
+        df_ok, df_err = validate_dflash2_draft_path(saved_df)
+        if df_ok:
+            resolved_df = saved_df
+        elif auto_df and model is not None and getattr(model, "dflash2_draft_path", None):
+            cand_df = str(model.dflash2_draft_path)
+            cand_ok, _ = validate_dflash2_draft_path(cand_df)
+            if cand_ok:
+                resolved_df = cand_df
+                warnings.append(
+                    f"Saved DFlash2 draft was unavailable ({df_err}); refreshed to matched file {Path(cand_df).name}."
+                )
+            else:
+                warnings.append(f"DFlash2 disabled (falling back cleanly): {df_err}")
+        else:
+            warnings.append(f"DFlash2 disabled (falling back cleanly): {df_err}")
+    elif (want_df or auto_df) and model is not None and getattr(model, "dflash2_draft_path", None):
+        cand_df = str(model.dflash2_draft_path)
+        cand_ok, cand_err = validate_dflash2_draft_path(cand_df)
+        if cand_ok:
+            resolved_df = cand_df
+        else:
+            warnings.append(f"DFlash2 disabled (falling back cleanly): {cand_err}")
+
+    cfg["dflash2_draft_path"] = resolved_df
+    cfg["use_dflash2"] = bool(want_df and resolved_df)
+    if not cfg["use_dflash2"]:
+        cfg["dflash2_n_max"] = 0
+
+    # ---- MTP ----
+    saved_mtp = str(cfg.get("mtp_draft_path") or "").strip()
+    if saved_mtp:
+        mtp_ok, mtp_err = validate_mtp_draft_path(saved_mtp)
+        if not mtp_ok:
+            cfg["mtp_draft_path"] = ""
+            cfg["use_mtp"] = False
+            warnings.append(f"MTP disabled (falling back cleanly without draft model): {mtp_err}")
+
+    return cfg, warnings
+
+
 def preset_to_launch_config(
     preset: LauncherPreset,
     model: ModelEntry | None = None,
@@ -280,7 +389,9 @@ def preset_to_launch_config(
     default_heatmap_dir: str = "",
 ) -> LaunchConfig:
     """Convert a ``LauncherPreset`` into a typed ``LaunchConfig`` for derivation."""
-    cfg = normalize_preset_config(preset.config)
+    cfg, attach_warnings = resolve_preset_attachments(preset.config, model)
+    for w in attach_warnings:
+        logger.warning("Preset %r: %s", preset.name, w)
     model_path = str(model.primary_path) if model is not None else (cfg["model_path"] or "model.gguf")
     ts_raw = str(cfg.get("tensor_split") or "").strip()
     tensor_split: list[float] | None = None
@@ -299,14 +410,39 @@ def preset_to_launch_config(
         hdir = default_heatmap_dir
 
     mmproj_path = str(cfg.get("mmproj_path") or "").strip()
-    if not mmproj_path and model is not None and model.mmproj_path:
-        mmproj_path = str(model.mmproj_path)
     use_mmproj = bool(cfg.get("use_mmproj", False)) and bool(mmproj_path)
 
     mtp_draft_path = str(cfg.get("mtp_draft_path") or "").strip()
     if not mtp_draft_path and model is not None and model.mtp_draft_path:
         mtp_draft_path = str(model.mtp_draft_path)
     use_mtp = bool(cfg.get("use_mtp", False))
+
+    dflash2_draft_path = str(cfg.get("dflash2_draft_path") or "").strip()
+    use_dflash2 = bool(cfg.get("use_dflash2", False)) and bool(dflash2_draft_path)
+    dflash2_n_max = int(cfg.get("dflash2_n_max", 0)) if use_dflash2 else 0
+
+    dflash2_size_bytes = 0
+    if dflash2_draft_path:
+        try:
+            sz = int(Path(dflash2_draft_path).stat().st_size)
+            if sz >= 1024 * 1024:
+                dflash2_size_bytes = sz
+        except OSError:
+            dflash2_size_bytes = 0
+    mmproj_size_bytes = 0
+    if use_mmproj and mmproj_path:
+        try:
+            sz = int(Path(mmproj_path).stat().st_size)
+            if sz >= 1024 * 1024:
+                mmproj_size_bytes = sz
+        except OSError:
+            mmproj_size_bytes = 0
+
+    if model is not None and model.info is not None and not model.info.is_moe:
+        moe_mode = "none"
+        lme_mode = "off"
+        heatmap_mode = "off"
+        hdir = ""
 
     return LaunchConfig(
         model_path=model_path,
@@ -329,8 +465,13 @@ def preset_to_launch_config(
         mtp_vocab_limit=int(cfg.get("mtp_vocab_limit", 0)),
         mtp_vocab_balanced=bool(cfg.get("mtp_vocab_balanced", True)),
         mtp_vocab_fallback=bool(cfg.get("mtp_vocab_fallback", True)),
+        use_dflash2=use_dflash2,
+        dflash2_draft_path=dflash2_draft_path,
+        dflash2_n_max=dflash2_n_max,
+        dflash2_size_bytes=dflash2_size_bytes,
         use_mmproj=use_mmproj,
         mmproj_path=mmproj_path if use_mmproj else "",
+        mmproj_size_bytes=mmproj_size_bytes,
         mmproj_host_weights=bool(cfg.get("mmproj_host_weights", False)),
         context_size=int(cfg["context_size"]),
         kv_quant=cfg["kv_quant"],  # type: ignore[arg-type]
@@ -485,7 +626,9 @@ def format_preset_summary(
         tags.append("部分模型在内存" if is_zh else "Partial RAM Offload")
     elif cfg["moe_offload_mode"] == "ncmoe" and int(cfg["n_cpu_moe"]) > 0:
         tags.append(f"部分模型在内存({cfg['n_cpu_moe']}层)" if is_zh else f"Partial RAM Offload ({cfg['n_cpu_moe']})")
-    if cfg.get("use_mtp"):
+    if cfg.get("use_dflash2") and cfg.get("dflash2_draft_path"):
+        tags.append("加速生成 (DFlash2)" if is_zh else "Fast Gen (DFlash2)")
+    elif cfg.get("use_mtp"):
         tags.append("加速生成" if is_zh else "Fast Gen (MTP)")
     if cfg.get("use_mmproj"):
         tags.append("识图" if is_zh else "Vision")
@@ -543,11 +686,25 @@ def generate_recommended_presets(
             Path(str(m.primary_path)).name
         )
         is_moe = bool(m.info and m.info.is_moe) or ("moe" in m.tags)
+        has_dflash2 = bool(getattr(m, "dflash2_draft_path", None))
+        has_mtp = bool(m.mtp_draft_path) and not has_dflash2
+        attach_bytes = 0
+        if has_dflash2 and m.dflash2_draft_path:
+            try:
+                attach_bytes += int(Path(m.dflash2_draft_path).stat().st_size) + 512 * 1024 * 1024
+            except OSError:
+                pass
+        if m.mmproj_path:
+            try:
+                attach_bytes += int(Path(m.mmproj_path).stat().st_size)
+            except OSError:
+                pass
+        need_gib = size_gib + (attach_bytes / (1024.0 ** 3))
 
         # Decide GPU selection & parallel strategy
-        if len(all_dev_indices) >= 2 and (size_gib >= 20.0 or is_moe):
+        if len(all_dev_indices) >= 2 and (need_gib >= 20.0 or is_moe):
             chosen_devs = list(all_dev_indices)
-            if total_vram_gib >= size_gib * 1.35:
+            if total_vram_gib >= need_gib * 1.35:
                 split_mode = "tensor"
                 preset_id_hint = "dual_gpu_moe" if is_moe else "full_vram_fast"
             else:
@@ -558,13 +715,13 @@ def generate_recommended_presets(
             split_mode = "none"
             preset_id_hint = "single_gpu_spill" if (is_moe and size_gib >= 24.0) else "full_vram_fast"
 
-        # Context size target based on headroom
+        # Context size target based on headroom (never default to model's max context e.g. 1M).
         chosen_vram_gib = (
             sum(d.vram_total_mib for d in hip_devices if d.index in chosen_devs) / 1024.0
             if hip_devices
             else 32.0
         )
-        headroom_gib = chosen_vram_gib - size_gib
+        headroom_gib = chosen_vram_gib - need_gib
         if headroom_gib >= 20.0:
             ctx = 131072
         elif headroom_gib >= 8.0:
@@ -582,9 +739,14 @@ def generate_recommended_presets(
             kv_quant="k8v4",
             flash_attn=True,
             n_parallel=1,
-            use_mtp=bool(m.mtp_draft_path),
+            moe_offload_mode=("auto" if is_moe else "none"),
+            lme_mode=("auto" if is_moe else "off"),
+            use_mtp=has_mtp,
             mtp_adaptive=True,
-            mtp_draft_path=str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            mtp_draft_path=str(m.mtp_draft_path) if has_mtp else "",
+            use_dflash2=has_dflash2,
+            dflash2_draft_path=str(m.dflash2_draft_path) if has_dflash2 else "",
+            dflash2_n_max=0,
             use_mmproj=bool(m.mmproj_path),
             mmproj_path=str(m.mmproj_path) if m.mmproj_path else "",
             moe_heatmap_mode="on" if is_moe else "off",
@@ -602,8 +764,8 @@ def generate_recommended_presets(
             "selected_devices": chosen_devs,
             "split_mode": split_mode,
             "tensor_split": "",
-            "moe_offload_mode": resolved.moe_offload_mode,
-            "lme_mode": resolved.lme_mode,
+            "moe_offload_mode": resolved.moe_offload_mode if is_moe else "none",
+            "lme_mode": resolved.lme_mode if is_moe else "off",
             "lme_gib": int(resolved.lme_gib) if resolved.lme_gib else 16,
             "moe_heatmap_mode": "on" if is_moe else "off",
             "moe_heatmap_dir": default_heatmap_dir if is_moe else "",
@@ -611,12 +773,16 @@ def generate_recommended_presets(
             "n_cpu_moe": int(resolved.n_cpu_moe or 0),
             "batch_size": resolved.batch_size,
             "ubatch_size": resolved.ubatch_size,
-            "use_mtp": bool(m.mtp_draft_path),
+            "use_mtp": has_mtp,
             "mtp_adaptive": True,
-            "mtp_draft_path": str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            "mtp_draft_path": str(m.mtp_draft_path) if has_mtp else "",
+            "use_dflash2": has_dflash2,
+            "dflash2_draft_path": str(m.dflash2_draft_path) if has_dflash2 else "",
+            "dflash2_n_max": 0,
+            "auto_dflash2": has_dflash2,
             "use_mmproj": bool(m.mmproj_path),
             "mmproj_path": str(m.mmproj_path) if m.mmproj_path else "",
-            "auto_mtp": bool(m.mtp_draft_path),
+            "auto_mtp": has_mtp,
             "context_size": ctx,
             "kv_quant": "k8v4",
             "flash_attn": True,

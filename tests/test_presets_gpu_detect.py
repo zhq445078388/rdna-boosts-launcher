@@ -295,6 +295,8 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
         from rdna_launcher.core.presets import preset_to_launch_config
 
         with tempfile.TemporaryDirectory() as td:
+            mm_stub = Path(td) / "mmproj.gguf"
+            _write_gguf(mm_stub, [_kv_str("general.architecture", "clip")], tensor_count=1)
             pfile = Path(td) / "presets.json"
             mgr = PresetManager(pfile)
             p_new = LauncherPreset(
@@ -303,7 +305,7 @@ class TestPresetsGpuDetectAndMtp(unittest.TestCase):
                 config={
                     "model_path": "model.gguf",
                     "use_mmproj": True,
-                    "mmproj_path": "mmproj.gguf",
+                    "mmproj_path": str(mm_stub),
                     "mmproj_host_weights": True,
                     "kv_window": "32768",
                     "use_mtp": True,

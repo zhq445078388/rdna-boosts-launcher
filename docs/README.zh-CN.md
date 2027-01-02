@@ -44,14 +44,14 @@
   - 源码同步与补丁：校验 `release.json` 中的 SHA-256，严格使用 `git am` 按 `00xx` -> `03xx` 顺序打补丁。
   - Shape A（单架构 / Windows 2–3 混合卡合并单库）与 Shape B（4+ 架构分架构库 / 非 Windows 多架构）构建规划、版本化快照管理，以及可选的本地已有 `bin/` 目录即插即用导入。
   - 按优先级与 SHA-256 校验 ROCm 运行时 DLL，并强制检查与打包 `rocblas/library/` 与 `hipblaslt/library/`。
-- **精选模型目录与必带 MTP/mmproj 下载器（模型库默认主选）**：
-  - 内置 **`Qwen4-35B-A3B`**、**`Qwen3.8-27B`**、**`Qwen3.8-Flash-Next`** 精选目录，每个系列均提供**官方版（Official）**与**去审核版（Heretic / Abliterated）**切换与量化档位选择。
-  - 只要版本（含自定义 Hugging Face 仓库）提供 `mmproj` 或 `mtp`，**默认必带自动下载**（无跳过开关）；多档 MTP 量化时提供下拉框（默认 `Q8_0`），并实时汇总预计总下载体积。
-  - 支持输入任意公开 Hugging Face `owner/repo` 在线解析单文件、多分片 `.gguf` 及同级 `mtp` / `mmproj` 附件。
+- **精选模型目录与必带 MTP/DFlash2/mmproj 下载器（模型库默认主选）**：
+  - 内置 **`Qwen4-35B-A3B`**、**`Qwen3.8-27B`**、**`Qwen3.8-Flash-Next`** 与 **`Muse-Glimmer-1.5-30B`**（稠密 `muse-glimmer`）精选目录，每个系列均提供**官方版（Official）**与**去审核版（Heretic / Abliterated / Uncensored）**切换与量化档位选择。
+  - 只要版本（含自定义 Hugging Face 仓库）提供 `mmproj`、`mtp` 或 `dflash2`，**默认必带自动下载**（无跳过开关）。`dflash-*.gguf` 严格识别为 DFlash2（`--spec-type draft-dflash2`），绝不当作 MTP 或主模型，`-LoRA.gguf` 不列入主模型；多档草稿/视觉投影提供下拉框并实时汇总预计总下载体积。
+  - 支持输入任意公开 Hugging Face `owner/repo` 在线解析单文件、多分片 `.gguf` 及同级 `mtp` / `dflash2` / `mmproj` 附件。
   - 纯标准库 HTTP `Range` 断点续传下载器（`models/downloader.py`），支持暂停/恢复/取消、`.part` 原子落盘、镜像切换（`https://hf-mirror.com` / `https://huggingface.co`）以及默认关闭的可选代理；下载结果默认落盘 `<DataDir>\models\<subdir>\` 并自动扫描入库。
 - **原生支持 RDNA-Boosts 运行时参数**：
-  - 动态 MoE 专家缓存（`-cmoe`、不可换出主机内存 `-lme auto|mirror|<GiB>`、`MOE_EXPERT_HEATMAP` 模式开关 + `MOE_EXPERT_HEATMAP_DIR`、`MOE_EXPERT_SEED`）及经典 `-ncmoe`。
-  - MTP 投机解码（`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`）。
+  - 动态 MoE 专家缓存（`-cmoe`、不可换出主机内存 `-lme auto|mirror|<GiB>`、`MOE_EXPERT_HEATMAP` 模式开关 + `MOE_EXPERT_HEATMAP_DIR`、`MOE_EXPERT_SEED`）及经典 `-ncmoe`（稠密模型自动隐藏/不发射）。
+  - MTP 投机解码（`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`）与显式 DFlash2 投机解码（`--spec-type draft-dflash2 -md <路径>`，可选 `--spec-draft-n-max 1..15`，不与 MTP 重复发射，不使用旧 `--draft-max`）。
   - 对角 KV 缓存量化（`-ctk` / `-ctv`）搭配 Flash Attention（`-fa on`）。
   - 多卡切分模式（`-sm layer|tensor`）与按显存加权的张量切分建议。
   - 零显存占用设备枚举（`--list-devices`）与低开销 `D3DKMTQueryStatistics` 监控（独立显存与 WDDM `Non Local Usage` 共享显存，无 PDH 锁竞争）。

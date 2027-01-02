@@ -45,6 +45,9 @@ _MAX_TENSOR_COUNT = 200_000
 _SKIP_CHUNK_BYTES = 1 << 20  # 1 MiB
 
 _SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
+_LORA_TOKEN_RE = re.compile(r"(?:^|[-_.])lora(?:[-_.]|$)", re.IGNORECASE)
+_DFLASH_ARCHES = frozenset({"dflash", "dflash2"})
+_MMPROJ_ARCHES = frozenset({"clip", "mmproj"})
 _QUANT_RE = re.compile(
     r"(?:^|[-_.])("
     r"Q[2-8]_(?:K(?:_[SML])?|0|1)|"
@@ -279,11 +282,15 @@ class GgufInfo:
     nextn_predict_layers: int = 0
     is_mmproj: bool = False
     is_mtp_draft: bool = False
+    is_dflash2_draft: bool = False
+    is_lora_adapter: bool = False
     shard_index: int = 1
     shard_count: int = 1
     total_size_bytes: int = 0
     full_attention_interval: int = 0
     kv_layer_count: int = 0
+    sliding_window: int = 0
+    sliding_window_pattern: list[bool] = field(default_factory=list)
     ssm_inner_size: int = 0
     ssm_state_size: int = 0
     ssm_conv_kernel: int = 0
@@ -487,6 +494,11 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
     nextn_layers = _kv_arch_int(kv, arch, "nextn_predict_layers") or 0
     full_attn_interval = _kv_arch_int(kv, arch, "full_attention_interval") or 0
     kv_layer_count = _compute_kv_layer_count(kv, arch, block_count, full_attn_interval)
+    sliding_window = _kv_arch_int(kv, arch, "attention.sliding_window") or 0
+    raw_swa_pat = _kv_arch_raw(kv, arch, "attention.sliding_window_pattern")
+    sliding_window_pattern: list[bool] = []
+    if isinstance(raw_swa_pat, list) and raw_swa_pat:
+        sliding_window_pattern = [bool(v) for v in raw_swa_pat]
     ssm_inner_size = _kv_arch_int(kv, arch, "ssm.inner_size") or 0
     ssm_state_size = _kv_arch_int(kv, arch, "ssm.state_size") or 0
     ssm_conv_kernel = _kv_arch_int(kv, arch, "ssm.conv_kernel") or 0
@@ -497,20 +509,64 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
     indexer_top_k = _kv_arch_int(kv, arch, "attention.indexer.top_k") or 0
 
     low_name = p.name.lower()
-    is_mmproj = (
+    arch_low = arch.lower()
+    general_type = str(kv.get("general.type") or "").strip().lower()
+    has_mmproj_name = (
         low_name.startswith("mmproj")
         or "-mmproj" in low_name
         or "_mmproj" in low_name
-        or arch.lower() == "clip"
-        or "vision.block_count" in " ".join(kv.keys())
     )
-    is_draft_type = str(kv.get("general.type") or "").lower() == "draft"
+    has_vision_keys = any(k.startswith(("clip.", "vision.")) or ".vision." in k for k in kv)
+    has_mmproj_header = arch_low in _MMPROJ_ARCHES or has_vision_keys
+    has_dflash_prefix = low_name.startswith(("dflash-", "dflash_", "dflash2-", "dflash2_"))
+    has_dflash_header = arch_low in _DFLASH_ARCHES or any(k.startswith("dflash.") for k in kv)
     is_full_model_like = (
         file_size > 8 * 1024 ** 3
         or tensor_count > 128
         or (block_count is not None and block_count > 4 and tensor_count == 0)
     )
+    is_lora_adapter = (
+        general_type == "adapter"
+        or any(k.startswith("adapter.") for k in kv)
+        or (
+            bool(_LORA_TOKEN_RE.search(low_name))
+            and file_size <= 2 * 1024 ** 3
+            and tensor_count <= 512
+        )
+    )
+    arch_conflicts_mmproj = bool(arch_low) and arch_low not in _MMPROJ_ARCHES and not has_vision_keys
+    arch_conflicts_dflash = (
+        (bool(arch_low) and arch_low not in _DFLASH_ARCHES)
+        or has_mmproj_header
+        or general_type == "adapter"
+    )
+    # Reject disguised prefix/header mismatches (e.g. dflash-* with arch=llama/qwen35/muse-glimmer/clip,
+    # or mmproj-* with arch=llama/dflash).
+    is_mmproj = (
+        not is_lora_adapter
+        and not (has_dflash_prefix and not has_mmproj_name and has_mmproj_header)
+        and (
+            (has_mmproj_header and not (has_dflash_prefix and not has_mmproj_name))
+            or (has_mmproj_name and not arch_conflicts_mmproj and not has_dflash_header)
+        )
+    )
     has_mtp_prefix = low_name.startswith("mtp-") or low_name.startswith("mtp_")
+    is_dflash2_draft = (
+        not is_mmproj
+        and not is_lora_adapter
+        and not (has_mmproj_name and not has_dflash_prefix)
+        and not (has_mtp_prefix and not has_dflash_prefix)
+        and (
+            has_dflash_header
+            or (
+                has_dflash_prefix
+                and not arch_conflicts_dflash
+                and file_size <= 8 * 1024 ** 3
+                and tensor_count <= 256
+            )
+        )
+    )
+    is_draft_type = general_type == "draft"
     has_mtp_infix_or_suffix = (
         "-mtp-" in low_name
         or "_mtp_" in low_name
@@ -518,9 +574,17 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
         or low_name.endswith("_mtp.gguf")
     )
     is_mtp_draft = (
-        is_draft_type
-        or (has_mtp_prefix and file_size <= 8 * 1024 ** 3 and tensor_count <= 128)
-        or (has_mtp_infix_or_suffix and not is_full_model_like)
+        not is_dflash2_draft
+        and not is_mmproj
+        and not is_lora_adapter
+        and not has_dflash_prefix
+        and not has_dflash_header
+        and not has_mmproj_name
+        and (
+            is_draft_type
+            or (has_mtp_prefix and file_size <= 8 * 1024 ** 3 and tensor_count <= 128)
+            or (has_mtp_infix_or_suffix and not is_full_model_like)
+        )
     )
 
     shard_index = _int_or_none(kv.get("split.no"))
@@ -563,11 +627,15 @@ def read_gguf_info(path: str | Path, *, keep_kv_preview: bool = False) -> GgufIn
         nextn_predict_layers=int(nextn_layers),
         is_mmproj=is_mmproj,
         is_mtp_draft=is_mtp_draft,
+        is_dflash2_draft=is_dflash2_draft,
+        is_lora_adapter=is_lora_adapter,
         shard_index=shard_index,
         shard_count=shard_count,
         total_size_bytes=file_size,
         full_attention_interval=full_attn_interval,
         kv_layer_count=kv_layer_count,
+        sliding_window=sliding_window,
+        sliding_window_pattern=sliding_window_pattern,
         ssm_inner_size=ssm_inner_size,
         ssm_state_size=ssm_state_size,
         ssm_conv_kernel=ssm_conv_kernel,

@@ -275,7 +275,7 @@ class ModelLibraryView(QWidget):
         self.quant_table.setFixedHeight(148)
         cl.addWidget(self.quant_table)
 
-        # Bundled mandatory attachments row (mmproj & MTP are always included)
+        # Bundled mandatory attachments row (mmproj & MTP/DFlash2 are always included)
         att_row = QHBoxLayout()
         att_row.setSpacing(10)
         self.lbl_mtp_bundle = QLabel()
@@ -283,6 +283,13 @@ class ModelLibraryView(QWidget):
         self.combo_mtp = QComboBox()
         self.combo_mtp.setMinimumWidth(165)
         self.combo_mtp.currentIndexChanged.connect(self._update_total_size_preview)
+        self.lbl_dflash2_bundle = QLabel()
+        self.lbl_dflash2_bundle.setObjectName("accentLabel")
+        self.lbl_dflash2_bundle.setVisible(False)
+        self.combo_dflash2 = QComboBox()
+        self.combo_dflash2.setVisible(False)
+        self.combo_dflash2.setMinimumWidth(175)
+        self.combo_dflash2.currentIndexChanged.connect(self._update_total_size_preview)
         self.lbl_mmproj_bundle = QLabel()
         self.lbl_mmproj_bundle.setObjectName("accentLabel")
         self.combo_mmproj = QComboBox()
@@ -294,6 +301,8 @@ class ModelLibraryView(QWidget):
         self.lbl_dl_total.setProperty("pill", "info")
         att_row.addWidget(self.lbl_mtp_bundle)
         att_row.addWidget(self.combo_mtp)
+        att_row.addWidget(self.lbl_dflash2_bundle)
+        att_row.addWidget(self.combo_dflash2)
         att_row.addWidget(self.lbl_mmproj_bundle)
         att_row.addWidget(self.combo_mmproj)
         att_row.addWidget(self.lbl_no_attach)
@@ -378,6 +387,13 @@ class ModelLibraryView(QWidget):
         self.combo_custom_mtp.setVisible(False)
         self.combo_custom_mtp.setMinimumWidth(165)
         self.combo_custom_mtp.currentIndexChanged.connect(self._update_custom_total_size_preview)
+        self.lbl_custom_dflash2_bundle = QLabel()
+        self.lbl_custom_dflash2_bundle.setObjectName("accentLabel")
+        self.lbl_custom_dflash2_bundle.setVisible(False)
+        self.combo_custom_dflash2 = QComboBox()
+        self.combo_custom_dflash2.setVisible(False)
+        self.combo_custom_dflash2.setMinimumWidth(175)
+        self.combo_custom_dflash2.currentIndexChanged.connect(self._update_custom_total_size_preview)
         self.lbl_custom_mmproj_bundle = QLabel()
         self.lbl_custom_mmproj_bundle.setObjectName("accentLabel")
         self.lbl_custom_mmproj_bundle.setVisible(False)
@@ -390,6 +406,8 @@ class ModelLibraryView(QWidget):
         self.lbl_custom_dl_total.setVisible(False)
         cu_att_row.addWidget(self.lbl_custom_mtp_bundle)
         cu_att_row.addWidget(self.combo_custom_mtp)
+        cu_att_row.addWidget(self.lbl_custom_dflash2_bundle)
+        cu_att_row.addWidget(self.combo_custom_dflash2)
         cu_att_row.addWidget(self.lbl_custom_mmproj_bundle)
         cu_att_row.addWidget(self.combo_custom_mmproj)
         cu_att_row.addStretch(1)
@@ -611,10 +629,13 @@ class ModelLibraryView(QWidget):
 
         # Populate quant table
         has_mtp = bool(ed.mtp_attachments())
+        has_df = bool(ed.dflash2_attachments())
         has_mm = bool(ed.mmproj_attachments())
         comp_parts = [t("models.dl.comp.main")]
         if has_mtp:
             comp_parts.append("MTP")
+        if has_df:
+            comp_parts.append(t("models.dl.comp.dflash2"))
         if has_mm:
             comp_parts.append(t("models.dl.comp.vision"))
         files_text = " + ".join(comp_parts)
@@ -633,8 +654,9 @@ class ModelLibraryView(QWidget):
         if ed.quants:
             self.quant_table.selectRow(rec_row)
 
-        # Populate mandatory bundled attachments (mmproj & MTP are always included)
+        # Populate mandatory bundled attachments (mmproj & MTP/DFlash2 are always included)
         mtps = ed.mtp_attachments()
+        dfs = ed.dflash2_attachments()
         mms = ed.mmproj_attachments()
 
         self.combo_mtp.blockSignals(True)
@@ -656,26 +678,61 @@ class ModelLibraryView(QWidget):
         elif len(mtps) > 1:
             self.lbl_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
 
+        self.combo_dflash2.blockSignals(True)
+        self.combo_dflash2.clear()
+        default_df = ed.default_dflash2()
+        df_def_idx = 0
+        for idx, a in enumerate(dfs):
+            self.combo_dflash2.addItem(a.label, a)
+            self.combo_dflash2.setItemData(idx, a.file.filename, Qt.ItemDataRole.ToolTipRole)
+            if default_df is not None and a.file.filename == default_df.file.filename:
+                df_def_idx = idx
+        if dfs:
+            self.combo_dflash2.setCurrentIndex(df_def_idx)
+            self.combo_dflash2.setToolTip(dfs[df_def_idx].file.filename)
+        else:
+            self.combo_dflash2.setToolTip("")
+        self.combo_dflash2.blockSignals(False)
+
+        self.lbl_dflash2_bundle.setVisible(bool(dfs))
+        self.combo_dflash2.setVisible(len(dfs) > 1)
+        if len(dfs) == 1:
+            self.lbl_dflash2_bundle.setText(t("models.dl.attach.dflash2_required", label=dfs[0].label))
+            self.lbl_dflash2_bundle.setToolTip(dfs[0].file.filename)
+        elif len(dfs) > 1:
+            self.lbl_dflash2_bundle.setText(t("models.dl.attach.dflash2_pick"))
+            self.lbl_dflash2_bundle.setToolTip("")
+
         self.combo_mmproj.blockSignals(True)
         self.combo_mmproj.clear()
-        for a in mms:
+        for idx, a in enumerate(mms):
             self.combo_mmproj.addItem(a.label, a)
+            self.combo_mmproj.setItemData(idx, a.file.filename, Qt.ItemDataRole.ToolTipRole)
         if mms:
             self.combo_mmproj.setCurrentIndex(0)
+            self.combo_mmproj.setToolTip(mms[0].file.filename)
+        else:
+            self.combo_mmproj.setToolTip("")
         self.combo_mmproj.blockSignals(False)
 
         self.lbl_mmproj_bundle.setVisible(bool(mms))
         self.combo_mmproj.setVisible(len(mms) > 1)
         if len(mms) == 1:
             self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
+            self.lbl_mmproj_bundle.setToolTip(mms[0].file.filename)
         elif len(mms) > 1:
             self.lbl_mmproj_bundle.setText(t("models.dl.attach.mmproj_pick"))
+            self.lbl_mmproj_bundle.setToolTip("")
 
-        self.lbl_no_attach.setVisible(not mtps and not mms)
+        self.lbl_no_attach.setVisible(not mtps and not dfs and not mms)
         self._update_total_size_preview()
         self._update_dest_preview()
 
     def _update_total_size_preview(self) -> None:
+        df_it = self.combo_dflash2.currentData() if self.combo_dflash2.count() > 0 else None
+        self.combo_dflash2.setToolTip(df_it.file.filename if isinstance(df_it, AttachmentItem) else "")
+        mm_it = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
+        self.combo_mmproj.setToolTip(mm_it.file.filename if isinstance(mm_it, AttachmentItem) else "")
         q = self._selected_quant()
         if q is None:
             self.lbl_dl_total.setVisible(False)
@@ -711,9 +768,11 @@ class ModelLibraryView(QWidget):
         if ed is None:
             return []
         mtp_data = self.combo_mtp.currentData() if self.combo_mtp.count() > 0 else None
+        df_data = self.combo_dflash2.currentData() if self.combo_dflash2.count() > 0 else None
         mm_data = self.combo_mmproj.currentData() if self.combo_mmproj.count() > 0 else None
         return ed.bundled_attachments(
             mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            dflash2_filename=df_data.file.filename if isinstance(df_data, AttachmentItem) else None,
             mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
         )
 
@@ -807,12 +866,19 @@ class ModelLibraryView(QWidget):
         self.lbl_custom_mtp_bundle.setVisible(False)
         self.combo_custom_mtp.clear()
         self.combo_custom_mtp.setVisible(False)
+        self.lbl_custom_dflash2_bundle.setVisible(False)
+        self.combo_custom_dflash2.clear()
+        self.combo_custom_dflash2.setVisible(False)
         self.lbl_custom_mmproj_bundle.setVisible(False)
         self.combo_custom_mmproj.clear()
         self.combo_custom_mmproj.setVisible(False)
         self.lbl_custom_dl_total.setVisible(False)
 
     def _update_custom_total_size_preview(self) -> None:
+        df_it = self.combo_custom_dflash2.currentData() if self.combo_custom_dflash2.count() > 0 else None
+        self.combo_custom_dflash2.setToolTip(df_it.file.filename if isinstance(df_it, AttachmentItem) else "")
+        mm_it = self.combo_custom_mmproj.currentData() if self.combo_custom_mmproj.count() > 0 else None
+        self.combo_custom_mmproj.setToolTip(mm_it.file.filename if isinstance(mm_it, AttachmentItem) else "")
         ed = self._custom_edition
         q = self.combo_custom_quant.currentData()
         if ed is None or not isinstance(q, QuantVariant):
@@ -831,10 +897,13 @@ class ModelLibraryView(QWidget):
         t = self._i18n.tr
         prev_mtp_item = self.combo_custom_mtp.currentData()
         prev_mtp_file = prev_mtp_item.file.filename if isinstance(prev_mtp_item, AttachmentItem) else ""
+        prev_df_item = self.combo_custom_dflash2.currentData()
+        prev_df_file = prev_df_item.file.filename if isinstance(prev_df_item, AttachmentItem) else ""
         prev_mm_item = self.combo_custom_mmproj.currentData()
         prev_mm_file = prev_mm_item.file.filename if isinstance(prev_mm_item, AttachmentItem) else ""
 
         mtps = ed.mtp_attachments()
+        dfs = ed.dflash2_attachments()
         mms = ed.mmproj_attachments()
 
         self.combo_custom_mtp.clear()
@@ -860,9 +929,42 @@ class ModelLibraryView(QWidget):
         elif len(mtps) > 1:
             self.lbl_custom_mtp_bundle.setText(t("models.dl.attach.mtp_pick"))
 
+        self.combo_custom_dflash2.clear()
+        default_df = ed.default_dflash2()
+        df_def_idx = 0
+        for idx, a in enumerate(dfs):
+            self.combo_custom_dflash2.addItem(a.label, a)
+            self.combo_custom_dflash2.setItemData(idx, a.file.filename, Qt.ItemDataRole.ToolTipRole)
+            if default_df is not None and a.file.filename == default_df.file.filename:
+                df_def_idx = idx
+        if dfs:
+            self.combo_custom_dflash2.setCurrentIndex(df_def_idx)
+            if preserve_state and prev_df_file:
+                for i in range(self.combo_custom_dflash2.count()):
+                    it = self.combo_custom_dflash2.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_df_file:
+                        self.combo_custom_dflash2.setCurrentIndex(i)
+                        break
+            cur_df_it = self.combo_custom_dflash2.currentData()
+            self.combo_custom_dflash2.setToolTip(
+                cur_df_it.file.filename if isinstance(cur_df_it, AttachmentItem) else ""
+            )
+        else:
+            self.combo_custom_dflash2.setToolTip("")
+
+        self.lbl_custom_dflash2_bundle.setVisible(bool(dfs))
+        self.combo_custom_dflash2.setVisible(len(dfs) > 1)
+        if len(dfs) == 1:
+            self.lbl_custom_dflash2_bundle.setText(t("models.dl.attach.dflash2_required", label=dfs[0].label))
+            self.lbl_custom_dflash2_bundle.setToolTip(dfs[0].file.filename)
+        elif len(dfs) > 1:
+            self.lbl_custom_dflash2_bundle.setText(t("models.dl.attach.dflash2_pick"))
+            self.lbl_custom_dflash2_bundle.setToolTip("")
+
         self.combo_custom_mmproj.clear()
-        for a in mms:
+        for idx, a in enumerate(mms):
             self.combo_custom_mmproj.addItem(a.label, a)
+            self.combo_custom_mmproj.setItemData(idx, a.file.filename, Qt.ItemDataRole.ToolTipRole)
         if mms:
             self.combo_custom_mmproj.setCurrentIndex(0)
             if preserve_state and prev_mm_file:
@@ -871,13 +973,21 @@ class ModelLibraryView(QWidget):
                     if isinstance(it, AttachmentItem) and it.file.filename == prev_mm_file:
                         self.combo_custom_mmproj.setCurrentIndex(i)
                         break
+            cur_mm_it = self.combo_custom_mmproj.currentData()
+            self.combo_custom_mmproj.setToolTip(
+                cur_mm_it.file.filename if isinstance(cur_mm_it, AttachmentItem) else ""
+            )
+        else:
+            self.combo_custom_mmproj.setToolTip("")
 
         self.lbl_custom_mmproj_bundle.setVisible(bool(mms))
         self.combo_custom_mmproj.setVisible(len(mms) > 1)
         if len(mms) == 1:
             self.lbl_custom_mmproj_bundle.setText(t("models.dl.attach.mmproj_required", label=mms[0].label))
+            self.lbl_custom_mmproj_bundle.setToolTip(mms[0].file.filename)
         elif len(mms) > 1:
             self.lbl_custom_mmproj_bundle.setText(t("models.dl.attach.mmproj_pick"))
+            self.lbl_custom_mmproj_bundle.setToolTip("")
 
         self._update_custom_total_size_preview()
 
@@ -886,9 +996,11 @@ class ModelLibraryView(QWidget):
         if ed is None:
             return []
         mtp_data = self.combo_custom_mtp.currentData() if self.combo_custom_mtp.count() > 0 else None
+        df_data = self.combo_custom_dflash2.currentData() if self.combo_custom_dflash2.count() > 0 else None
         mm_data = self.combo_custom_mmproj.currentData() if self.combo_custom_mmproj.count() > 0 else None
         return ed.bundled_attachments(
             mtp_filename=mtp_data.file.filename if isinstance(mtp_data, AttachmentItem) else None,
+            dflash2_filename=df_data.file.filename if isinstance(df_data, AttachmentItem) else None,
             mmproj_filename=mm_data.file.filename if isinstance(mm_data, AttachmentItem) else None,
         )
 
@@ -1061,6 +1173,8 @@ class ModelLibraryView(QWidget):
             attach = []
             if m.mtp_draft_path:
                 attach.append("MTP")
+            if getattr(m, "dflash2_draft_path", None):
+                attach.append("DFlash2")
             if m.mmproj_path:
                 attach.append("mmproj")
             attach_str = ", ".join(attach) if attach else "-"
@@ -1107,6 +1221,8 @@ class ModelLibraryView(QWidget):
                 meta.append(f"MoE={info.expert_count}/{info.expert_used_count}")
         if m.mtp_draft_path:
             meta.append(f"MTP={m.mtp_draft_path}")
+        if getattr(m, "dflash2_draft_path", None):
+            meta.append(f"DFlash2={m.dflash2_draft_path}")
         if m.mmproj_path:
             meta.append(f"mmproj={m.mmproj_path}")
         if meta:
@@ -1167,6 +1283,8 @@ class ModelLibraryView(QWidget):
             prev_quant_name = prev_q.quant if prev_q is not None else ""
             prev_mtp_it = self.combo_mtp.currentData()
             prev_mtp_file = prev_mtp_it.file.filename if isinstance(prev_mtp_it, AttachmentItem) else ""
+            prev_df_it = self.combo_dflash2.currentData()
+            prev_df_file = prev_df_it.file.filename if isinstance(prev_df_it, AttachmentItem) else ""
             prev_mm_it = self.combo_mmproj.currentData()
             prev_mm_file = prev_mm_it.file.filename if isinstance(prev_mm_it, AttachmentItem) else ""
 
@@ -1197,6 +1315,12 @@ class ModelLibraryView(QWidget):
                     it = self.combo_mtp.itemData(i)
                     if isinstance(it, AttachmentItem) and it.file.filename == prev_mtp_file:
                         self.combo_mtp.setCurrentIndex(i)
+                        break
+            if self.combo_dflash2.count() > 0 and prev_df_file:
+                for i in range(self.combo_dflash2.count()):
+                    it = self.combo_dflash2.itemData(i)
+                    if isinstance(it, AttachmentItem) and it.file.filename == prev_df_file:
+                        self.combo_dflash2.setCurrentIndex(i)
                         break
             if self.combo_mmproj.count() > 0 and prev_mm_file:
                 for i in range(self.combo_mmproj.count()):

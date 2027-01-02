@@ -19,9 +19,10 @@ _MAX_HF_TREE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on HF tree API response
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHARD_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 _QUANT_TOKEN_RE = re.compile(
-    r"(?:^|[-_.])(UD-IQ[1-4]_[A-Z0-9]+|UD-Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9]+|Q[2-8]_K_[SML]|Q[2-8]_[01]|Q[2-8]_K|BF16|F16|F32)(?:$|[-_.])",
+    r"(?:^|[-_.])(INT4-Q[2-8]_[A-Z0-9]+|UD-IQ[1-4]_[A-Z0-9]+|UD-Q[2-8]_[A-Z0-9_]+|IQ[1-4]_[A-Z0-9]+|Q[2-8]_K_[SML]|Q[2-8]_[01]|Q[2-8]_K|BF16|F16|F32)(?:$|[-_.])",
     re.IGNORECASE,
 )
+_LORA_RE = re.compile(r"(?:^|[-_.])lora(?:[-_.]|$)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ class QuantVariant:
 
 @dataclass(frozen=True)
 class AttachmentItem:
-    kind: Literal["mtp", "mmproj"]
+    kind: Literal["mtp", "dflash2", "mmproj"]
     label: str
     file: CatalogFile
 
@@ -70,6 +71,10 @@ class ModelEdition:
         """Return all standalone MTP draft head attachments for this edition."""
         return [a for a in self.attachments if a.kind == "mtp"]
 
+    def dflash2_attachments(self) -> list[AttachmentItem]:
+        """Return all standalone DFlash2 speculative drafter attachments for this edition."""
+        return [a for a in self.attachments if a.kind == "dflash2"]
+
     def mmproj_attachments(self) -> list[AttachmentItem]:
         """Return all vision projector (mmproj) attachments for this edition."""
         return [a for a in self.attachments if a.kind == "mmproj"]
@@ -84,6 +89,17 @@ class ModelEdition:
                 return att
         return mtps[0]
 
+    def default_dflash2(self) -> AttachmentItem | None:
+        """Return the recommended DFlash2 drafter (prefers Q4_0 when multiple exist to keep dense 30B headroom)."""
+        dfs = self.dflash2_attachments()
+        if not dfs:
+            return None
+        for att in dfs:
+            low = f"{att.file.filename} {att.label}".lower()
+            if "q4_0" in low:
+                return att
+        return dfs[0]
+
     def default_mmproj(self) -> AttachmentItem | None:
         """Return the recommended vision projector (mmproj) attachment."""
         mms = self.mmproj_attachments()
@@ -93,9 +109,10 @@ class ModelEdition:
         self,
         *,
         mtp_filename: str | None = None,
+        dflash2_filename: str | None = None,
         mmproj_filename: str | None = None,
     ) -> list[AttachmentItem]:
-        """Always return mandatory mmproj + MTP attachments (never skips available ones)."""
+        """Always return mandatory mmproj + MTP/DFlash2 attachments (never skips available ones)."""
         out: list[AttachmentItem] = []
         mtps = self.mtp_attachments()
         if mtps:
@@ -103,6 +120,12 @@ class ModelEdition:
             if mtp_filename:
                 chosen_mtp = next((a for a in mtps if a.file.filename == mtp_filename), None)
             out.append(chosen_mtp or self.default_mtp() or mtps[0])
+        dfs = self.dflash2_attachments()
+        if dfs:
+            chosen_df = None
+            if dflash2_filename:
+                chosen_df = next((a for a in dfs if a.file.filename == dflash2_filename), None)
+            out.append(chosen_df or self.default_dflash2() or dfs[0])
         mms = self.mmproj_attachments()
         if mms:
             chosen_mm = None
@@ -166,7 +189,12 @@ def _make_multi_quant(
     )
 
 
-def _make_attach(kind: Literal["mtp", "mmproj"], label: str, remote_path: str, size_bytes: int) -> AttachmentItem:
+def _make_attach(
+    kind: Literal["mtp", "dflash2", "mmproj"],
+    label: str,
+    remote_path: str,
+    size_bytes: int,
+) -> AttachmentItem:
     return AttachmentItem(
         kind=kind,
         label=label,
@@ -439,6 +467,100 @@ CURATED_CATALOG: tuple[ModelFamily, ...] = (
             ),
         ],
     ),
+    ModelFamily(
+        id="muse-glimmer-1.5-30b",
+        name="Muse-Glimmer-1.5-30B",
+        arch_hint="muse-glimmer",
+        params_hint="Dense 30B · 52L · SWA-2048 · DFlash2",
+        is_moe=False,
+        summary_zh="Meta 稠密 30B 多模态模型，52 层局部/全局混合注意力（SWA-2048），支持 DFlash2 投机解码与视觉输入。",
+        summary_en="Meta dense 30B multimodal model (52L, 3:1 SWA-2048/global attention) with DFlash2 drafting and vision.",
+        editions=[
+            ModelEdition(
+                id="muse-glimmer-1.5-30b-official",
+                edition_kind="official",
+                label_zh="官方版 (meta-models)",
+                label_en="Official (meta-models)",
+                repo_id="meta-models/Muse-Glimmer-1.5-30B-GGUF",
+                subdir_name="Muse-Glimmer-1.5-30B-Official",
+                summary_zh="Meta 官方发布的 INT4-Q4_K 量化主模型，配套 INT4 DFlash2 草稿模型与 INT4 视觉投影。",
+                summary_en="Official Meta INT4-Q4_K GGUF with paired INT4 DFlash2 drafter and INT4 vision projector.",
+                quants=[
+                    _make_single_quant(
+                        "INT4-Q4_K",
+                        "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                        15_686_273_440,
+                        recommended=True,
+                    ),
+                ],
+                attachments=[
+                    _make_attach(
+                        "dflash2",
+                        "DFlash2 INT4-Q4_K (1.75 GiB)",
+                        "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                        1_883_980_192,
+                    ),
+                    _make_attach(
+                        "mmproj",
+                        "mmproj INT4 (1.55 GiB)",
+                        "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+                        1_664_293_760,
+                    ),
+                ],
+            ),
+            ModelEdition(
+                id="muse-glimmer-1.5-30b-uncensored",
+                edition_kind="uncensored",
+                label_zh="去审核版 (AtomicChat)",
+                label_en="Uncensored (AtomicChat)",
+                repo_id="AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+                subdir_name="Muse-Glimmer-1.5-30B-Uncensored",
+                summary_zh="AtomicChat 社区去审核版，提供 IQ2 至 Q8 多档量化，配套可选 Q4_0/Q8_0 DFlash2 与 BF16/F16 视觉投影。",
+                summary_en="AtomicChat uncensored edition with IQ2–Q8 quants plus selectable Q4_0/Q8_0 DFlash2 and BF16/F16 mmproj.",
+                quants=[
+                    _make_single_quant("Q4_K_M", "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", 16_935_316_192, recommended=True),
+                    _make_single_quant("Q5_K_M", "Muse-Glimmer-1.5-30B-Uncensored-Q5_K_M.gguf", 19_811_400_416),
+                    _make_single_quant("Q6_K", "Muse-Glimmer-1.5-30B-Uncensored-Q6_K.gguf", 22_867_239_904),
+                    _make_single_quant("Q8_0", "Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf", 29_612_982_752),
+                    _make_single_quant("IQ4_XS", "Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", 15_218_454_464),
+                    _make_single_quant("Q3_K_M", "Muse-Glimmer-1.5-30B-Uncensored-Q3_K_M.gguf", 13_680_542_176),
+                    _make_single_quant("IQ3_S", "Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf", 12_524_102_336),
+                    _make_single_quant("IQ3_XXS", "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf", 11_142_406_592),
+                    _make_single_quant("Q2_K", "Muse-Glimmer-1.5-30B-Uncensored-Q2_K.gguf", 10_686_723_520),
+                    _make_single_quant("IQ2_M", "Muse-Glimmer-1.5-30B-Uncensored-IQ2_M.gguf", 9_845_178_816),
+                    _make_single_quant("IQ2_S", "Muse-Glimmer-1.5-30B-Uncensored-IQ2_S.gguf", 9_130_803_648),
+                    _make_single_quant("IQ2_XS", "Muse-Glimmer-1.5-30B-Uncensored-IQ2_XS.gguf", 8_713_868_480),
+                    _make_single_quant("IQ2_XXS", "Muse-Glimmer-1.5-30B-Uncensored-IQ2_XXS.gguf", 7_955_190_976),
+                ],
+                attachments=[
+                    _make_attach(
+                        "dflash2",
+                        "DFlash2 Q4_0 (1.47 GiB)",
+                        "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+                        1_573_620_736,
+                    ),
+                    _make_attach(
+                        "dflash2",
+                        "DFlash2 Q8_0 (2.76 GiB)",
+                        "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                        2_959_526_912,
+                    ),
+                    _make_attach(
+                        "mmproj",
+                        "mmproj BF16 (3.59 GiB)",
+                        "mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf",
+                        3_852_786_720,
+                    ),
+                    _make_attach(
+                        "mmproj",
+                        "mmproj F16 (3.58 GiB)",
+                        "mmproj-Muse-Glimmer-1.5-30B-Uncensored-F16.gguf",
+                        3_849_174_048,
+                    ),
+                ],
+            ),
+        ],
+    ),
 )
 
 
@@ -536,20 +658,37 @@ def parse_hf_tree_edition(repo_id: str, tree_items: list[dict[str, object]]) -> 
         cf = CatalogFile(remote_path=raw_path, filename=filename, size_bytes=size)
 
         low = filename.lower()
+        if _LORA_RE.search(low):
+            continue
         if low.startswith("mmproj") or "-mmproj" in low:
+            q_short = _extract_quant_label(filename)
+            short_lbl = f"mmproj {q_short} ({_format_size_short(size)})" if q_short != filename.rsplit(".", 1)[0].upper() else f"mmproj ({_format_size_short(size)})"
             attachments.append(
                 AttachmentItem(
                     kind="mmproj",
-                    label=f"mmproj · {filename} ({_format_size_short(size)})",
+                    label=short_lbl,
+                    file=cf,
+                )
+            )
+            continue
+        if low.startswith(("dflash-", "dflash_", "dflash2-", "dflash2_")):
+            q_short = _extract_quant_label(filename)
+            short_lbl = f"DFlash2 {q_short} ({_format_size_short(size)})" if q_short != filename.rsplit(".", 1)[0].upper() else f"DFlash2 ({_format_size_short(size)})"
+            attachments.append(
+                AttachmentItem(
+                    kind="dflash2",
+                    label=short_lbl,
                     file=cf,
                 )
             )
             continue
         if low.startswith("mtp-") or low.startswith("mtp_"):
+            q_short = _extract_quant_label(filename)
+            short_lbl = f"MTP {q_short} ({_format_size_short(size)})" if q_short != filename.rsplit(".", 1)[0].upper() else f"MTP ({_format_size_short(size)})"
             attachments.append(
                 AttachmentItem(
                     kind="mtp",
-                    label=f"MTP · {filename} ({_format_size_short(size)})",
+                    label=short_lbl,
                     file=cf,
                 )
             )

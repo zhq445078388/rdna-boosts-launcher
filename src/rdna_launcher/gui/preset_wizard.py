@@ -319,6 +319,8 @@ def format_budget_breakdowns(
     extra_parts: list[str] = []
     if budget.mtp_overhead_mib > 0:
         extra_parts.append(f"MTP {budget.mtp_overhead_mib / 1024.0:.2f} GiB")
+    if getattr(budget, "dflash2_overhead_mib", 0) > 0:
+        extra_parts.append(f"DFlash2 {budget.dflash2_overhead_mib / 1024.0:.2f} GiB")
     if budget.mmproj_overhead_mib > 0:
         extra_parts.append(f"mmproj {budget.mmproj_overhead_mib / 1024.0:.2f} GiB")
     extra_txt = (" · " + " · ".join(extra_parts)) if extra_parts else ""
@@ -1133,7 +1135,9 @@ class PresetWizardDialog(QDialog):
         self.lbl_feat_group.setObjectName("accentLabel")
         fl.addWidget(self.lbl_feat_group)
 
-        mtp_row = QHBoxLayout()
+        self.row_mtp = QWidget()
+        mtp_row = QHBoxLayout(self.row_mtp)
+        mtp_row.setContentsMargins(0, 0, 0, 0)
         mtp_row.setSpacing(12)
         self.chk_mtp = QCheckBox()
         self.chk_mtp.toggled.connect(lambda _: self._refresh_step3_live_budget())
@@ -1143,7 +1147,22 @@ class PresetWizardDialog(QDialog):
         mtp_row.addWidget(self.chk_mtp)
         mtp_row.addWidget(self.lbl_mtp_hint)
         mtp_row.addStretch(1)
-        fl.addLayout(mtp_row)
+        fl.addWidget(self.row_mtp)
+
+        self.row_dflash2 = QWidget()
+        df_row = QHBoxLayout(self.row_dflash2)
+        df_row.setContentsMargins(0, 0, 0, 0)
+        df_row.setSpacing(12)
+        self.chk_dflash2 = QCheckBox()
+        self.chk_dflash2.toggled.connect(lambda _: self._refresh_step3_live_budget())
+        self.lbl_dflash2_hint = QLabel()
+        self.lbl_dflash2_hint.setObjectName("mutedLabel")
+        self.lbl_dflash2_hint.setWordWrap(False)
+        df_row.addWidget(self.chk_dflash2)
+        df_row.addWidget(self.lbl_dflash2_hint)
+        df_row.addStretch(1)
+        self.row_dflash2.setVisible(False)
+        fl.addWidget(self.row_dflash2)
 
         mm_row = QHBoxLayout()
         mm_row.setSpacing(12)
@@ -1705,7 +1724,9 @@ class PresetWizardDialog(QDialog):
         badges: list[str] = []
         if m.mmproj_path:
             badges.append("mmproj")
-        if m.mtp_draft_path or (m.info and m.info.nextn_predict_layers > 0):
+        if getattr(m, "dflash2_draft_path", None):
+            badges.append("DFlash2")
+        elif m.mtp_draft_path or (m.info and m.info.nextn_predict_layers > 0):
             badges.append("MTP")
         self.lbl_selected_model_badges.setText(" · ".join(badges) if badges else "—")
 
@@ -1733,11 +1754,17 @@ class PresetWizardDialog(QDialog):
         if m is not None and (force_name or not self._name_edited_by_user):
             self.edit_name.setText(self._default_name_for_model(m))
 
+        has_dflash2_draft = bool(m and getattr(m, "dflash2_draft_path", None))
         has_mtp_draft = bool(m and m.mtp_draft_path)
         has_nextn = bool(m and m.info and m.info.nextn_predict_layers > 0)
         has_mmproj = bool(m and m.mmproj_path)
 
-        self.chk_mtp.setChecked(has_mtp_draft or has_nextn)
+        show_dflash2 = has_dflash2_draft
+        show_mtp = not show_dflash2 or has_mtp_draft or has_nextn
+        self.row_dflash2.setVisible(show_dflash2)
+        self.row_mtp.setVisible(show_mtp)
+        self.chk_dflash2.setChecked(has_dflash2_draft)
+        self.chk_mtp.setChecked((has_mtp_draft or has_nextn) and not has_dflash2_draft)
         self.chk_mmproj.setChecked(has_mmproj)
         self.chk_mmproj.setEnabled(has_mmproj)
         self._sync_mmproj_host_row()
@@ -1764,6 +1791,13 @@ class PresetWizardDialog(QDialog):
             self.lbl_mtp_hint.setText(t("pwiz.step3.mtp_hint_builtin"))
         else:
             self.lbl_mtp_hint.setText(t("pwiz.step3.mtp_hint_none"))
+
+        if m and getattr(m, "dflash2_draft_path", None):
+            self.lbl_dflash2_hint.setText(
+                t("pwiz.step3.dflash2_hint_draft", name=Path(str(m.dflash2_draft_path)).name)
+            )
+        else:
+            self.lbl_dflash2_hint.setText(t("pwiz.step3.dflash2_hint_none"))
 
         if m and m.mmproj_path:
             self.lbl_mmproj_hint.setText(t("pwiz.step3.mmproj_hint_found", name=Path(str(m.mmproj_path)).name))
@@ -1895,6 +1929,9 @@ class PresetWizardDialog(QDialog):
         chosen = set(self.selected_device_indices())
         active_devs = [d for d in self._hip_devices if d.index in chosen] if chosen else list(self._hip_devices)
         n_slots = int(self.spin_np.value())
+        df_path = str(m.dflash2_draft_path) if getattr(m, "dflash2_draft_path", None) else ""
+        use_df = bool(self.chk_dflash2.isChecked() and df_path)
+        use_mtp = bool(self.chk_mtp.isChecked() and not use_df)
         cfg = LaunchConfig(
             model_path=str(m.primary_path),
             selected_devices=sorted(d.index for d in active_devs),
@@ -1905,8 +1942,10 @@ class PresetWizardDialog(QDialog):
             n_parallel=n_slots,
             kv_unified=bool(self.chk_kv_unified.isChecked() and n_slots > 1),
             kv_attendance_pool=bool(self.chk_kv_pool.isChecked()),
-            use_mtp=bool(self.chk_mtp.isChecked()),
+            use_mtp=use_mtp,
             mtp_draft_path=str(m.mtp_draft_path) if m.mtp_draft_path else "",
+            use_dflash2=use_df,
+            dflash2_draft_path=df_path if use_df else "",
             use_mmproj=bool(self.chk_mmproj.isChecked() and m.mmproj_path),
             mmproj_path=str(m.mmproj_path) if m.mmproj_path else "",
             mmproj_host_weights=self._mmproj_host_effective(),
@@ -2113,7 +2152,9 @@ class PresetWizardDialog(QDialog):
 
         heatmap_mode = "on" if is_moe else "off"
         heatmap_dir = self._default_heatmap_dir if is_moe else ""
-        use_mtp = bool(self.chk_mtp.isChecked())
+        df_path = str(m.dflash2_draft_path) if (m and getattr(m, "dflash2_draft_path", None)) else ""
+        use_dflash2 = bool(self.chk_dflash2.isChecked() and df_path)
+        use_mtp = bool(self.chk_mtp.isChecked() and not use_dflash2)
         mtp_path = str(m.mtp_draft_path) if (m and m.mtp_draft_path) else ""
         use_mmproj = bool(self.chk_mmproj.isChecked() and m and m.mmproj_path)
         mmproj_path = str(m.mmproj_path) if (use_mmproj and m and m.mmproj_path) else ""
@@ -2136,6 +2177,10 @@ class PresetWizardDialog(QDialog):
             "use_mtp": use_mtp,
             "mtp_adaptive": True,
             "mtp_draft_path": mtp_path,
+            "use_dflash2": use_dflash2,
+            "dflash2_draft_path": df_path if use_dflash2 else "",
+            "dflash2_n_max": 0,
+            "auto_dflash2": use_dflash2,
             "use_mmproj": use_mmproj,
             "mmproj_path": mmproj_path,
             "mmproj_host_weights": bool(use_mmproj and self._mmproj_host_effective()),
@@ -2166,6 +2211,9 @@ class PresetWizardDialog(QDialog):
             use_mtp=bool(cfg["use_mtp"]),
             mtp_adaptive=bool(cfg["mtp_adaptive"]),
             mtp_draft_path=cfg["mtp_draft_path"],
+            use_dflash2=bool(cfg.get("use_dflash2", False)),
+            dflash2_draft_path=str(cfg.get("dflash2_draft_path") or ""),
+            dflash2_n_max=int(cfg.get("dflash2_n_max") or 0),
             use_mmproj=bool(cfg["use_mmproj"]),
             mmproj_path=cfg["mmproj_path"],
             mmproj_host_weights=bool(cfg.get("mmproj_host_weights", False)),
@@ -2425,6 +2473,8 @@ class PresetWizardDialog(QDialog):
         self.lbl_feat_group.setText(t("pwiz.step3.feat_group"))
         self.chk_mtp.setText(t("pwiz.step3.mtp_label"))
         self.chk_mtp.setToolTip(t("pwiz.step3.mtp.tip"))
+        self.chk_dflash2.setText(t("pwiz.step3.dflash2_label"))
+        self.chk_dflash2.setToolTip(t("pwiz.step3.dflash2.tip"))
         self.chk_mmproj.setText(t("pwiz.step3.mmproj_label"))
         self.chk_mmproj.setToolTip(t("pwiz.step3.mmproj.tip"))
         mmh_mib = CalibrationConstants().mmproj_host_weights_vram_mib

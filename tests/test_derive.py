@@ -62,25 +62,39 @@ def _dense_model(size_gib: float = 16.0) -> GgufInfo:
     )
 
 
+def _write_clip_stub(path: Path) -> Path:
+    import struct
+
+    key = b"general.architecture"
+    val = b"clip"
+    kv = struct.pack("<Q", len(key)) + key + struct.pack("<I", 8) + struct.pack("<Q", len(val)) + val
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + kv)
+    return path
+
+
 class TestDeriveEngine(unittest.TestCase):
     def test_single_gpu_spill_lme_auto_no_host_experts_pool_and_heatmap_env(self) -> None:
         # P0-1, P0-2, P0-3 regression test
-        cfg = LaunchConfig(
-            model_path="moe.gguf",
-            preset="single_gpu_spill",
-            context_size=32768,
-            kv_quant="q8_0",
-            use_mtp=True,
-            mtp_adaptive=True,
-            mtp_draft_path="mtp.gguf",
-            use_mmproj=True,
-            mmproj_path="mmproj.gguf",
-            host_experts_pool=True,  # legacy deprecated flag must NOT emit --host-experts pool
-            moe_heatmap_mode="on",
-            moe_heatmap_dir="C:/heatmaps",
-            moe_expert_seed="lazy",
-        )
-        plan = derive_launch_plan(cfg, [_r9700(0)], _moe_model(48.0), host_ram_available_mib=65536)
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            mm_stub = _write_clip_stub(Path(td) / "mmproj.gguf")
+            cfg = LaunchConfig(
+                model_path="moe.gguf",
+                preset="single_gpu_spill",
+                context_size=32768,
+                kv_quant="q8_0",
+                use_mtp=True,
+                mtp_adaptive=True,
+                mtp_draft_path="mtp.gguf",
+                use_mmproj=True,
+                mmproj_path=str(mm_stub),
+                host_experts_pool=True,  # legacy deprecated flag must NOT emit --host-experts pool
+                moe_heatmap_mode="on",
+                moe_heatmap_dir="C:/heatmaps",
+                moe_expert_seed="lazy",
+            )
+            plan = derive_launch_plan(cfg, [_r9700(0)], _moe_model(48.0), host_ram_available_mib=65536)
         self.assertNotIn("-sm", plan.argv)
         self.assertIn("-cmoe", plan.argv)
         self.assertIn("-lme", plan.argv)
@@ -807,85 +821,88 @@ class TestDeriveEngine(unittest.TestCase):
             self.assertNotIn("moe_expert_heatmap", p_ci.env)
 
     def test_mmproj_host_weights_argv_and_vram_reduction(self) -> None:
+        import tempfile
         from rdna_launcher.derive.calibration import CalibrationConstants
 
-        # Model sized right near usable VRAM (~31744 MiB on single R9700) so 900 MiB mmproj
-        # triggers oom_risk when on GPU, but PR #647 measured 320 MiB VRAM reserve fits in full_vram!
-        near_full = _dense_model(29.0)  # ~29696 MiB + ~1280 MiB scratch + ~104 MiB KV
-        cfg_gpu = LaunchConfig(
-            model_path="dense.gguf",
-            preset="full_vram_fast",
-            context_size=2048,
-            kv_quant="k8v4",
-            use_mmproj=True,
-            mmproj_path="mmproj.gguf",
-            mmproj_host_weights=False,
-        )
-        plan_gpu = derive_launch_plan(cfg_gpu, [_r9700(0)], near_full)
-        self.assertIn("--mmproj", plan_gpu.argv)
-        self.assertNotIn("--mmproj-host-weights", plan_gpu.argv)
-        self.assertEqual(plan_gpu.budget.mmproj_overhead_mib, 900)
-        self.assertEqual(plan_gpu.budget.mmproj_host_mib, 0)
-        self.assertEqual(plan_gpu.budget.fit_mode, "oom_risk")
-
-        cfg_host = LaunchConfig(
-            model_path="dense.gguf",
-            preset="full_vram_fast",
-            context_size=2048,
-            kv_quant="k8v4",
-            use_mmproj=True,
-            mmproj_path="mmproj.gguf",
-            mmproj_host_weights=True,
-        )
-        plan_host = derive_launch_plan(cfg_host, [_r9700(0)], near_full, host_ram_available_mib=16 * 1024)
-        self.assertIn("--mmproj", plan_host.argv)
-        self.assertIn("--mmproj-host-weights", plan_host.argv)
-        self.assertEqual(plan_host.budget.mmproj_overhead_mib, 320)
-        self.assertEqual(plan_host.budget.mmproj_host_mib, 580)
-        self.assertEqual(plan_host.budget.fit_mode, "full_vram")
-        self.assertFalse(plan_host.budget.host_ram_overflow)
-        self.assertTrue(any(n.flag == "--mmproj-host-weights" for n in plan_host.notes))
-
-        # Tight host RAM (< mmproj_host_mib=580 MiB) flips host_ram_overflow & fit_mode="oom_risk"
-        plan_tight_ram = derive_launch_plan(
-            LaunchConfig(
+        with tempfile.TemporaryDirectory() as td:
+            mm_stub = str(_write_clip_stub(Path(td) / "mmproj.gguf"))
+            # Model sized right near usable VRAM (~31744 MiB on single R9700) so 900 MiB mmproj
+            # triggers oom_risk when on GPU, but PR #647 measured 320 MiB VRAM reserve fits in full_vram!
+            near_full = _dense_model(29.0)  # ~29696 MiB + ~1280 MiB scratch + ~104 MiB KV
+            cfg_gpu = LaunchConfig(
                 model_path="dense.gguf",
                 preset="full_vram_fast",
                 context_size=2048,
                 kv_quant="k8v4",
                 use_mmproj=True,
-                mmproj_path="mmproj.gguf",
+                mmproj_path=mm_stub,
+                mmproj_host_weights=False,
+            )
+            plan_gpu = derive_launch_plan(cfg_gpu, [_r9700(0)], near_full)
+            self.assertIn("--mmproj", plan_gpu.argv)
+            self.assertNotIn("--mmproj-host-weights", plan_gpu.argv)
+            self.assertEqual(plan_gpu.budget.mmproj_overhead_mib, 900)
+            self.assertEqual(plan_gpu.budget.mmproj_host_mib, 0)
+            self.assertEqual(plan_gpu.budget.fit_mode, "oom_risk")
+
+            cfg_host = LaunchConfig(
+                model_path="dense.gguf",
+                preset="full_vram_fast",
+                context_size=2048,
+                kv_quant="k8v4",
+                use_mmproj=True,
+                mmproj_path=mm_stub,
                 mmproj_host_weights=True,
-            ),
-            [_r9700(0)],
-            _dense_model(12.0),
-            host_ram_available_mib=500,
-        )
-        self.assertEqual(plan_tight_ram.budget.mmproj_host_mib, 580)
-        self.assertTrue(plan_tight_ram.budget.host_ram_overflow)
-        self.assertTrue(plan_tight_ram.budget.wddm_shared_risk)
-        self.assertEqual(plan_tight_ram.budget.fit_mode, "oom_risk")
-        self.assertTrue(any("mmproj host 580 MiB" in w for w in plan_tight_ram.warnings))
+            )
+            plan_host = derive_launch_plan(cfg_host, [_r9700(0)], near_full, host_ram_available_mib=16 * 1024)
+            self.assertIn("--mmproj", plan_host.argv)
+            self.assertIn("--mmproj-host-weights", plan_host.argv)
+            self.assertEqual(plan_host.budget.mmproj_overhead_mib, 320)
+            self.assertEqual(plan_host.budget.mmproj_host_mib, 580)
+            self.assertEqual(plan_host.budget.fit_mode, "full_vram")
+            self.assertFalse(plan_host.budget.host_ram_overflow)
+            self.assertTrue(any(n.flag == "--mmproj-host-weights" for n in plan_host.notes))
 
-        # Tiny projector never inflates above mmproj_default_mib; zero calibration never says "~0 MiB VRAM"
-        plan_tiny = derive_launch_plan(
-            cfg_host,
-            [_r9700(0)],
-            _dense_model(12.0),
-            cal=CalibrationConstants(mmproj_default_mib=128),
-        )
-        self.assertEqual(plan_tiny.budget.mmproj_overhead_mib, 128)
-        self.assertEqual(plan_tiny.budget.mmproj_host_mib, 0)
+            # Tight host RAM (< mmproj_host_mib=580 MiB) flips host_ram_overflow & fit_mode="oom_risk"
+            plan_tight_ram = derive_launch_plan(
+                LaunchConfig(
+                    model_path="dense.gguf",
+                    preset="full_vram_fast",
+                    context_size=2048,
+                    kv_quant="k8v4",
+                    use_mmproj=True,
+                    mmproj_path=mm_stub,
+                    mmproj_host_weights=True,
+                ),
+                [_r9700(0)],
+                _dense_model(12.0),
+                host_ram_available_mib=500,
+            )
+            self.assertEqual(plan_tight_ram.budget.mmproj_host_mib, 580)
+            self.assertTrue(plan_tight_ram.budget.host_ram_overflow)
+            self.assertTrue(plan_tight_ram.budget.wddm_shared_risk)
+            self.assertEqual(plan_tight_ram.budget.fit_mode, "oom_risk")
+            self.assertTrue(any("mmproj host 580 MiB" in w for w in plan_tight_ram.warnings))
 
-        plan_zero = derive_launch_plan(
-            cfg_host,
-            [_r9700(0)],
-            _dense_model(12.0),
-            cal=CalibrationConstants(mmproj_default_mib=0),
-        )
-        mm_note = next(n for n in plan_zero.notes if n.flag == "--mmproj-host-weights")
-        self.assertNotIn("~0 MiB", mm_note.reason_en)
-        self.assertNotIn("0 MiB", mm_note.reason_zh)
+            # Tiny projector never inflates above mmproj_default_mib; zero calibration never says "~0 MiB VRAM"
+            plan_tiny = derive_launch_plan(
+                cfg_host,
+                [_r9700(0)],
+                _dense_model(12.0),
+                cal=CalibrationConstants(mmproj_default_mib=128),
+            )
+            self.assertEqual(plan_tiny.budget.mmproj_overhead_mib, 128)
+            self.assertEqual(plan_tiny.budget.mmproj_host_mib, 0)
+
+            plan_zero = derive_launch_plan(
+                cfg_host,
+                [_r9700(0)],
+                _dense_model(12.0),
+                cal=CalibrationConstants(mmproj_default_mib=0),
+            )
+            mm_note = next(n for n in plan_zero.notes if n.flag == "--mmproj-host-weights")
+            self.assertNotIn("~0 MiB", mm_note.reason_en)
+            self.assertNotIn("0 MiB", mm_note.reason_zh)
 
     def test_kv_window_valid_auto_invalid_and_attendance_pool_warning(self) -> None:
         # Valid integer

@@ -29,6 +29,15 @@ from rdna_launcher.models.library import ModelEntry
 from rdna_launcher.paths import LauncherPaths
 
 
+def _write_clip_stub(path: Path) -> None:
+    import struct
+
+    key = b"general.architecture"
+    val = b"clip"
+    kv = struct.pack("<Q", len(key)) + key + struct.pack("<I", 8) + struct.pack("<Q", len(val)) + val
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + kv)
+
+
 def _make_sample_model(tmp_dir: Path) -> ModelEntry:
     model_path = tmp_dir / "Qwen3-235B-A22B-Q4_K_M.gguf"
     model_path.write_bytes(b"")
@@ -676,6 +685,7 @@ class TestNativeGui(unittest.TestCase):
                 # P1-2: PresetEditorDialog preserves auto_mtp=True w/ use_mtp=False & custom draft,
                 # unmatched model_path, and saved custom mmproj_path
                 custom_mm = str(tmp / "custom-mmproj.gguf")
+                _write_clip_stub(Path(custom_mm))
                 custom_mtp = str(tmp / "custom-mtp.gguf")
                 unmatched = str(tmp / "missing-model.gguf")
                 ed_preset = LauncherPreset(
@@ -2551,7 +2561,7 @@ class TestNativeGui(unittest.TestCase):
                 ]
                 model = _make_sample_model(tmp)
                 mm_path = str(tmp / "mmproj.gguf")
-                Path(mm_path).write_bytes(b"")
+                _write_clip_stub(Path(mm_path))
                 vr = win.view_run
                 vr.set_devices(devices)
                 vr.set_models([model])
@@ -2623,7 +2633,7 @@ class TestNativeGui(unittest.TestCase):
     def _vision_model(tmp: Path) -> ModelEntry:
         model = _make_sample_model(tmp)
         mm = tmp / "mmproj-Qwen3-235B-f16.gguf"
-        mm.write_bytes(b"")
+        _write_clip_stub(mm)
         model.mmproj_path = mm  # type: ignore[assignment]
         return model
 

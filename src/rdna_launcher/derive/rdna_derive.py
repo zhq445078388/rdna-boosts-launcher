@@ -7,7 +7,12 @@ import re
 
 from ..hardware.devices import HipDevice
 from ..models.gguf import GgufInfo
-from .budget import estimate_vram_budget
+from .budget import (
+    estimate_vram_budget,
+    validate_dflash2_draft_path,
+    validate_mmproj_path_if_present,
+    validate_mtp_draft_path,
+)
 from .calibration import CalibrationConstants, resolve_kv_pair
 from .resolve import apply_preset, compute_tensor_split_weights, normalize_devices, recommended_split_mode
 from .types import DerivedPlan, FlagExplanation, LaunchConfig
@@ -286,6 +291,13 @@ def derive_launch_plan(
         ):
             use_cmoe = True
 
+    if (use_cmoe or use_ncmoe) and model is not None and not model.is_moe:
+        warnings.append(
+            f"MoE offload mode ({'cmoe' if use_cmoe else 'ncmoe'}) ignored for dense model ({model.architecture or model.name})."
+        )
+        use_cmoe = False
+        use_ncmoe = False
+
     if use_ncmoe and resolved.n_cpu_moe is not None:
         argv += ["-ncmoe", str(int(resolved.n_cpu_moe))]
         _note(
@@ -489,67 +501,114 @@ def derive_launch_plan(
                         f"Explicitly set TOTAL MoE expert cache budget to {cache_mib} MiB across {n_devs} active device(s) (divided proportionally across host-expert devices; each device requires >= 64 MiB).",
                     )
 
-    # MTP speculative decoding
-    if resolved.use_mtp and resolved.mtp_draft_path:
-        spec_type = "draft-mtp-adaptive" if resolved.mtp_adaptive else "draft-mtp"
-        argv += ["--spec-type", spec_type, "-md", resolved.mtp_draft_path]
-        _note(
-            "--spec-type/-md",
-            spec_type,
-            f"启用 MTP 投机解码（{spec_type}）并挂载独立草稿模型。",
-            f"Enable MTP speculative decoding ({spec_type}) with standalone draft model.",
-        )
-        vocab_limit = int(resolved.mtp_vocab_limit or 0)
-        if vocab_limit > 0:
-            argv += ["--spec-draft-mtp-vocab", str(vocab_limit)]
+    # Speculative decoding: DFlash2 (explicit, validated) or MTP (mutually exclusive)
+    dflash2_emitted = False
+    if resolved.use_dflash2:
+        df_ok, df_err = validate_dflash2_draft_path(resolved.dflash2_draft_path)
+        if df_ok:
+            dflash2_emitted = True
+            argv += ["--spec-type", "draft-dflash2", "-md", resolved.dflash2_draft_path]
             _note(
-                "--spec-draft-mtp-vocab",
-                str(vocab_limit),
-                f"限制 MTP 草稿头词表至多 {vocab_limit} 行（默认启用均衡子集；仅当 LLAMA_MTP_VOCAB_BALANCED=0 时退回旧版 id < {vocab_limit} 前缀规则，上游 r623+ #624）。",
-                f"Limit MTP draft head vocabulary to up to {vocab_limit} rows (script-balanced subset by default; legacy id < {vocab_limit} prefix only when LLAMA_MTP_VOCAB_BALANCED=0; upstream r623+ #624).",
+                "--spec-type/-md",
+                "draft-dflash2",
+                "启用 DFlash2 投机解码（draft-dflash2）并挂载已校验的草稿模型。",
+                "Enable DFlash2 speculative decoding (draft-dflash2) with validated draft model.",
             )
-        if resolved.mtp_vocab_balanced is False:
-            env["LLAMA_MTP_VOCAB_BALANCED"] = "0"
+            n_max_raw = int(resolved.dflash2_n_max or 0)
+            if n_max_raw > 0:
+                if n_max_raw > 15:
+                    warnings.append(
+                        f"dflash2_n_max={n_max_raw} exceeds upstream maximum of 15; clamping --spec-draft-n-max to 15."
+                    )
+                    n_max_raw = 15
+                argv += ["--spec-draft-n-max", str(n_max_raw)]
+                _note(
+                    "--spec-draft-n-max",
+                    str(n_max_raw),
+                    f"设置 DFlash2 最大草稿步数为 {n_max_raw}（不使用已移除的 --draft-max）。",
+                    f"Set DFlash2 max draft tokens to {n_max_raw} (never emits removed --draft-max).",
+                )
+            if resolved.use_mtp:
+                warnings.append(
+                    "Both DFlash2 and MTP were enabled; DFlash2 takes precedence and MTP flags were skipped to avoid duplicate --spec-type/-md."
+                )
+        else:
+            warnings.append(
+                f"DFlash2 disabled (falling back cleanly without draft model): {df_err}"
+            )
+
+    if not dflash2_emitted and resolved.use_mtp and resolved.mtp_draft_path:
+        mtp_ok, mtp_err = validate_mtp_draft_path(resolved.mtp_draft_path)
+        if not mtp_ok:
+            warnings.append(
+                f"MTP disabled (falling back cleanly without draft model): {mtp_err}"
+            )
+        else:
+            spec_type = "draft-mtp-adaptive" if resolved.mtp_adaptive else "draft-mtp"
+            argv += ["--spec-type", spec_type, "-md", resolved.mtp_draft_path]
             _note(
-                "LLAMA_MTP_VOCAB_BALANCED",
-                "0",
-                "关闭 MTP 词表均衡分配（上游默认 1）。",
-                "Disable balanced MTP draft vocabulary partitioning (upstream default 1).",
+                "--spec-type/-md",
+                spec_type,
+                f"启用 MTP 投机解码（{spec_type}）并挂载独立草稿模型。",
+                f"Enable MTP speculative decoding ({spec_type}) with standalone draft model.",
             )
-        if resolved.mtp_vocab_fallback is False:
-            env["LLAMA_MTP_VOCAB_FALLBACK"] = "0"
-            _note(
-                "LLAMA_MTP_VOCAB_FALLBACK",
-                "0",
-                "关闭 MTP 词表截断未命中时的完整词表回退（上游默认 1）。",
-                "Disable full-vocab fallback on MTP truncated-vocab miss (upstream default 1).",
-            )
+            vocab_limit = int(resolved.mtp_vocab_limit or 0)
+            if vocab_limit > 0:
+                argv += ["--spec-draft-mtp-vocab", str(vocab_limit)]
+                _note(
+                    "--spec-draft-mtp-vocab",
+                    str(vocab_limit),
+                    f"限制 MTP 草稿头词表至多 {vocab_limit} 行（默认启用均衡子集；仅当 LLAMA_MTP_VOCAB_BALANCED=0 时退回旧版 id < {vocab_limit} 前缀规则，上游 r623+ #624）。",
+                    f"Limit MTP draft head vocabulary to up to {vocab_limit} rows (script-balanced subset by default; legacy id < {vocab_limit} prefix only when LLAMA_MTP_VOCAB_BALANCED=0; upstream r623+ #624).",
+                )
+            if resolved.mtp_vocab_balanced is False:
+                env["LLAMA_MTP_VOCAB_BALANCED"] = "0"
+                _note(
+                    "LLAMA_MTP_VOCAB_BALANCED",
+                    "0",
+                    "关闭 MTP 词表均衡分配（上游默认 1）。",
+                    "Disable balanced MTP draft vocabulary partitioning (upstream default 1).",
+                )
+            if resolved.mtp_vocab_fallback is False:
+                env["LLAMA_MTP_VOCAB_FALLBACK"] = "0"
+                _note(
+                    "LLAMA_MTP_VOCAB_FALLBACK",
+                    "0",
+                    "关闭 MTP 词表截断未命中时的完整词表回退（上游默认 1）。",
+                    "Disable full-vocab fallback on MTP truncated-vocab miss (upstream default 1).",
+                )
 
     # Vision projector
     if resolved.use_mmproj and resolved.mmproj_path:
-        argv += ["--mmproj", resolved.mmproj_path]
-        _note(
-            "--mmproj",
-            resolved.mmproj_path,
-            "挂载视觉投影权重（mmproj）以启用多模态输入。",
-            "Attach vision projector (mmproj) for multimodal input.",
-        )
-        if resolved.mmproj_host_weights:
-            argv.append("--mmproj-host-weights")
-            if budget.mmproj_overhead_mib > 0:
-                _note(
-                    "--mmproj-host-weights",
-                    "enabled",
-                    f"将视觉投影权重驻留系统内存，显存仅保留约 {budget.mmproj_overhead_mib} MiB 用于暂存/归一化与工作区（PR #647 / 上游 r641+）。",
-                    f"Keep vision projector weights in host RAM, reserving ~{budget.mmproj_overhead_mib} MiB VRAM for staging/norm/bias/workspace (PR #647 / upstream r641+).",
-                )
-            else:
-                _note(
-                    "--mmproj-host-weights",
-                    "enabled",
-                    "将视觉投影权重驻留系统内存，以降低显存占用（PR #647 / 上游 r641+）。",
-                    "Keep vision projector weights in host RAM to reduce VRAM usage (PR #647 / upstream r641+).",
-                )
+        mm_ok, mm_err = validate_mmproj_path_if_present(resolved.mmproj_path)
+        if not mm_ok:
+            warnings.append(
+                f"Vision projector (--mmproj) skipped (falling back to text-only): {mm_err}"
+            )
+        else:
+            argv += ["--mmproj", resolved.mmproj_path]
+            _note(
+                "--mmproj",
+                resolved.mmproj_path,
+                "挂载视觉投影权重（mmproj）以启用多模态输入。",
+                "Attach vision projector (mmproj) for multimodal input.",
+            )
+            if resolved.mmproj_host_weights:
+                argv.append("--mmproj-host-weights")
+                if budget.mmproj_overhead_mib > 0:
+                    _note(
+                        "--mmproj-host-weights",
+                        "enabled",
+                        f"将视觉投影权重驻留系统内存，显存仅保留约 {budget.mmproj_overhead_mib} MiB 用于暂存/归一化与工作区（PR #647 / 上游 r641+）。",
+                        f"Keep vision projector weights in host RAM, reserving ~{budget.mmproj_overhead_mib} MiB VRAM for staging/norm/bias/workspace (PR #647 / upstream r641+).",
+                    )
+                else:
+                    _note(
+                        "--mmproj-host-weights",
+                        "enabled",
+                        "将视觉投影权重驻留系统内存，以降低显存占用（PR #647 / 上游 r641+）。",
+                        "Keep vision projector weights in host RAM to reduce VRAM usage (PR #647 / upstream r641+).",
+                    )
 
     # Extra raw arguments
     if resolved.extra_args:

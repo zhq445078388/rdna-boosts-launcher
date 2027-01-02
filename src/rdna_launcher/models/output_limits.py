@@ -15,6 +15,16 @@ class OutputLimits:
 
 _FAMILY_LIMITS: tuple[tuple[str, OutputLimits], ...] = (
     (
+        "muse-glimmer",
+        OutputLimits(
+            family="muse-glimmer",
+            default_context=32768,
+            max_context_hint=1048576,
+            max_output_tokens=32768,
+            input_reserve_tokens=8192,
+        ),
+    ),
+    (
         "qwen",
         OutputLimits(
             family="qwen",

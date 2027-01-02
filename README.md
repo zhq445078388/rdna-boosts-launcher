@@ -44,14 +44,14 @@ Native Windows desktop client (`PySide6-Essentials` Qt 6 + System Tray, zero Web
   - Upstream sync with `release.json` SHA-256 verification and deterministic `git am` block patch application (`00xx` -> `03xx`).
   - Shape A (single-arch or Windows 2–3 mixed-arch combined) and Shape B (4+ arch split / non-Windows multi-arch) CMake/Ninja build planning with versioned snapshots and optional plug-and-play local `bin/` import.
   - Priority-preserving ROCm DLL validation (SHA-256) and mandatory `rocblas/library/` + `hipblaslt/library/` bundling.
-- **Curated Model Catalog & Mandatory MTP/mmproj Bundling (`models/catalog.py`)**:
-  - Built-in catalog for **`Qwen4-35B-A3B`**, **`Qwen3.8-27B`**, and **`Qwen3.8-Flash-Next`**, each offering **Official** and **Uncensored / Heretic / Abliterated** editions and quantization selection.
-  - Whenever an edition (curated or custom Hugging Face repo) provides `mmproj` or `mtp`, **both are always bundled automatically** (no skip toggle). Multiple MTP quants present a clean quant selector dropdown defaulting to the recommended file (`Q8_0` when available), with live combined download size preview.
-  - Live Hugging Face repository browser (`owner/repo`) parsing single/sharded `.gguf` files and sibling `mtp` / `mmproj` attachments from any public repo.
+- **Curated Model Catalog & Mandatory MTP/DFlash2/mmproj Bundling (`models/catalog.py`)**:
+  - Built-in catalog for **`Qwen4-35B-A3B`**, **`Qwen3.8-27B`**, **`Qwen3.8-Flash-Next`**, and **`Muse-Glimmer-1.5-30B`** (dense `muse-glimmer`), each offering **Official** and **Uncensored / Heretic / Abliterated** editions and quantization selection.
+  - Whenever an edition (curated or custom Hugging Face repo) provides `mmproj`, `mtp`, or `dflash2`, the required companion attachments are **always bundled automatically** (no skip toggle). `dflash-*.gguf` is treated strictly as DFlash2 (`--spec-type draft-dflash2`), never as MTP or a main model, and standalone `-LoRA.gguf` adapters are excluded from main model selection. Multiple draft/mmproj quants present selector dropdowns with live combined download size preview.
+  - Live Hugging Face repository browser (`owner/repo`) parsing single/sharded `.gguf` files and sibling `mtp` / `dflash2` / `mmproj` attachments from any public repo.
   - Pure-stdlib resumable downloader (`models/downloader.py`) supporting HTTP `Range` pause/resume/cancel, atomic `.part` promotion, mirror selection (`https://huggingface.co` / `https://hf-mirror.com`), and opt-in proxy support. Downloads land in `<DataDir>\models\<subdir>\` and are scanned automatically.
 - **First-Class RDNA-Boosts Runtime Controls**:
-  - Dynamic MoE expert cache (`-cmoe`, `-lme auto|mirror|<GiB>` non-swappable host RAM, `MOE_EXPERT_HEATMAP` mode switch + `MOE_EXPERT_HEATMAP_DIR`, `MOE_EXPERT_SEED`) and classic `-ncmoe`.
-  - MTP speculative decoding (`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`).
+  - Dynamic MoE expert cache (`-cmoe`, `-lme auto|mirror|<GiB>` non-swappable host RAM, `MOE_EXPERT_HEATMAP` mode switch + `MOE_EXPERT_HEATMAP_DIR`, `MOE_EXPERT_SEED`) and classic `-ncmoe` (hidden/suppressed for dense models).
+  - MTP speculative decoding (`--spec-type draft-mtp` / `draft-mtp-adaptive` + `-md`) and explicit DFlash2 speculative decoding (`--spec-type draft-dflash2 -md <path>`, optional `--spec-draft-n-max 1..15`, never emitted together with MTP or legacy `--draft-max`).
   - Diagonal KV cache quantization (`-ctk` / `-ctv`) paired with Flash Attention (`-fa on`).
   - Multi-GPU split mode (`-sm layer|tensor`) with VRAM-weighted tensor split suggestions.
   - Zero-VRAM GPU discovery via `--list-devices` and low-overhead `D3DKMTQueryStatistics` telemetry (dedicated VRAM & WDDM `Non Local Usage` shared memory, zero PDH contention).
