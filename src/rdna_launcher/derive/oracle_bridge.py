@@ -600,6 +600,14 @@ def _map_report_to_preset_config(
         idx = argv.index("-ctxcp")
         if idx + 1 < len(argv):
             extra_args += ["-ctxcp", str(argv[idx + 1])]
+    env_ci = {str(k).strip().upper(): str(v).strip() for k, v in env.items()}
+    managed_multislot_keys: list[str] = []
+    if extra_args == ["-ctxcp", "0"]:
+        managed_multislot_keys.append("-ctxcp")
+    if env_ci.get("LLAMA_SERVER_PREFILL_DUTY") == "0":
+        managed_multislot_keys.append("LLAMA_SERVER_PREFILL_DUTY")
+    if env_ci.get("LLAMA_SERVER_PREFILL_SRTF") == "1":
+        managed_multislot_keys.append("LLAMA_SERVER_PREFILL_SRTF")
 
     raw_ts = rc.get("tensor_split")
     ts_str = str(raw_ts).strip() if raw_ts else ""
@@ -648,6 +656,7 @@ def _map_report_to_preset_config(
         "threads": threads,
         "lazy_mode": lazy_mode,
         "oracle_goal": goal,
+        "oracle_managed_multislot_keys": managed_multislot_keys,
         "use_mtp": eff_mtp,
         "mtp_adaptive": mtp_adaptive,
         "mtp_draft_path": mtp_path if eff_mtp else "",

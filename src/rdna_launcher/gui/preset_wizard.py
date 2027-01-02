@@ -441,6 +441,13 @@ def _localize_oracle_decision(flag: str, value: str, reason: str, *, is_zh: bool
         if value == "off":
             return "关闭 mmap 懒加载，避免冷缺页抖动。"
         return "开启 mmap 懒加载，降低初始内存提交压力。"
+    if "LLAMA_SERVER_PREFILL_SRTF" in f:
+        return (
+            "多槽位低延迟模式：关闭提示检查点（-ctxcp 0）与预填充占空比限流（DUTY=0），"
+            "并启用 r746 短任务优先预填充调度（SRTF=1；权衡：禁用服务端上下文检查点，同时避免近尾检查点拆分）。"
+        )
+    if "LLAMA_SERVER_PREFILL_DUTY" in f:
+        return "多槽位低延迟模式：关闭提示检查点（-ctxcp 0）与预填充占空比限流（DUTY=0）。"
     if f == "--mmproj":
         if "host ram" in rl or "offloaded" in rl:
             return "视觉投影权重卸载到系统内存，仅在显存保留工作缓冲。"
@@ -605,6 +612,7 @@ class PresetWizardDialog(QDialog):
         self._expert_seed = "auto"
         self._preset_hint = "rdna_auto"
         self._mtp_adaptive = True
+        self._oracle_managed_multislot_keys: list[str] = []
 
         self._all_models: list[ModelEntry] = list(models or [])
         self._complete_models: list[ModelEntry] = [m for m in self._all_models if m.complete]
@@ -2004,6 +2012,7 @@ class PresetWizardDialog(QDialog):
             self._expert_seed = str(cfg.get("moe_expert_seed") or "auto")
             self._preset_hint = str(cfg.get("preset") or "rdna_auto")
             self._mtp_adaptive = bool(cfg.get("mtp_adaptive", False))
+            self._oracle_managed_multislot_keys = list(cfg.get("oracle_managed_multislot_keys") or [])
             self._oracle_status_state = ("ok", {"verdict": res.verdict, "goal": self._selected_goal, "n": len(res.decisions)})
             self._render_oracle_status("ok" if res.verdict == "OK" else ("error" if res.verdict == "OOM_RISK" else "warn"))
         else:
@@ -2011,6 +2020,7 @@ class PresetWizardDialog(QDialog):
             self._oracle_excluded_indices = set()
             self._extra_env = {}
             self._extra_args = []
+            self._oracle_managed_multislot_keys = []
             reason = res.error or "; ".join(res.warnings) or "UNKNOWN"
             self._oracle_status_state = ("unknown", {"reason": reason})
             self._render_oracle_status("warn")
@@ -2036,6 +2046,7 @@ class PresetWizardDialog(QDialog):
         self._heatmap_mode = cfg["moe_heatmap_mode"]
         self._preset_hint = "rdna_auto"
         self._mtp_adaptive = True
+        self._oracle_managed_multislot_keys: list[str] = []
 
     def _apply_cfg_to_advanced_widgets(self, cfg: dict[str, Any]) -> None:
         prev = self._suppress_sync
@@ -2125,6 +2136,7 @@ class PresetWizardDialog(QDialog):
             "threads": int(self.spin_threads.value()),
             "lazy_mode": str(self.combo_lazy_mode.currentData() or ""),
             "oracle_goal": self._selected_goal,
+            "oracle_managed_multislot_keys": list(self._oracle_managed_multislot_keys),
             "use_mtp": use_mtp,
             "mtp_adaptive": bool(self._mtp_adaptive),
             "mtp_draft_path": mtp_path if use_mtp else "",

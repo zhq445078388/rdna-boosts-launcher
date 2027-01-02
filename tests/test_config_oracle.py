@@ -269,7 +269,7 @@ class TestOracleBridge(unittest.TestCase):
         self.assertEqual(plan_nc.argv[plan_nc.argv.index("--lazy-mode") + 1], "off")
         self.assertEqual(plan_nc.env.get("MOE_CPU_MISS_POOL"), "auto")
 
-        # Test cmoe round-trip + multi-slot latency extra_args (-ctxcp 0)
+        # Test cmoe round-trip + multi-slot latency extra_args (-ctxcp 0) & SRTF env
         lc_cm = LaunchConfig(
             model_path=str(info.path),
             selected_devices=[0, 1],
@@ -282,7 +282,11 @@ class TestOracleBridge(unittest.TestCase):
             lazy_mode="on",
             oracle_goal="latency",
             extra_args=["-ctxcp", "0"],
-            extra_env={"MOE_CPU_MISS_POOL": "auto", "LLAMA_SERVER_PREFILL_DUTY": "0"},
+            extra_env={
+                "MOE_CPU_MISS_POOL": "auto",
+                "LLAMA_SERVER_PREFILL_DUTY": "0",
+                "LLAMA_SERVER_PREFILL_SRTF": "1",
+            },
         )
         plan_cm = derive_launch_plan(lc_cm, devs, info, host_ram_available_mib=96 * 1024)
         self.assertIn("-cmoe", plan_cm.argv)
@@ -292,6 +296,8 @@ class TestOracleBridge(unittest.TestCase):
         self.assertEqual(plan_cm.argv[plan_cm.argv.index("--lazy-mode") + 1], "on")
         self.assertIn("-ctxcp", plan_cm.argv)
         self.assertEqual(plan_cm.env.get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+        self.assertEqual(plan_cm.env.get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+        self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL", plan_cm.env)
 
     def test_real_local_models_smoke(self) -> None:
         models_dir = Path(__file__).resolve().parents[1] / ".local-data" / "models"
@@ -759,20 +765,36 @@ class TestSinglePageWizardAndEditorAutoFit(unittest.TestCase):
                 self.assertEqual(exp["kv_window"], "4096")
                 self.assertEqual(exp["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
                 self.assertIn("--jinja", exp["extra_args"])
-                # Latency + 2 slots adds Oracle -ctxcp 0 & LLAMA_SERVER_PREFILL_DUTY=0; switching back to 1 slot revokes both while keeping --jinja
+                # Latency + 2 slots adds Oracle -ctxcp 0, DUTY=0 & SRTF=1; switching back to 1 slot or other goals revokes all while keeping --jinja and custom env
                 ed._oracle_goal = "latency"
                 ed.spin_np.setValue(2)
                 self.assertTrue(ed.apply_auto_fit())
                 exp_lat2 = ed.export_config()
                 self.assertEqual(exp_lat2["extra_args"], ["--jinja", "-ctxcp", "0"])
                 self.assertEqual(exp_lat2["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp_lat2["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL", exp_lat2["extra_env"])
                 self.assertEqual(exp_lat2["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
                 ed.spin_np.setValue(1)
                 self.assertTrue(ed.apply_auto_fit())
                 exp_lat1 = ed.export_config()
                 self.assertEqual(exp_lat1["extra_args"], ["--jinja"])
                 self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_lat1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_lat1["extra_env"])
                 self.assertEqual(exp_lat1["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                # Re-enable latency + 2 slots, then switch goal to balanced/throughput/low-mem and verify revocation
+                for alt_goal in ("balanced", "throughput", "low-mem"):
+                    ed._oracle_goal = "latency"
+                    ed.spin_np.setValue(2)
+                    self.assertTrue(ed.apply_auto_fit())
+                    self.assertEqual(ed.export_config()["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                    ed._oracle_goal = alt_goal
+                    self.assertTrue(ed.apply_auto_fit())
+                    exp_alt = ed.export_config()
+                    self.assertEqual(exp_alt["extra_args"], ["--jinja"], msg=alt_goal)
+                    self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_alt["extra_env"], msg=alt_goal)
+                    self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_alt["extra_env"], msg=alt_goal)
+                    self.assertEqual(exp_alt["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0", msg=alt_goal)
                 # Status label live toggle in autofit state
                 self.assertIn("已应用自动适配推荐", ed.lbl_oracle_status.text())
                 i18n.set_language("en")
@@ -1153,6 +1175,619 @@ class TestSinglePageWizardAndEditorAutoFit(unittest.TestCase):
                 self.assertNotIn("已自动排除未验证的集成核显", ed.txt_reasons.toPlainText())
             finally:
                 ed.close()
+
+    def test_r746_srtf_bridge_and_wizard_gating(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+
+        devs = _two_r9700()
+        p_m = Path("virtual-r746-dense.gguf")
+        info_m = _synth_dense_info(p_m, size_gib=12.0, quant="Q4_K_M")
+
+        # Bridge: eligible multi-slot server latency emits SRTF=1 + DUTY=0 + -ctxcp 0, no SKIP_TAIL
+        res_on = run_config_oracle(
+            model_info=info_m,
+            devices=devs,
+            host_ram_available_mib=64 * 1024,
+            host_ram_total_mib=96 * 1024,
+            os_name="windows",
+            cpu_cores=16,
+            cpu_isa="avx2_fma",
+            ctx=8192,
+            slots=2,
+            goal="latency",
+            use_probe_file=False,
+        )
+        self.assertTrue(res_on.is_ok)
+        self.assertEqual(res_on.env.get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+        self.assertEqual(res_on.env.get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+        self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF_SKIP_TAIL", res_on.env)
+        self.assertIn("-ctxcp", res_on.argv)
+        self.assertEqual(res_on.argv[res_on.argv.index("-ctxcp") + 1], "0")
+        self.assertEqual(res_on.preset_config["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+        self.assertEqual(res_on.preset_config["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+        self.assertEqual(res_on.preset_config["extra_args"], ["-ctxcp", "0"])
+        self.assertTrue(any("LLAMA_SERVER_PREFILL_SRTF" in d.get("flag", "") for d in res_on.decisions))
+        self.assertIn("LLAMA_SERVER_PREFILL_SRTF=1", res_on.commands["bash"])
+        self.assertIn("$env:LLAMA_SERVER_PREFILL_SRTF = '1'", res_on.commands["pwsh"])
+        self.assertIn('set "LLAMA_SERVER_PREFILL_SRTF=1"', res_on.commands["cmd"])
+
+        # Bridge: non-eligible combinations omit SRTF, DUTY, and -ctxcp
+        for slots, goal in ((1, "latency"), (2, "balanced"), (2, "throughput"), (2, "low-mem")):
+            res_off = run_config_oracle(
+                model_info=info_m,
+                devices=devs,
+                host_ram_available_mib=64 * 1024,
+                host_ram_total_mib=96 * 1024,
+                os_name="windows",
+                cpu_cores=16,
+                cpu_isa="avx2_fma",
+                ctx=8192,
+                slots=slots,
+                goal=goal,
+                use_probe_file=False,
+            )
+            self.assertTrue(res_off.is_ok, msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", res_off.env, msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", res_off.env, msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("-ctxcp", res_off.argv, msg=f"slots={slots} goal={goal}")
+            self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", res_off.preset_config["extra_env"])
+
+        # Wizard: latency + 2 slots passes SRTF=1 through export_config, command preview & localized Chinese decision
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p_file = tmp / "Dense-12G-Q4_K_M.gguf"
+            p_file.write_bytes(b"")
+            info_f = _synth_dense_info(p_file, size_gib=12.0, quant="Q4_K_M")
+            entry_f = ModelEntry(
+                model_id="m-r746",
+                display_name="Dense-12G",
+                family_name="Dense-12G",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=p_file,
+                directory=tmp,
+                shards=[p_file],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=info_f.total_size_bytes,
+                info=info_f,
+                tags=[],
+            )
+            wiz = PresetWizardDialog(
+                I18n("zh"),
+                models=[entry_f],
+                devices=devs,
+                host_ram_available_mib=64 * 1024,
+                allow_dxgi_fallback=False,
+            )
+            try:
+                wiz._goal_buttons["latency"].click()
+                wiz._slot_buttons[2].click()
+                exp = wiz.export_config()
+                self.assertEqual(exp["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertEqual(exp["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp["extra_args"], ["-ctxcp", "0"])
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF", wiz.txt_cmd.toPlainText())
+                self.assertIn("SRTF=1", wiz.txt_decisions.toPlainText())
+                self.assertIn("短任务优先预填充调度", wiz.txt_decisions.toPlainText())
+
+                wiz._slot_buttons[1].click()
+                exp1 = wiz.export_config()
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp1["extra_env"])
+                self.assertEqual(exp1["extra_args"], [])
+            finally:
+                wiz.close()
+
+    def test_r746_editor_review_fixes_zh_en(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+
+        devs = _two_r9700()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p_file = tmp / "Dense-12G-Q4_K_M.gguf"
+            p_file.write_bytes(b"")
+            info_f = _synth_dense_info(p_file, size_gib=12.0, quant="Q4_K_M")
+            entry_f = ModelEntry(
+                model_id="m-r746-rev",
+                display_name="Dense-12G",
+                family_name="Dense-12G",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=p_file,
+                directory=tmp,
+                shards=[p_file],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=info_f.total_size_bytes,
+                info=info_f,
+                tags=[],
+            )
+
+            # P2-1: Auto-Fit on never-auto-fitted balanced + 1 slot keeps user-entered SRTF=0, DUTY=1 & custom env
+            p_user = LauncherPreset(
+                id="p-srtf-user",
+                name="User SRTF 0",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "balanced",
+                    "n_parallel": 1,
+                    "extra_env": {
+                        "LLAMA_SERVER_PREFILL_SRTF": "0",
+                        "LLAMA_SERVER_PREFILL_DUTY": "1",
+                        "MY_CUSTOM_ENV": "keep_me",
+                    },
+                    "extra_args": ["--jinja"],
+                }),
+            )
+            ed_p21 = PresetEditorDialog(
+                I18n("zh"), preset=p_user, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed_p21.apply_auto_fit())
+                exp_p21 = ed_p21.export_config()
+                self.assertEqual(exp_p21["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "0")
+                self.assertEqual(exp_p21["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "1")
+                self.assertEqual(exp_p21["extra_env"].get("MY_CUSTOM_ENV"), "keep_me")
+                self.assertEqual(exp_p21["extra_args"], ["--jinja"])
+            finally:
+                ed_p21.close()
+
+            # P2-2 (path A): Wizard-generated latency + 2 slots preset opened in editor -> spin_np=1 revokes trio immediately
+            wiz = PresetWizardDialog(
+                I18n("zh"), models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024, allow_dxgi_fallback=False
+            )
+            try:
+                wiz._goal_buttons["latency"].click()
+                wiz._slot_buttons[2].click()
+                wiz._on_save(open_editor=True)
+                assert wiz.result_preset is not None
+                wiz_cfg = dict(wiz.result_preset.config)
+            finally:
+                wiz.close()
+
+            wiz_cfg["extra_args"] = ["--jinja", *list(wiz_cfg.get("extra_args") or [])]
+            wiz_cfg["extra_env"] = {
+                **dict(wiz_cfg.get("extra_env") or {}),
+                "GGML_SCHED_PIPE_WDDM_CAP": "0",
+            }
+            p_from_wiz = LauncherPreset(id="p-wiz-lat2", name="Wiz Lat2", config=normalize_preset_config(wiz_cfg))
+            ed_wiz = PresetEditorDialog(
+                I18n("zh"), preset=p_from_wiz, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertEqual(ed_wiz.export_config()["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertIn("-ctxcp", ed_wiz.export_config()["extra_args"])
+                ed_wiz.spin_np.setValue(1)
+                exp_wiz1 = ed_wiz.export_config()
+                self.assertEqual(exp_wiz1["extra_args"], ["--jinja"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_wiz1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_wiz1["extra_env"])
+                self.assertEqual(exp_wiz1["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                cmd_wiz1 = ed_wiz.txt_cmd.toPlainText()
+                self.assertNotIn("-ctxcp", cmd_wiz1)
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", cmd_wiz1)
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", cmd_wiz1)
+            finally:
+                ed_wiz.close()
+
+            # P2-2 (path B) + P3-1 (ZH & EN decision rendering & cleanup on spin_np=1)
+            i18n_e = I18n("zh")
+            p_lat_base = LauncherPreset(
+                id="p-ed-lat2",
+                name="Ed Lat2",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "latency",
+                    "n_parallel": 2,
+                    "extra_args": ["--jinja"],
+                    "extra_env": {"GGML_SCHED_PIPE_WDDM_CAP": "0"},
+                }),
+            )
+            ed = PresetEditorDialog(
+                i18n_e, preset=p_lat_base, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed.apply_auto_fit())
+                reasons_zh = ed.txt_reasons.toPlainText()
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF", reasons_zh)
+                self.assertIn("短任务优先预填充调度", reasons_zh)
+                self.assertIn("禁用服务端上下文检查点", reasons_zh)
+                self.assertNotIn("用户自定义环境变量透传（extra_env）：设置 LLAMA_SERVER_PREFILL_SRTF", reasons_zh)
+                self.assertNotIn("用户自定义环境变量透传（extra_env）：设置 LLAMA_SERVER_PREFILL_DUTY", reasons_zh)
+
+                i18n_e.set_language("en")
+                reasons_en = ed.txt_reasons.toPlainText()
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF", reasons_en)
+                self.assertIn("completion-first SRTF prefill scheduling", reasons_en)
+                self.assertIn("trade-off: disables server context checkpoints", reasons_en)
+                self.assertNotIn("User custom environment passthrough (extra_env): set LLAMA_SERVER_PREFILL_SRTF", reasons_en)
+                self.assertNotIn("User custom environment passthrough (extra_env): set LLAMA_SERVER_PREFILL_DUTY", reasons_en)
+
+                # Switch spin_np straight to 1 without clicking Auto-Fit again
+                ed.spin_np.setValue(1)
+                exp1 = ed.export_config()
+                self.assertEqual(exp1["extra_args"], ["--jinja"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp1["extra_env"])
+                self.assertEqual(exp1["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                cmd1 = ed.txt_cmd.toPlainText()
+                self.assertNotIn("-ctxcp", cmd1)
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", cmd1)
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", cmd1)
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", ed.txt_reasons.toPlainText())
+                i18n_e.set_language("zh")
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", ed.txt_reasons.toPlainText())
+
+                # User editing managed SRTF from "1" to "0" before spin_np=1 preserves their "0"
+                ed._oracle_goal = "latency"
+                ed.spin_np.setValue(2)
+                self.assertTrue(ed.apply_auto_fit())
+                for row in ed._env_rows:
+                    if row.key_edit.text().strip().upper() == "LLAMA_SERVER_PREFILL_SRTF":
+                        row.val_edit.setText("0")
+                ed.spin_np.setValue(1)
+                exp_edited = ed.export_config()
+                self.assertEqual(exp_edited["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "0")
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_edited["extra_env"])
+                self.assertEqual(exp_edited["extra_args"], ["--jinja"])
+                self.assertEqual(exp_edited["extra_env"].get("GGML_SCHED_PIPE_WDDM_CAP"), "0")
+                self.assertNotIn("短任务优先预填充调度", ed.txt_reasons.toPlainText())
+            finally:
+                ed.close()
+
+    def test_r746_round2_review_fixes(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+        from rdna_launcher.gui.preset_wizard import PresetWizardDialog
+
+        devs = _two_r9700()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p_file = tmp / "Dense-12G-Q4_K_M.gguf"
+            p_file.write_bytes(b"")
+            info_f = _synth_dense_info(p_file, size_gib=12.0, quant="Q4_K_M")
+            entry_f = ModelEntry(
+                model_id="m-r746-r2",
+                display_name="Dense-12G",
+                family_name="Dense-12G",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=p_file,
+                directory=tmp,
+                shards=[p_file],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=info_f.total_size_bytes,
+                info=info_f,
+                tags=[],
+            )
+
+            # P2-1a: Unmanaged 2-slot latency preset with manual SRTF=1 (no DUTY/ctxcp) survives spin_np=1
+            p_unman_lat = LauncherPreset(
+                id="p-unman-lat",
+                name="Unmanaged Lat",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "latency",
+                    "n_parallel": 2,
+                    "extra_env": {"LLAMA_SERVER_PREFILL_SRTF": "1"},
+                }),
+            )
+            self.assertEqual(p_unman_lat.config["oracle_managed_multislot_keys"], [])
+            ed_ul = PresetEditorDialog(
+                I18n("zh"), preset=p_unman_lat, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_ul.spin_np.setValue(1)
+                self.assertEqual(ed_ul.export_config()["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertEqual(ed_ul.export_config()["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_ul.close()
+
+            # P2-1b: Unmanaged 2-slot balanced preset with manual full trio survives spin_np=1 & Auto-Fit
+            p_unman_bal = LauncherPreset(
+                id="p-unman-bal",
+                name="Unmanaged Bal",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "balanced",
+                    "n_parallel": 2,
+                    "extra_args": ["-ctxcp", "0"],
+                    "extra_env": {
+                        "LLAMA_SERVER_PREFILL_DUTY": "0",
+                        "LLAMA_SERVER_PREFILL_SRTF": "1",
+                    },
+                }),
+            )
+            self.assertEqual(p_unman_bal.config["oracle_managed_multislot_keys"], [])
+            ed_ub = PresetEditorDialog(
+                I18n("zh"), preset=p_unman_bal, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_ub.spin_np.setValue(1)
+                exp_ub = ed_ub.export_config()
+                self.assertEqual(exp_ub["extra_args"], ["-ctxcp", "0"])
+                self.assertEqual(exp_ub["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp_ub["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertTrue(ed_ub.apply_auto_fit())
+                exp_ub_af = ed_ub.export_config()
+                self.assertEqual(exp_ub_af["extra_args"], ["-ctxcp", "0"])
+                self.assertEqual(exp_ub_af["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp_ub_af["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+            finally:
+                ed_ub.close()
+
+            # P2-2: Option-aware -ctxcp stripping keeps --alias --ctx-checkpoints=0 intact on drop & Auto-Fit
+            wiz = PresetWizardDialog(
+                I18n("zh"), models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024, allow_dxgi_fallback=False
+            )
+            try:
+                wiz._goal_buttons["latency"].click()
+                wiz._slot_buttons[2].click()
+                wiz._on_save(open_editor=True)
+                assert wiz.result_preset is not None
+                self.assertEqual(
+                    wiz.result_preset.config["oracle_managed_multislot_keys"],
+                    ["-ctxcp", "LLAMA_SERVER_PREFILL_DUTY", "LLAMA_SERVER_PREFILL_SRTF"],
+                )
+                w_cfg = dict(wiz.result_preset.config)
+            finally:
+                wiz.close()
+
+            w_cfg["extra_args"] = ["--alias", "--ctx-checkpoints=0", *list(w_cfg.get("extra_args") or [])]
+            p_alias = LauncherPreset(id="p-alias", name="Alias", config=normalize_preset_config(w_cfg))
+            self.assertEqual(
+                p_alias.config["oracle_managed_multislot_keys"],
+                ["-ctxcp", "LLAMA_SERVER_PREFILL_DUTY", "LLAMA_SERVER_PREFILL_SRTF"],
+            )
+            # Path A: direct spin_np=1
+            ed_a = PresetEditorDialog(
+                I18n("zh"), preset=p_alias, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_a.spin_np.setValue(1)
+                self.assertEqual(ed_a.export_config()["extra_args"], ["--alias", "--ctx-checkpoints=0"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", ed_a.export_config()["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", ed_a.export_config()["extra_env"])
+                self.assertEqual(ed_a.export_config()["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_a.close()
+            # Path B: Auto-Fit switched to 1 slot
+            ed_b = PresetEditorDialog(
+                I18n("zh"), preset=p_alias, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_b._oracle_goal = "balanced"
+                self.assertTrue(ed_b.apply_auto_fit())
+                self.assertEqual(ed_b.export_config()["extra_args"], ["--alias", "--ctx-checkpoints=0"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", ed_b.export_config()["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", ed_b.export_config()["extra_env"])
+                self.assertEqual(ed_b.export_config()["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_b.close()
+
+            # P3-1a: Editing DUTY to "1" drops combined decision (which says DUTY=0) and displays real DUTY=1
+            # P3-1b: Lowercase llama_server_prefill_srtf=1 still matches combined decision in ZH & EN without passthrough dup
+            i18n_r = I18n("zh")
+            ed_r = PresetEditorDialog(
+                i18n_r, preset=p_alias, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed_r.apply_auto_fit())
+                for row in ed_r._env_rows:
+                    if row.key_edit.text().strip().upper() == "LLAMA_SERVER_PREFILL_DUTY":
+                        row.val_edit.setText("1")
+                reasons_duty1 = ed_r.txt_reasons.toPlainText()
+                self.assertNotIn("0 / 0 / 1", reasons_duty1)
+                self.assertNotIn("DUTY=0", reasons_duty1)
+                self.assertIn("LLAMA_SERVER_PREFILL_DUTY 1", reasons_duty1)
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF 1", reasons_duty1)
+
+                # Restore DUTY=0 and rename SRTF key to lowercase
+                for row in ed_r._env_rows:
+                    k_up = row.key_edit.text().strip().upper()
+                    if k_up == "LLAMA_SERVER_PREFILL_DUTY":
+                        row.val_edit.setText("0")
+                    elif k_up == "LLAMA_SERVER_PREFILL_SRTF":
+                        row.key_edit.setText("llama_server_prefill_srtf")
+                reasons_lc_zh = ed_r.txt_reasons.toPlainText()
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF 0 / 0 / 1", reasons_lc_zh)
+                self.assertIn("短任务优先预填充调度", reasons_lc_zh)
+                self.assertNotIn("用户自定义环境变量透传（extra_env）：设置 llama_server_prefill_srtf", reasons_lc_zh)
+                self.assertNotIn("用户自定义环境变量透传（extra_env）：设置 LLAMA_SERVER_PREFILL_DUTY", reasons_lc_zh)
+
+                i18n_r.set_language("en")
+                reasons_lc_en = ed_r.txt_reasons.toPlainText()
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF 0 / 0 / 1", reasons_lc_en)
+                self.assertIn("completion-first SRTF prefill scheduling", reasons_lc_en)
+                self.assertNotIn("User custom environment passthrough (extra_env): set llama_server_prefill_srtf", reasons_lc_en)
+                self.assertNotIn("User custom environment passthrough (extra_env): set LLAMA_SERVER_PREFILL_DUTY", reasons_lc_en)
+            finally:
+                ed_r.close()
+
+    def test_r746_round3_final_review_fixes(self) -> None:
+        from rdna_launcher.gui.i18n import I18n
+        from rdna_launcher.gui.preset_editor import PresetEditorDialog
+
+        devs = _two_r9700()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p_file = tmp / "Dense-12G-Q4_K_M.gguf"
+            p_file.write_bytes(b"")
+            info_f = _synth_dense_info(p_file, size_gib=12.0, quant="Q4_K_M")
+            entry_f = ModelEntry(
+                model_id="m-r746-r3",
+                display_name="Dense-12G",
+                family_name="Dense-12G",
+                edition="official",
+                quant_label="Q4_K_M",
+                primary_path=p_file,
+                directory=tmp,
+                shards=[p_file],
+                shard_count=1,
+                complete=True,
+                missing_indices=[],
+                total_size_bytes=info_f.total_size_bytes,
+                info=info_f,
+                tags=[],
+            )
+
+            # P2-1: Auto-Fit must not steal ownership of user's unmanaged -ctxcp 0
+            p_user_ctxcp = LauncherPreset(
+                id="p-user-ctxcp0",
+                name="User ctxcp 0",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "latency",
+                    "n_parallel": 2,
+                    "oracle_managed_multislot_keys": [],
+                    "extra_args": ["--jinja", "-ctxcp", "0"],
+                }),
+            )
+            ed_uc = PresetEditorDialog(
+                I18n("zh"), preset=p_user_ctxcp, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed_uc.apply_auto_fit())
+                exp_uc2 = ed_uc.export_config()
+                self.assertEqual(exp_uc2["extra_args"], ["--jinja", "-ctxcp", "0"])
+                self.assertEqual(exp_uc2["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp_uc2["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertEqual(
+                    exp_uc2["oracle_managed_multislot_keys"],
+                    ["LLAMA_SERVER_PREFILL_DUTY", "LLAMA_SERVER_PREFILL_SRTF"],
+                )
+                self.assertFalse(ed_uc._oracle_managed_ctxcp_zero)
+                # Dropping to 1 slot revokes Oracle DUTY/SRTF while preserving user's --jinja -ctxcp 0
+                ed_uc.spin_np.setValue(1)
+                exp_uc1 = ed_uc.export_config()
+                self.assertEqual(exp_uc1["extra_args"], ["--jinja", "-ctxcp", "0"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_uc1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_uc1["extra_env"])
+                self.assertEqual(exp_uc1["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_uc.close()
+
+            # P2-2: last-win semantics with --swa-checkpoints 1 overriding earlier -ctxcp 0
+            p_swa = LauncherPreset(
+                id="p-swa-ovr",
+                name="SWA Override",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "latency",
+                    "n_parallel": 2,
+                    "oracle_managed_multislot_keys": [],
+                    "extra_args": ["-ctxcp", "0", "--swa-checkpoints", "1"],
+                }),
+            )
+            ed_swa = PresetEditorDialog(
+                I18n("zh"), preset=p_swa, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed_swa.apply_auto_fit())
+                exp_swa2 = ed_swa.export_config()
+                self.assertEqual(
+                    exp_swa2["extra_args"],
+                    ["-ctxcp", "0", "--swa-checkpoints", "1", "-ctxcp", "0"],
+                )
+                self.assertEqual(exp_swa2["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertEqual(exp_swa2["extra_env"].get("LLAMA_SERVER_PREFILL_SRTF"), "1")
+                self.assertTrue(ed_swa._oracle_managed_ctxcp_zero)
+                self.assertIn("LLAMA_SERVER_PREFILL_SRTF 0 / 0 / 1", ed_swa.txt_reasons.toPlainText())
+
+                # Directly appending --swa-checkpoints 1 (so effective value is 1) hides combined decision
+                ed_swa._extra_args = ["-ctxcp", "0", "--swa-checkpoints", "1"]
+                ed_swa.recompute_plan()
+                self.assertNotIn("0 / 0 / 1", ed_swa.txt_reasons.toPlainText())
+                self.assertNotIn("短任务优先预填充调度", ed_swa.txt_reasons.toPlainText())
+
+                # Restore appended -ctxcp 0 and drop to 1 slot: strips ONLY trailing Oracle -ctxcp 0
+                ed_swa._extra_args = ["-ctxcp", "0", "--swa-checkpoints", "1", "-ctxcp", "0"]
+                ed_swa._oracle_managed_ctxcp_zero = True
+                ed_swa.spin_np.setValue(1)
+                exp_swa1 = ed_swa.export_config()
+                self.assertEqual(exp_swa1["extra_args"], ["-ctxcp", "0", "--swa-checkpoints", "1"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_DUTY", exp_swa1["extra_env"])
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_swa1["extra_env"])
+                self.assertEqual(exp_swa1["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_swa.close()
+
+            # Lossless per-item ownership across real PresetManager JSON save & reload
+            from rdna_launcher.core.presets import PresetManager
+
+            presets_file = tmp / "presets.json"
+            pm = PresetManager(presets_file)
+            p_mixed_user = LauncherPreset(
+                id="p-mixed-persist",
+                name="Mixed Persist",
+                config=normalize_preset_config({
+                    "model_path": str(p_file),
+                    "selected_devices": [0, 1],
+                    "oracle_goal": "latency",
+                    "n_parallel": 2,
+                    "oracle_managed_multislot_keys": [],
+                    "extra_args": ["--jinja", "-ctxcp", "0"],
+                    "extra_env": {"LLAMA_SERVER_PREFILL_DUTY": "0"},
+                }),
+            )
+            ed_save = PresetEditorDialog(
+                I18n("zh"), preset=p_mixed_user, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                self.assertTrue(ed_save.apply_auto_fit())
+                exp_saved = ed_save.export_config()
+                self.assertEqual(exp_saved["oracle_managed_multislot_keys"], ["LLAMA_SERVER_PREFILL_SRTF"])
+                pm.add(LauncherPreset(id="p-mixed-persist", name="Mixed Persist", config=exp_saved))
+            finally:
+                ed_save.close()
+
+            reloaded_list = pm.load()
+            self.assertEqual(len(reloaded_list), 1)
+            reloaded = reloaded_list[0]
+            self.assertEqual(reloaded.config["oracle_managed_multislot_keys"], ["LLAMA_SERVER_PREFILL_SRTF"])
+
+            # Reloaded -> direct spin_np=1 revokes ONLY Oracle SRTF=1; preserves user -ctxcp 0 & DUTY=0
+            ed_r1 = PresetEditorDialog(
+                I18n("zh"), preset=reloaded, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_r1.spin_np.setValue(1)
+                exp_r1 = ed_r1.export_config()
+                self.assertEqual(exp_r1["extra_args"], ["--jinja", "-ctxcp", "0"])
+                self.assertEqual(exp_r1["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_r1["extra_env"])
+                self.assertEqual(exp_r1["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_r1.close()
+
+            # Reloaded -> switch to balanced & Auto-Fit revokes ONLY Oracle SRTF=1; preserves user -ctxcp 0 & DUTY=0
+            ed_r2 = PresetEditorDialog(
+                I18n("zh"), preset=reloaded, models=[entry_f], devices=devs, host_ram_available_mib=64 * 1024
+            )
+            try:
+                ed_r2._oracle_goal = "balanced"
+                self.assertTrue(ed_r2.apply_auto_fit())
+                exp_r2 = ed_r2.export_config()
+                self.assertEqual(exp_r2["extra_args"], ["--jinja", "-ctxcp", "0"])
+                self.assertEqual(exp_r2["extra_env"].get("LLAMA_SERVER_PREFILL_DUTY"), "0")
+                self.assertNotIn("LLAMA_SERVER_PREFILL_SRTF", exp_r2["extra_env"])
+                self.assertEqual(exp_r2["oracle_managed_multislot_keys"], [])
+            finally:
+                ed_r2.close()
 
 
 if __name__ == "__main__":
