@@ -2,4 +2,4 @@
 
 APP_NAME = "RDNA-Boosts Launcher"
 APP_ID = "rdna-boosts-launcher"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"

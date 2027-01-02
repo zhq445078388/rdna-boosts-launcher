@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rdna-boosts-launcher"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native Windows desktop launcher and pure-stdlib core backend for self-compiled RDNA-Boosts (ROCm/HIP llama.cpp)."
 readme = "README.md"
 license = { text = "MIT" }
